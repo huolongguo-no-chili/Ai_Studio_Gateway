@@ -1,0 +1,189 @@
+"""全局配置与云端模型落盘路径契约。"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """单个模型的静态元数据与磁盘校验契约。"""
+
+    id: str
+    name: str
+    repo: str
+    category: str
+    endpoint: str
+    default_async: bool
+    directory: Path
+    required_files: List[str] = field(default_factory=list)
+    vram_hint_gb: float = 0.0
+    isolated_venv: bool = False
+
+
+class Settings:
+    """集中读取环境变量与固定落盘契约。"""
+
+    def __init__(self) -> None:
+        self.app_root: Path = Path(__file__).resolve().parent.parent
+        self.static_dir: Path = Path(__file__).resolve().parent / "static"
+        self.drive_dir: Path = Path(
+            os.environ.get("AI_STUDIO_DRIVE_DIR", "/content/drive/MyDrive/AI_Studio")
+        )
+        self.models_dir: Path = self.drive_dir / "models"
+        self.output_dir: Path = Path(
+            os.environ.get("AI_STUDIO_OUTPUT_DIR", str(self.drive_dir / "outputs"))
+        )
+        self.tmp_dir: Path = Path(
+            os.environ.get("AI_STUDIO_TMP_DIR", "/tmp/ai_studio_gateway_tmp")
+        )
+        self.comfy_dir: Path = Path(os.environ.get("COMFY_DIR", "/content/ComfyUI"))
+        self.comfy_url: str = os.environ.get("COMFY_URL", "http://127.0.0.1:8188").rstrip("/")
+        self.comfy_log_path: Path = Path(
+            os.environ.get("COMFY_LOG_PATH", "/content/comfyui.log")
+        )
+        self.asr_python: str = os.environ.get("ASR_PYTHON", "/content/asr_venv/bin/python")
+        self.asr_daemon_script: Path = (
+            Path(__file__).resolve().parent / "workers" / "asr_daemon.py"
+        )
+        self.api_key: str = os.environ.get("API_KEY", "sk-studio-8888")
+        self.max_upload_mb: int = int(os.environ.get("MAX_UPLOAD_MB", "512"))
+        self.max_tasks_history: int = int(os.environ.get("MAX_TASKS_HISTORY", "200"))
+        self.request_download_timeout: int = int(
+            os.environ.get("DOWNLOAD_TIMEOUT_SEC", "120")
+        )
+
+        # 精确模型目录契约（严禁更改真实落盘路径）
+        self.minimax_h3_dir: Path = self.models_dir / "minimax_h3"
+        self.flux3_klein_dir: Path = self.models_dir / "flux3_klein"
+        self.hy_mt3_dir: Path = self.models_dir / "hy_mt3" / "Hy-MT3-7B"
+        self.qwen3_asr_dir: Path = self.models_dir / "qwen3_asr"
+        self.qwen3_aligner_dir: Path = self.models_dir / "qwen3_aligner"
+        self.separation_dir: Path = self.models_dir / "separation"
+
+        # MiniMax-H3 精确文件名契约
+        self.minimax_unet_file: str = "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
+        self.minimax_clip_file: str = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+        self.minimax_video_vae_file: str = "minimax_h3_video_vae_fp16.safetensors"
+        self.minimax_audio_vae_file: str = "minimax_h3_audio_vae_fp32.safetensors"
+        self.minimax_turbo_lora_file: str = (
+            "minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors"
+        )
+
+        # BS-RoFormer 精确文件名契约
+        self.bs_roformer_ckpt: str = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+        self.bs_roformer_yaml: str = "model_bs_roformer_ep_317_sdr_12.9755.yaml"
+
+        self.model_specs: Dict[str, ModelSpec] = {
+            "minimax_h3": ModelSpec(
+                id="minimax_h3",
+                name="MiniMax-H3",
+                repo="Comfy-Org/MiniMax-H3",
+                category="video",
+                endpoint="/api/v1/minimax-h3/generations",
+                default_async=True,
+                directory=self.minimax_h3_dir,
+                required_files=[
+                    f"diffusion_models/{self.minimax_unet_file}",
+                    f"text_encoders/{self.minimax_clip_file}",
+                    f"vae/{self.minimax_video_vae_file}",
+                    f"vae/{self.minimax_audio_vae_file}",
+                    f"loras/{self.minimax_turbo_lora_file}",
+                ],
+                vram_hint_gb=20.0,
+            ),
+            "flux3_klein": ModelSpec(
+                id="flux3_klein",
+                name="FLUX.3 Image Klein",
+                repo="black-forest-labs/flux-3-image-klein",
+                category="image",
+                endpoint="/api/v1/flux3-klein/generations",
+                default_async=True,
+                directory=self.flux3_klein_dir,
+                required_files=[
+                    "model.safetensors",
+                    "ae.safetensors",
+                    "config.json",
+                    "transformer/config.json",
+                    "vae/config.json",
+                ],
+                vram_hint_gb=18.0,
+            ),
+            "hy_mt3": ModelSpec(
+                id="hy_mt3",
+                name="Tencent Hy-MT3-7B",
+                repo="tencent/Hy-MT3-7B",
+                category="translation",
+                endpoint="/api/v1/hy-mt3/translations",
+                default_async=False,
+                directory=self.hy_mt3_dir,
+                required_files=["config.json"],
+                vram_hint_gb=14.5,
+            ),
+            "qwen3_asr": ModelSpec(
+                id="qwen3_asr",
+                name="Qwen3-ASR-1.7B",
+                repo="Qwen/Qwen3-ASR-1.7B",
+                category="asr",
+                endpoint="/api/v1/qwen3-asr/transcriptions",
+                default_async=False,
+                directory=self.qwen3_asr_dir,
+                required_files=["config.json"],
+                vram_hint_gb=4.5,
+                isolated_venv=True,
+            ),
+            "qwen3_aligner": ModelSpec(
+                id="qwen3_aligner",
+                name="Qwen3-ForcedAligner-0.6B",
+                repo="Qwen/Qwen3-ForcedAligner-0.6B",
+                category="alignment",
+                endpoint="/api/v1/qwen3-aligner/alignments",
+                default_async=False,
+                directory=self.qwen3_aligner_dir,
+                required_files=["config.json"],
+                vram_hint_gb=1.8,
+                isolated_venv=True,
+            ),
+            "bs_roformer": ModelSpec(
+                id="bs_roformer",
+                name="BS-RoFormer Viperx-1297",
+                repo="BS-RoFormer Viperx-1297",
+                category="separation",
+                endpoint="/api/v1/bs-roformer/separations",
+                default_async=True,
+                directory=self.separation_dir,
+                required_files=[self.bs_roformer_ckpt, self.bs_roformer_yaml],
+                vram_hint_gb=1.5,
+            ),
+        }
+
+    def ensure_runtime_dirs(self) -> None:
+        """创建运行时所需的输出和临时目录；在无权访问云盘的本地开发机上自动回退。"""
+        try:
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            self.output_dir = Path("/tmp/ai_studio_gateway_outputs")
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    def check_model_disk_status(self, model_id: str) -> Dict[str, object]:
+        """校验指定模型在磁盘上的就绪状态与缺失文件。"""
+        spec = self.model_specs[model_id]
+        missing: List[str] = []
+        if not spec.directory.exists():
+            missing = list(spec.required_files) or [str(spec.directory)]
+        else:
+            for rel in spec.required_files:
+                if not (spec.directory / rel).exists():
+                    missing.append(rel)
+        return {
+            "disk_ready": len(missing) == 0,
+            "model_dir": str(spec.directory),
+            "missing_files": missing,
+        }
+
+
+settings = Settings()

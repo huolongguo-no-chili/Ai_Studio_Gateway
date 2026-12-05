@@ -1,0 +1,846 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Studio 云端模型调度与测试中心</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+  <style>
+    body { font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; background: #f8fafc; color: #0f172a; }
+    .tab-active { background: #eef2ff; color: #4338ca; border-color: #c7d2fe; font-weight: 600; }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
+  <div id="toastBox" class="fixed top-4 right-4 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none px-4 sm:px-0"></div>
+
+  <header class="bg-white/95 backdrop-blur sticky top-0 z-30 border-b border-slate-200 shadow-sm">
+    <div class="max-w-7xl mx-auto px-4 py-3 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+      <div class="flex items-center gap-2.5">
+        <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 flex items-center justify-center text-white shadow-sm">
+          <i data-lucide="cpu" class="w-5 h-5"></i>
+        </div>
+        <div>
+          <div class="flex items-center gap-2">
+            <h1 class="text-base font-bold text-slate-900">AI Studio 模型调度控制台</h1>
+            <span id="statusBadge" class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
+              <span id="statusDot" class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+              <span id="statusText">连接中...</span>
+            </span>
+          </div>
+          <p class="text-xs text-slate-500">在线可视化测试 · 动态显存管理 · 附各模型独立 API 示范</p>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap sm:flex-nowrap items-center gap-2">
+        <div class="flex items-center gap-1.5 bg-slate-100 px-3 py-1.5 rounded-lg text-xs text-slate-600 font-mono truncate max-w-xs sm:max-w-md" id="currentOriginDisplay"></div>
+        <div class="relative w-44">
+          <input id="apiKeyInput" type="password" placeholder="输入 X-API-Key" oninput="onKeyEdit()" class="w-full pl-3 pr-8 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          <button type="button" onclick="toggleKeyVis()" class="absolute inset-y-0 right-2 flex items-center text-slate-400 hover:text-slate-600">
+            <i data-lucide="eye" class="w-3.5 h-3.5"></i>
+          </button>
+        </div>
+        <button type="button" onclick="refreshHealth(true)" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 inline-flex items-center gap-1 shrink-0">
+          <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+          <span>刷新状态</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="max-w-7xl mx-auto px-4 pb-2.5 overflow-x-auto">
+      <nav class="flex items-center gap-1.5 min-w-max">
+        <button type="button" id="tab-overview" onclick="goTab('overview')" class="px-3 py-1.5 rounded-lg text-xs sm:text-sm border border-transparent text-slate-600 hover:bg-slate-100 inline-flex items-center gap-1.5 tab-active">
+          <i data-lucide="layout-dashboard" class="w-4 h-4"></i><span>算力总览</span>
+        </button>
+        <button type="button" id="tab-video" onclick="goTab('video')" class="px-3 py-1.5 rounded-lg text-xs sm:text-sm border border-transparent text-slate-600 hover:bg-slate-100 inline-flex items-center gap-1.5">
+          <i data-lucide="clapperboard" class="w-4 h-4"></i><span>1. H3 有声视频</span>
+        </button>
+        <button type="button" id="tab-image" onclick="goTab('image')" class="px-3 py-1.5 rounded-lg text-xs sm:text-sm border border-transparent text-slate-600 hover:bg-slate-100 inline-flex items-center gap-1.5">
+          <i data-lucide="image" class="w-4 h-4"></i><span>2. FLUX.3 生图改图</span>
+        </button>
+        <button type="button" id="tab-separate" onclick="goTab('separate')" class="px-3 py-1.5 rounded-lg text-xs sm:text-sm border border-transparent text-slate-600 hover:bg-slate-100 inline-flex items-center gap-1.5">
+          <i data-lucide="split" class="w-4 h-4"></i><span>3. 人声伴奏分离</span>
+        </button>
+        <button type="button" id="tab-asr" onclick="goTab('asr')" class="px-3 py-1.5 rounded-lg text-xs sm:text-sm border border-transparent text-slate-600 hover:bg-slate-100 inline-flex items-center gap-1.5">
+          <i data-lucide="captions" class="w-4 h-4"></i><span>4. 语音转写对齐</span>
+        </button>
+        <button type="button" id="tab-translate" onclick="goTab('translate')" class="px-3 py-1.5 rounded-lg text-xs sm:text-sm border border-transparent text-slate-600 hover:bg-slate-100 inline-flex items-center gap-1.5">
+          <i data-lucide="languages" class="w-4 h-4"></i><span>5. 混元多语精翻</span>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="flex-1 max-w-7xl w-full mx-auto px-4 py-5 space-y-6">
+    <!-- TAB 0: 算力总览 -->
+    <section id="view-overview" class="space-y-5">
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm">
+          <div class="text-xs text-slate-500 mb-1">当前 GPU 实例</div>
+          <div id="gpuName" class="text-lg font-bold text-slate-900">检测中...</div>
+          <div id="pingLatency" class="text-xs text-emerald-600 mt-1">公网隧道直连就绪</div>
+        </div>
+        <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm">
+          <div class="text-xs text-slate-500 mb-1">可用显存 / 总显存</div>
+          <div class="flex items-baseline gap-1">
+            <span id="vramFree" class="text-lg font-bold text-slate-900">-- GB</span>
+            <span id="vramTotal" class="text-xs text-slate-500">/ -- GB</span>
+          </div>
+          <div class="w-full h-2 bg-slate-100 rounded-full overflow-hidden mt-2">
+            <div id="vramBar" class="h-full bg-emerald-500 rounded-full transition-all" style="width: 10%"></div>
+          </div>
+        </div>
+        <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm">
+          <div class="text-xs text-slate-500 mb-1">当前显存驻留模型</div>
+          <div id="residentName" class="text-lg font-bold text-slate-900">空闲待命</div>
+          <button type="button" onclick="unloadModels()" class="mt-1.5 px-2.5 py-1 rounded bg-rose-50 hover:bg-rose-100 text-rose-600 text-xs font-semibold">一键清空释放显存</button>
+        </div>
+        <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm">
+          <div class="text-xs text-slate-500 mb-1">外部 App 调用根地址</div>
+          <div id="baseApiCopyText" class="text-xs font-mono font-semibold text-indigo-700 truncate py-1"></div>
+          <button type="button" onclick="copyStr(state.origin)" class="mt-1 px-2.5 py-1 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold">复制 API 根地址</button>
+        </div>
+      </div>
+
+      <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5">
+        <h2 class="text-base font-bold text-slate-900 mb-1">六大模型服务列表（点击直接进入测试与查看 API 示范）</h2>
+        <p class="text-xs text-slate-500 mb-4">每个模型页面均包含【上半区：可视化在线测试】与【下半区：该模型专属 Python / JS / cURL 调用示范代码】</p>
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          <div onclick="goTab('video')" class="cursor-pointer rounded-xl border border-slate-200 p-4 hover:border-indigo-400 hover:shadow-sm transition bg-slate-50/50">
+            <div class="flex justify-between text-xs mb-1.5"><span class="px-2 py-0.5 rounded bg-violet-100 text-violet-800 font-semibold">有声视频</span><span class="font-mono text-slate-400">42 GB</span></div>
+            <div class="font-bold text-sm">1. MiniMax-H3 (fl2va + Turbo)</div>
+            <p class="text-xs text-slate-500 mt-1">文生有声视频 / 首帧图生有声视频，内置 4 步加速 LoRA。</p>
+            <div class="mt-3 text-xs font-semibold text-indigo-600">进入测试与查看 API →</div>
+          </div>
+          <div onclick="goTab('image')" class="cursor-pointer rounded-xl border border-slate-200 p-4 hover:border-indigo-400 hover:shadow-sm transition bg-slate-50/50">
+            <div class="flex justify-between text-xs mb-1.5"><span class="px-2 py-0.5 rounded bg-fuchsia-100 text-fuchsia-800 font-semibold">生图改图</span><span class="font-mono text-slate-400">19 GB</span></div>
+            <div class="font-bold text-sm">2. FLUX.3 Image Klein (BF16)</div>
+            <p class="text-xs text-slate-500 mt-1">16 步蒸馏高清文生图与参考图指令编辑，可一键送 H3 生视频。</p>
+            <div class="mt-3 text-xs font-semibold text-indigo-600">进入测试与查看 API →</div>
+          </div>
+          <div onclick="goTab('separate')" class="cursor-pointer rounded-xl border border-slate-200 p-4 hover:border-indigo-400 hover:shadow-sm transition bg-slate-50/50">
+            <div class="flex justify-between text-xs mb-1.5"><span class="px-2 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold">音频分离</span><span class="font-mono text-slate-400">610 MB</span></div>
+            <div class="font-bold text-sm">3. BS-RoFormer Viperx-1297</div>
+            <p class="text-xs text-slate-500 mt-1">SDR 12.98 榜首人声与立体声背景伴奏分离，输出双轨 WAV。</p>
+            <div class="mt-3 text-xs font-semibold text-indigo-600">进入测试与查看 API →</div>
+          </div>
+          <div onclick="goTab('asr')" class="cursor-pointer rounded-xl border border-slate-200 p-4 hover:border-indigo-400 hover:shadow-sm transition bg-slate-50/50">
+            <div class="flex justify-between text-xs mb-1.5"><span class="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold">语音转写 + 对齐</span><span class="font-mono text-slate-400">4.4 + 1.8 GB</span></div>
+            <div class="font-bold text-sm">4. Qwen3-ASR-1.7B + Aligner</div>
+            <p class="text-xs text-slate-500 mt-1">52 语种/方言高精度扒词 + 逐词时间戳对齐，支持导出 SRT。</p>
+            <div class="mt-3 text-xs font-semibold text-indigo-600">进入测试与查看 API →</div>
+          </div>
+          <div onclick="goTab('translate')" class="cursor-pointer rounded-xl border border-slate-200 p-4 hover:border-indigo-400 hover:shadow-sm transition bg-slate-50/50">
+            <div class="flex justify-between text-xs mb-1.5"><span class="px-2 py-0.5 rounded bg-sky-100 text-sky-800 font-semibold">多语精翻</span><span class="font-mono text-slate-400">14 GB</span></div>
+            <div class="font-bold text-sm">5. Tencent Hy-MT3-7B</div>
+            <p class="text-xs text-slate-500 mt-1">混元工业级多语种字幕与文本翻译，支持自定义术语锁定。</p>
+            <div class="mt-3 text-xs font-semibold text-indigo-600">进入测试与查看 API →</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 1: MiniMax-H3 有声视频 -->
+    <section id="view-video" class="hidden space-y-5">
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div class="lg:col-span-6 bg-white rounded-2xl border border-slate-200 p-5 space-y-3.5 shadow-sm">
+          <h2 class="text-base font-bold">🎬 MiniMax-H3 有声视频在线测试</h2>
+          <div>
+            <label for="vidPrompt" class="block text-xs font-semibold text-slate-600 mb-1">视频画面与声音提示词 (Prompt)</label>
+            <textarea id="vidPrompt" rows="4" oninput="renderAllSnippets()" class="w-full p-3 text-sm bg-slate-50 border border-slate-200 rounded-xl">A cinematic tracking shot of a silver sports car speeding down a neon cyberpunk street in heavy rain at night. Audio: deep throaty V8 engine roar, rain pattering, distant thunder.</textarea>
+          </div>
+          <div>
+            <label for="vidFirstFrame" class="block text-xs font-semibold text-slate-600 mb-1">首帧参考图 URL（选填，留空为文生视频；可在生图页一键传过来）</label>
+            <input id="vidFirstFrame" type="url" oninput="renderAllSnippets()" placeholder="https://..." class="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl" />
+          </div>
+          <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            <div>
+              <label for="vidSize" class="block text-xs font-semibold text-slate-600 mb-1">分辨率</label>
+              <select id="vidSize" onchange="renderAllSnippets()" class="w-full px-2.5 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl">
+                <option value="864x480">864×480 (16:9 推荐)</option>
+                <option value="480x864">480×864 (9:16 竖屏)</option>
+                <option value="640x640">640×640 (1:1 方形)</option>
+                <option value="1280x736">1280×736 (高清较慢)</option>
+              </select>
+            </div>
+            <div>
+              <label for="vidDur" class="block text-xs font-semibold text-slate-600 mb-1">时长 (秒)</label>
+              <input id="vidDur" type="number" min="3" max="15" value="5" oninput="renderAllSnippets()" class="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl" />
+            </div>
+            <div class="col-span-2 sm:col-span-1 flex items-end pb-1.5">
+              <label class="inline-flex items-center gap-2 cursor-pointer">
+                <input id="vidTurbo" type="checkbox" checked onchange="renderAllSnippets()" class="w-4 h-4 text-indigo-600 rounded" />
+                <span class="text-xs font-semibold text-slate-800">4步极速 LoRA</span>
+              </label>
+            </div>
+          </div>
+          <button type="button" id="btnRunVideo" onclick="runVideoTest()" class="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-sm transition">立即生成有声视频</button>
+        </div>
+
+        <div class="lg:col-span-6 bg-white rounded-2xl border border-slate-200 p-5 flex flex-col justify-between shadow-sm">
+          <div>
+            <div class="flex justify-between items-center mb-3">
+              <span class="text-sm font-bold">输出预览</span>
+              <span id="vidStatusTag" class="text-xs px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600">待提交</span>
+            </div>
+            <div id="vidPreview" class="w-full aspect-video bg-slate-900 rounded-xl flex items-center justify-center text-slate-400 text-xs p-4 text-center overflow-hidden">
+              提交后将自动后台轮询渲染进度（首次冷启动加载 42G 模型约需 2~4 分钟）
+            </div>
+          </div>
+          <div id="vidDownloadWrap" class="hidden mt-3 pt-3 border-t border-slate-100 text-right">
+            <a id="vidDownloadBtn" href="https://colab.research.google.com" target="_blank" rel="noopener noreferrer" class="inline-block px-3.5 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold">新窗口打开 / 下载 MP4</a>
+          </div>
+        </div>
+      </div>
+
+      <!-- MiniMax-H3 API 示范 -->
+      <div class="bg-slate-900 text-slate-100 rounded-2xl p-5 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span class="text-xs font-mono px-2 py-0.5 rounded bg-violet-600 text-white mr-2">POST /v1/video/generate</span>
+            <span class="text-sm font-bold">本模型 API 调用示范（已实时绑定上方参数与当前地址）</span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button type="button" onclick="setSnippetLang('py')" class="lang-pill px-2.5 py-1 rounded text-xs bg-indigo-600 text-white">Python</button>
+            <button type="button" onclick="setSnippetLang('js')" class="lang-pill px-2.5 py-1 rounded text-xs bg-slate-800 text-slate-300">JavaScript</button>
+            <button type="button" onclick="setSnippetLang('curl')" class="lang-pill px-2.5 py-1 rounded text-xs bg-slate-800 text-slate-300">cURL</button>
+            <button type="button" onclick="copyById('code-video')" class="ml-2 px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold">复制代码</button>
+          </div>
+        </div>
+        <pre id="code-video" class="text-xs font-mono text-emerald-300 overflow-x-auto leading-relaxed whitespace-pre-wrap"></pre>
+      </div>
+    </section>
+
+    <!-- TAB 2: FLUX.3 生图改图 -->
+    <section id="view-image" class="hidden space-y-5">
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div class="lg:col-span-6 bg-white rounded-2xl border border-slate-200 p-5 space-y-3.5 shadow-sm">
+          <h2 class="text-base font-bold">🎨 FLUX.3 Image Klein 在线测试</h2>
+          <div>
+            <label for="imgPrompt" class="block text-xs font-semibold text-slate-600 mb-1">图像描述提示词 (Prompt)</label>
+            <textarea id="imgPrompt" rows="4" oninput="renderAllSnippets()" class="w-full p-3 text-sm bg-slate-50 border border-slate-200 rounded-xl">Close-up cinematic portrait photograph of a young cyberpunk detective under a translucent umbrella on a rain-slicked neon alley at night, crisp skin texture, 85mm lens.</textarea>
+          </div>
+          <div>
+            <label for="imgRefUrl" class="block text-xs font-semibold text-slate-600 mb-1">参考原图 URL（选填，留空为文生图；填入图片直链为指令改图）</label>
+            <input id="imgRefUrl" type="url" oninput="renderAllSnippets()" placeholder="https://..." class="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl" />
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label for="imgSize" class="block text-xs font-semibold text-slate-600 mb-1">输出尺寸</label>
+              <select id="imgSize" onchange="renderAllSnippets()" class="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl">
+                <option value="1024x1024">1024×1024 (1:1)</option>
+                <option value="1360x768">1360×768 (16:9 横屏)</option>
+                <option value="768x1360">768×1360 (9:16 竖屏)</option>
+              </select>
+            </div>
+            <div>
+              <label for="imgSteps" class="block text-xs font-semibold text-slate-600 mb-1">采样步数 (默认 16)</label>
+              <input id="imgSteps" type="number" min="8" max="50" value="16" oninput="renderAllSnippets()" class="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl" />
+            </div>
+          </div>
+          <button type="button" id="btnRunImage" onclick="runImageTest()" class="w-full py-2.5 rounded-xl bg-fuchsia-600 hover:bg-fuchsia-700 text-white font-semibold text-sm transition">立即生成图像</button>
+        </div>
+
+        <div class="lg:col-span-6 bg-white rounded-2xl border border-slate-200 p-5 flex flex-col justify-between shadow-sm">
+          <div>
+            <div class="flex justify-between items-center mb-3">
+              <span class="text-sm font-bold">成图预览</span>
+              <span id="imgStatusTag" class="text-xs px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600">待提交</span>
+            </div>
+            <div id="imgPreview" class="w-full min-h-[260px] bg-slate-100 rounded-xl flex items-center justify-center text-slate-400 text-xs p-4 text-center">
+              生成完成后在此展示高清 PNG
+            </div>
+          </div>
+          <div id="imgActionWrap" class="hidden mt-3 pt-3 border-t border-slate-100 flex flex-wrap justify-between gap-2">
+            <button type="button" onclick="pipeImgToVideo()" class="px-3.5 py-1.5 rounded-lg bg-violet-600 text-white text-xs font-semibold">将此图送入 H3 当首帧生视频</button>
+            <a id="imgDownloadBtn" href="https://colab.research.google.com" target="_blank" rel="noopener noreferrer" class="px-3.5 py-1.5 rounded-lg bg-slate-800 text-white text-xs font-semibold">查看原图 / 下载</a>
+          </div>
+        </div>
+      </div>
+
+      <!-- FLUX.3 API 示范 -->
+      <div class="bg-slate-900 text-slate-100 rounded-2xl p-5 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span class="text-xs font-mono px-2 py-0.5 rounded bg-fuchsia-600 text-white mr-2">POST /v1/image/generate</span>
+            <span class="text-sm font-bold">本模型 API 调用示范</span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button type="button" onclick="setSnippetLang('py')" class="lang-pill px-2.5 py-1 rounded text-xs bg-indigo-600 text-white">Python</button>
+            <button type="button" onclick="setSnippetLang('js')" class="lang-pill px-2.5 py-1 rounded text-xs bg-slate-800 text-slate-300">JavaScript</button>
+            <button type="button" onclick="setSnippetLang('curl')" class="lang-pill px-2.5 py-1 rounded text-xs bg-slate-800 text-slate-300">cURL</button>
+            <button type="button" onclick="copyById('code-image')" class="ml-2 px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold">复制代码</button>
+          </div>
+        </div>
+        <pre id="code-image" class="text-xs font-mono text-emerald-300 overflow-x-auto leading-relaxed whitespace-pre-wrap"></pre>
+      </div>
+    </section>
+
+    <!-- TAB 3: BS-RoFormer 人声伴奏分离 -->
+    <section id="view-separate" class="hidden space-y-5">
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div class="lg:col-span-5 bg-white rounded-2xl border border-slate-200 p-5 space-y-4 shadow-sm">
+          <h2 class="text-base font-bold">🎵 BS-RoFormer 人声伴奏分离测试</h2>
+          <div>
+            <label for="sepFile" class="block text-xs font-semibold text-slate-600 mb-1">上传本地音频或视频文件</label>
+            <input id="sepFile" type="file" accept="audio/*,video/*" class="w-full text-xs bg-slate-50 border border-slate-200 rounded-xl p-2" />
+          </div>
+          <div>
+            <label for="sepUrl" class="block text-xs font-semibold text-slate-600 mb-1">或者填入音频直链 URL</label>
+            <input id="sepUrl" type="url" placeholder="https://..." class="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl" />
+          </div>
+          <button type="button" id="btnRunSep" onclick="runSeparateTest()" class="w-full py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-semibold text-sm transition">开始分离人声与背景伴奏</button>
+        </div>
+
+        <div class="lg:col-span-7 bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
+          <div class="text-sm font-bold mb-3">分离音轨试听与下载</div>
+          <div id="sepOutput" class="min-h-[180px] bg-slate-50 rounded-xl p-4 flex items-center justify-center text-xs text-slate-400">
+            上传文件后点击分离，将在此生成纯人声与纯伴奏两条在线播放器
+          </div>
+        </div>
+      </div>
+
+      <!-- BS-RoFormer API 示范 -->
+      <div class="bg-slate-900 text-slate-100 rounded-2xl p-5 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span class="text-xs font-mono px-2 py-0.5 rounded bg-amber-600 text-white mr-2">POST /v1/audio/separate</span>
+            <span class="text-sm font-bold">本模型 API 调用示范</span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button type="button" onclick="setSnippetLang('py')" class="lang-pill px-2.5 py-1 rounded text-xs bg-indigo-600 text-white">Python</button>
+            <button type="button" onclick="setSnippetLang('js')" class="lang-pill px-2.5 py-1 rounded text-xs bg-slate-800 text-slate-300">JavaScript</button>
+            <button type="button" onclick="setSnippetLang('curl')" class="lang-pill px-2.5 py-1 rounded text-xs bg-slate-800 text-slate-300">cURL</button>
+            <button type="button" onclick="copyById('code-separate')" class="ml-2 px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold">复制代码</button>
+          </div>
+        </div>
+        <pre id="code-separate" class="text-xs font-mono text-emerald-300 overflow-x-auto leading-relaxed whitespace-pre-wrap"></pre>
+      </div>
+    </section>
+
+    <!-- TAB 4: Qwen3-ASR 语音转写对齐 -->
+    <section id="view-asr" class="hidden space-y-5">
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div class="lg:col-span-5 bg-white rounded-2xl border border-slate-200 p-5 space-y-4 shadow-sm">
+          <h2 class="text-base font-bold">📝 Qwen3-ASR 扒词 + 逐字时间轴测试</h2>
+          <div>
+            <label for="asrFile" class="block text-xs font-semibold text-slate-600 mb-1">上传音频文件</label>
+            <input id="asrFile" type="file" accept="audio/*,video/*" class="w-full text-xs bg-slate-50 border border-slate-200 rounded-xl p-2" />
+          </div>
+          <div>
+            <label for="asrUrl" class="block text-xs font-semibold text-slate-600 mb-1">或者填入音频 URL</label>
+            <input id="asrUrl" type="url" placeholder="https://..." class="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl" />
+          </div>
+          <div class="flex items-center justify-between gap-2">
+            <select id="asrLang" class="px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl">
+              <option value="">自动检测语种 (Auto)</option>
+              <option value="Chinese">中文普通话</option>
+              <option value="Cantonese">粤语</option>
+              <option value="English">英语</option>
+              <option value="Japanese">日语</option>
+            </select>
+            <label class="inline-flex items-center gap-1.5 text-xs font-semibold">
+              <input id="asrTs" type="checkbox" checked class="w-4 h-4 rounded text-emerald-600" />
+              <span>输出逐词时间戳</span>
+            </label>
+          </div>
+          <button type="button" id="btnRunAsr" onclick="runAsrTest()" class="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm transition">开始识别并对齐时间轴</button>
+        </div>
+
+        <div class="lg:col-span-7 bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <span class="text-sm font-bold">识别文本与时间轴结果</span>
+            <div id="asrTools" class="hidden flex gap-2">
+              <button type="button" onclick="downloadSrt()" class="px-3 py-1 rounded-lg bg-emerald-600 text-white text-xs font-semibold">导出 SRT 字幕</button>
+              <button type="button" onclick="pipeAsrToTranslate()" class="px-3 py-1 rounded-lg bg-sky-600 text-white text-xs font-semibold">送入混元精翻</button>
+            </div>
+          </div>
+          <div id="asrOutput" class="min-h-[180px] bg-slate-50 rounded-xl p-4 flex items-center justify-center text-xs text-slate-400">
+            识别完成后在此显示语种、完整台词及逐词毫秒级时间戳
+          </div>
+        </div>
+      </div>
+
+      <!-- Qwen3-ASR API 示范 -->
+      <div class="bg-slate-900 text-slate-100 rounded-2xl p-5 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span class="text-xs font-mono px-2 py-0.5 rounded bg-emerald-600 text-white mr-2">POST /v1/audio/transcribe</span>
+            <span class="text-sm font-bold">本模型 API 调用示范</span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button type="button" onclick="setSnippetLang('py')" class="lang-pill px-2.5 py-1 rounded text-xs bg-indigo-600 text-white">Python</button>
+            <button type="button" onclick="setSnippetLang('js')" class="lang-pill px-2.5 py-1 rounded text-xs bg-slate-800 text-slate-300">JavaScript</button>
+            <button type="button" onclick="setSnippetLang('curl')" class="lang-pill px-2.5 py-1 rounded text-xs bg-slate-800 text-slate-300">cURL</button>
+            <button type="button" onclick="copyById('code-asr')" class="ml-2 px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold">复制代码</button>
+          </div>
+        </div>
+        <pre id="code-asr" class="text-xs font-mono text-emerald-300 overflow-x-auto leading-relaxed whitespace-pre-wrap"></pre>
+      </div>
+    </section>
+
+    <!-- TAB 5: Hy-MT3 混元精翻 -->
+    <section id="view-translate" class="hidden space-y-5">
+      <div class="bg-white rounded-2xl border border-slate-200 p-5 space-y-4 shadow-sm">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h2 class="text-base font-bold">🌐 Tencent Hy-MT3-7B 多语种精翻测试</h2>
+          <div class="flex items-center gap-2">
+            <select id="mtLang" onchange="renderAllSnippets()" class="px-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg font-medium">
+              <option value="Chinese">译为：简体中文 (Chinese)</option>
+              <option value="English">译为：英语 (English)</option>
+              <option value="Japanese">译为：日语 (Japanese)</option>
+              <option value="Korean">译为：韩语 (Korean)</option>
+              <option value="Spanish">译为：西班牙语 (Spanish)</option>
+              <option value="French">译为：法语 (French)</option>
+            </select>
+            <button type="button" id="btnRunMt" onclick="runTranslateTest()" class="px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold">立即翻译</button>
+          </div>
+        </div>
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <textarea id="mtInput" rows="6" oninput="renderAllSnippets()" class="w-full p-3 text-sm bg-slate-50 border border-slate-200 rounded-xl">All six multimodal models are now deployed behind a unified cloud API gateway with automatic GPU memory scheduling.</textarea>
+          <textarea id="mtOutput" rows="6" readonly placeholder="译文将显示在此处（首次冷启动加载 14G 模型约需 15~20 秒，后续秒回）..." class="w-full p-3 text-sm bg-sky-50/40 border border-slate-200 rounded-xl"></textarea>
+        </div>
+        <input id="mtGlossary" type="text" oninput="renderAllSnippets()" placeholder="可选术语表（逗号分隔，例如：API gateway=接口网关, GPU=显卡）" class="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl font-mono" />
+      </div>
+
+      <!-- Hy-MT3 API 示范 -->
+      <div class="bg-slate-900 text-slate-100 rounded-2xl p-5 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span class="text-xs font-mono px-2 py-0.5 rounded bg-sky-600 text-white mr-2">POST /v1/text/translate</span>
+            <span class="text-sm font-bold">本模型 API 调用示范</span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button type="button" onclick="setSnippetLang('py')" class="lang-pill px-2.5 py-1 rounded text-xs bg-indigo-600 text-white">Python</button>
+            <button type="button" onclick="setSnippetLang('js')" class="lang-pill px-2.5 py-1 rounded text-xs bg-slate-800 text-slate-300">JavaScript</button>
+            <button type="button" onclick="setSnippetLang('curl')" class="lang-pill px-2.5 py-1 rounded text-xs bg-slate-800 text-slate-300">cURL</button>
+            <button type="button" onclick="copyById('code-translate')" class="ml-2 px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold">复制代码</button>
+          </div>
+        </div>
+        <pre id="code-translate" class="text-xs font-mono text-emerald-300 overflow-x-auto leading-relaxed whitespace-pre-wrap"></pre>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const state = {
+      origin: window.location.origin.startsWith("http") ? window.location.origin : "https://your-tunnel.trycloudflare.com",
+      apiKey: "",
+      lang: "py",
+      lastImgUrl: "",
+      lastAsrText: "",
+      lastAsrTs: [],
+      vidTimer: null,
+      imgTimer: null
+    };
+
+    function toast(msg, kind) {
+      const box = document.getElementById("toastBox");
+      const d = document.createElement("div");
+      const bg = kind === "err" ? "bg-rose-600" : kind === "ok" ? "bg-emerald-600" : "bg-slate-900";
+      d.className = "pointer-events-auto px-4 py-2.5 rounded-xl text-white text-xs sm:text-sm shadow-lg font-medium " + bg;
+      d.textContent = msg;
+      box.appendChild(d);
+      setTimeout(function () { if (d.parentNode) d.parentNode.removeChild(d); }, 3500);
+    }
+
+    function esc(s) {
+      return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    }
+
+    function initAuth() {
+      const params = new URLSearchParams(window.location.search);
+      const urlKey = params.get("key");
+      if (urlKey) {
+        state.apiKey = urlKey;
+        try { localStorage.setItem("aistudio_key", urlKey); } catch (e) {}
+        if (window.history && window.history.replaceState) {
+          window.history.replaceState({}, document.title, window.location.pathname);
+        }
+      } else {
+        try { state.apiKey = localStorage.getItem("aistudio_key") || "sk-studio-8888"; } catch (e) { state.apiKey = "sk-studio-8888"; }
+      }
+      document.getElementById("apiKeyInput").value = state.apiKey;
+      document.getElementById("currentOriginDisplay").textContent = state.origin;
+      document.getElementById("baseApiCopyText").textContent = state.origin;
+    }
+
+    function onKeyEdit() {
+      state.apiKey = document.getElementById("apiKeyInput").value.trim();
+      try { localStorage.setItem("aistudio_key", state.apiKey); } catch (e) {}
+      renderAllSnippets();
+    }
+
+    function toggleKeyVis() {
+      const el = document.getElementById("apiKeyInput");
+      el.type = el.type === "password" ? "text" : "password";
+    }
+
+    function goTab(name) {
+      ["overview", "video", "image", "separate", "asr", "translate"].forEach(function (t) {
+        document.getElementById("view-" + t).classList.toggle("hidden", t !== name);
+        document.getElementById("tab-" + t).classList.toggle("tab-active", t === name);
+      });
+      renderAllSnippets();
+    }
+
+    async function refreshHealth(manual) {
+      const t0 = Date.now();
+      try {
+        const r = await fetch(state.origin + "/v1/health");
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        const d = await r.json();
+        const ms = Date.now() - t0;
+        const free = Number(d.vram_free_gb || 0);
+        const total = Number(d.vram_total_gb || 22);
+        const usedPct = total > 0 ? Math.min(100, Math.max(4, Math.round(((total - free) / total) * 100))) : 5;
+        const mapName = { hy_mt3: "Hy-MT3-7B (翻译)", flux3: "FLUX.3 Klein (生图)", comfy_h3: "MiniMax-H3 (视频)" };
+
+        document.getElementById("gpuName").textContent = d.gpu || "NVIDIA GPU";
+        document.getElementById("pingLatency").textContent = "在线 · 延迟 " + ms + " ms";
+        document.getElementById("vramFree").textContent = free.toFixed(2) + " GB";
+        document.getElementById("vramTotal").textContent = "/ " + total.toFixed(2) + " GB";
+        document.getElementById("vramBar").style.width = usedPct + "%";
+        document.getElementById("residentName").textContent = d.resident_model ? (mapName[d.resident_model] || d.resident_model) : "空闲待命";
+        document.getElementById("statusText").textContent = "在线 · " + (d.gpu || "GPU");
+        document.getElementById("statusBadge").className = "inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200";
+        if (manual) toast("算力节点在线，空闲显存 " + free.toFixed(2) + " GB", "ok");
+      } catch (e) {
+        document.getElementById("statusText").textContent = "连接断开";
+        document.getElementById("statusBadge").className = "inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium bg-rose-50 text-rose-700 border border-rose-200";
+        if (manual) toast("连接失败，请确认 Colab 正在运行", "err");
+      }
+    }
+
+    async function unloadModels() {
+      try {
+        const r = await fetch(state.origin + "/v1/system/unload", { method: "POST", headers: { "X-API-Key": state.apiKey } });
+        if (!r.ok) throw new Error("鉴权失败或连接异常");
+        toast("已清空释放全部 GPU 显存", "ok");
+        refreshHealth(false);
+      } catch (e) { toast(e.message, "err"); }
+    }
+
+    async function runVideoTest() {
+      const [w, h] = document.getElementById("vidSize").value.split("x").map(Number);
+      const body = {
+        prompt: document.getElementById("vidPrompt").value.trim(),
+        width: w, height: h,
+        duration_sec: Number(document.getElementById("vidDur").value) || 5,
+        use_turbo_lora: document.getElementById("vidTurbo").checked,
+        first_frame_url: document.getElementById("vidFirstFrame").value.trim() || null
+      };
+      const btn = document.getElementById("btnRunVideo");
+      const tag = document.getElementById("vidStatusTag");
+      const box = document.getElementById("vidPreview");
+      btn.disabled = true; btn.classList.add("opacity-60");
+      tag.textContent = "提交中...";
+      try {
+        const r = await fetch(state.origin + "/v1/video/generate", {
+          method: "POST", headers: { "Content-Type": "application/json", "X-API-Key": state.apiKey }, body: JSON.stringify(body)
+        });
+        if (!r.ok) throw new Error(await r.text());
+        const { task_id } = await r.json();
+        toast("视频任务已入队: " + task_id, "ok");
+        if (state.vidTimer) clearInterval(state.vidTimer);
+        const t0 = Date.now();
+        box.innerHTML = '<div class="text-white text-xs space-y-2"><div class="w-8 h-8 border-4 border-indigo-400 border-t-transparent rounded-full animate-spin mx-auto"></div><div id="vidSec">正在渲染有声视频 (0s)...</div></div>';
+        state.vidTimer = setInterval(async function () {
+          const s = Math.round((Date.now() - t0) / 1000);
+          const el = document.getElementById("vidSec");
+          if (el) el.textContent = "任务 " + task_id + " 渲染中 (" + s + "s)...";
+          const pr = await fetch(state.origin + "/v1/tasks/" + task_id, { headers: { "X-API-Key": state.apiKey } });
+          if (!pr.ok) return;
+          const td = await pr.json();
+          tag.textContent = td.status + " (" + s + "s)";
+          if (td.status === "succeeded") {
+            clearInterval(state.vidTimer);
+            btn.disabled = false; btn.classList.remove("opacity-60");
+            tag.textContent = "已完成";
+            box.innerHTML = '<video controls autoplay class="w-full h-full object-contain bg-black" src="' + esc(td.url) + '"></video>';
+            document.getElementById("vidDownloadWrap").classList.remove("hidden");
+            document.getElementById("vidDownloadBtn").href = td.url;
+            refreshHealth(false);
+            toast("有声视频生成完成！", "ok");
+          } else if (td.status === "failed") {
+            clearInterval(state.vidTimer);
+            btn.disabled = false; btn.classList.remove("opacity-60");
+            tag.textContent = "失败";
+            box.innerHTML = '<div class="text-rose-400 p-3 break-all">' + esc(td.error) + '</div>';
+          }
+        }, 3000);
+      } catch (e) {
+        btn.disabled = false; btn.classList.remove("opacity-60");
+        toast("提交失败: " + e.message, "err");
+      }
+    }
+
+    async function runImageTest() {
+      const [w, h] = document.getElementById("imgSize").value.split("x").map(Number);
+      const body = {
+        prompt: document.getElementById("imgPrompt").value.trim(),
+        width: w, height: h,
+        steps: Number(document.getElementById("imgSteps").value) || 16,
+        ref_image_url: document.getElementById("imgRefUrl").value.trim() || null
+      };
+      const btn = document.getElementById("btnRunImage");
+      const tag = document.getElementById("imgStatusTag");
+      const box = document.getElementById("imgPreview");
+      btn.disabled = true; btn.classList.add("opacity-60");
+      try {
+        const r = await fetch(state.origin + "/v1/image/generate", {
+          method: "POST", headers: { "Content-Type": "application/json", "X-API-Key": state.apiKey }, body: JSON.stringify(body)
+        });
+        if (!r.ok) throw new Error(await r.text());
+        const { task_id } = await r.json();
+        if (state.imgTimer) clearInterval(state.imgTimer);
+        const t0 = Date.now();
+        box.innerHTML = '<div class="text-slate-600 text-xs space-y-2"><div class="w-8 h-8 border-4 border-fuchsia-500 border-t-transparent rounded-full animate-spin mx-auto"></div><div id="imgSec">正在绘制图像 (0s)...</div></div>';
+        state.imgTimer = setInterval(async function () {
+          const s = Math.round((Date.now() - t0) / 1000);
+          const el = document.getElementById("imgSec");
+          if (el) el.textContent = "绘制中 (" + s + "s)...";
+          const pr = await fetch(state.origin + "/v1/tasks/" + task_id, { headers: { "X-API-Key": state.apiKey } });
+          if (!pr.ok) return;
+          const td = await pr.json();
+          tag.textContent = td.status + " (" + s + "s)";
+          if (td.status === "succeeded") {
+            clearInterval(state.imgTimer);
+            btn.disabled = false; btn.classList.remove("opacity-60");
+            tag.textContent = "已完成";
+            state.lastImgUrl = td.url;
+            box.innerHTML = '<img src="' + esc(td.url) + '" alt="Generated" class="max-w-full max-h-[380px] rounded-lg shadow object-contain" />';
+            document.getElementById("imgActionWrap").classList.remove("hidden");
+            document.getElementById("imgDownloadBtn").href = td.url;
+            refreshHealth(false);
+            toast("图像生成完成！", "ok");
+          } else if (td.status === "failed") {
+            clearInterval(state.imgTimer);
+            btn.disabled = false; btn.classList.remove("opacity-60");
+            tag.textContent = "失败";
+            box.innerHTML = '<div class="text-rose-600 p-3 break-all">' + esc(td.error) + '</div>';
+          }
+        }, 2500);
+      } catch (e) {
+        btn.disabled = false; btn.classList.remove("opacity-60");
+        toast("生图失败: " + e.message, "err");
+      }
+    }
+
+    function pipeImgToVideo() {
+      if (!state.lastImgUrl) return;
+      document.getElementById("vidFirstFrame").value = state.lastImgUrl;
+      goTab("video");
+      toast("已填入首帧图 URL，可直接生成视频！", "ok");
+    }
+
+    async function runSeparateTest() {
+      const f = document.getElementById("sepFile").files[0];
+      const u = document.getElementById("sepUrl").value.trim();
+      if (!f && !u) { toast("请上传音视频文件或填入 URL", "err"); return; }
+      const fd = new FormData();
+      if (f) fd.append("file", f);
+      if (u) fd.append("audio_url", u);
+      const btn = document.getElementById("btnRunSep");
+      const box = document.getElementById("sepOutput");
+      btn.disabled = true; btn.classList.add("opacity-60");
+      box.innerHTML = '<div class="text-slate-600 text-xs">正在用 BS-RoFormer 剥离人声与伴奏...</div>';
+      try {
+        const r = await fetch(state.origin + "/v1/audio/separate", { method: "POST", headers: { "X-API-Key": state.apiKey }, body: fd });
+        if (!r.ok) throw new Error(await r.text());
+        const d = await r.json();
+        box.className = "space-y-3";
+        box.innerHTML = (d.urls || []).map(function (url, idx) {
+          const name = (d.files || [])[idx] || ("音轨 " + (idx + 1));
+          return '<div class="p-3 bg-white rounded-xl border border-slate-200 space-y-1.5">' +
+            '<div class="flex justify-between text-xs font-semibold"><span>' + esc(name) + '</span><a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer" class="text-indigo-600">下载 WAV</a></div>' +
+            '<audio controls class="w-full h-9" src="' + esc(url) + '"></audio></div>';
+        }).join("");
+        refreshHealth(false);
+        toast("人声与伴奏分离完成！", "ok");
+      } catch (e) {
+        box.innerHTML = '<div class="text-rose-600 text-xs break-all">' + esc(e.message) + '</div>';
+      } finally { btn.disabled = false; btn.classList.remove("opacity-60"); }
+    }
+
+    async function runAsrTest() {
+      const f = document.getElementById("asrFile").files[0];
+      const u = document.getElementById("asrUrl").value.trim();
+      if (!f && !u) { toast("请上传音频文件或填入 URL", "err"); return; }
+      const fd = new FormData();
+      if (f) fd.append("file", f);
+      if (u) fd.append("audio_url", u);
+      const lang = document.getElementById("asrLang").value;
+      if (lang) fd.append("language", lang);
+      fd.append("return_timestamps", document.getElementById("asrTs").checked ? "true" : "false");
+
+      const btn = document.getElementById("btnRunAsr");
+      const box = document.getElementById("asrOutput");
+      btn.disabled = true; btn.classList.add("opacity-60");
+      box.innerHTML = '<div class="text-slate-600 text-xs">正在运行 Qwen3-ASR 识别与时间轴对齐...</div>';
+      try {
+        const r = await fetch(state.origin + "/v1/audio/transcribe", { method: "POST", headers: { "X-API-Key": state.apiKey }, body: fd });
+        if (!r.ok) throw new Error(await r.text());
+        const d = await r.json();
+        state.lastAsrText = d.text || "";
+        state.lastAsrTs = Array.isArray(d.timestamps) ? d.timestamps : [];
+        document.getElementById("asrTools").classList.remove("hidden");
+        const chips = state.lastAsrTs.slice(0, 150).map(function (t) {
+          return '<span class="px-2 py-0.5 bg-white border border-slate-200 rounded text-[11px] font-mono">' + esc(typeof t === "object" ? JSON.stringify(t) : t) + '</span>';
+        }).join("");
+        box.className = "space-y-3 text-left";
+        box.innerHTML = '<div class="text-xs font-semibold text-emerald-700">检测语种：' + esc(d.language || "自动") + '</div>' +
+          '<div class="p-3 bg-white rounded-xl border border-slate-200 text-sm whitespace-pre-wrap">' + esc(state.lastAsrText) + '</div>' +
+          (chips ? '<div class="flex flex-wrap gap-1.5 max-h-40 overflow-y-auto pt-2">' + chips + '</div>' : '');
+        toast("语音识别完成！", "ok");
+      } catch (e) {
+        box.innerHTML = '<div class="text-rose-600 text-xs break-all">' + esc(e.message) + '</div>';
+      } finally { btn.disabled = false; btn.classList.remove("opacity-60"); }
+    }
+
+    function fmtSrt(sec) {
+      const n = Math.max(0, Number(sec) || 0);
+      const h = String(Math.floor(n / 3600)).padStart(2, "0");
+      const m = String(Math.floor((n % 3600) / 60)).padStart(2, "0");
+      const s = String(Math.floor(n % 60)).padStart(2, "0");
+      const ms = String(Math.round((n - Math.floor(n)) * 1000)).padStart(3, "0");
+      return h + ":" + m + ":" + s + "," + ms;
+    }
+
+    function downloadSrt() {
+      let rows = [];
+      if (state.lastAsrTs.length) {
+        state.lastAsrTs.forEach(function (it, i) {
+          const st = (it && (it.start ?? it.start_time ?? it[0])) ?? (i * 2);
+          const ed = (it && (it.end ?? it.end_time ?? it[1])) ?? (Number(st) + 1.5);
+          const tx = (it && (it.text ?? it.word ?? it.token ?? it[2])) ?? String(it);
+          rows.push((i + 1) + "\n" + fmtSrt(st) + " --> " + fmtSrt(ed) + "\n" + tx + "\n");
+        });
+      } else {
+        rows.push("1\n00:00:00,000 --> 00:00:08,000\n" + state.lastAsrText + "\n");
+      }
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([rows.join("\n")], { type: "text/plain;charset=utf-8" }));
+      a.download = "subtitles.srt";
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    }
+
+    function pipeAsrToTranslate() {
+      document.getElementById("mtInput").value = state.lastAsrText;
+      goTab("translate");
+    }
+
+    async function runTranslateTest() {
+      const text = document.getElementById("mtInput").value.trim();
+      const target_lang = document.getElementById("mtLang").value;
+      const gRaw = document.getElementById("mtGlossary").value.trim();
+      let glossary = null;
+      if (gRaw) {
+        glossary = {};
+        gRaw.split(/[,，]/).forEach(function (pair) {
+          const p = pair.split("=");
+          if (p.length === 2 && p[0].trim()) glossary[p[0].trim()] = p[1].trim();
+        });
+      }
+      const btn = document.getElementById("btnRunMt");
+      const out = document.getElementById("mtOutput");
+      btn.disabled = true; btn.classList.add("opacity-60");
+      out.value = "正在调用 Hy-MT3-7B 翻译中...";
+      try {
+        const r = await fetch(state.origin + "/v1/text/translate", {
+          method: "POST", headers: { "Content-Type": "application/json", "X-API-Key": state.apiKey },
+          body: JSON.stringify({ text: text, target_lang: target_lang, glossary: glossary })
+        });
+        if (!r.ok) throw new Error(await r.text());
+        const d = await r.json();
+        out.value = d.translated_text || "";
+        refreshHealth(false);
+        toast("翻译完成！", "ok");
+      } catch (e) { out.value = "错误: " + e.message; }
+      finally { btn.disabled = false; btn.classList.remove("opacity-60"); }
+    }
+
+    function setSnippetLang(l) {
+      state.lang = l;
+      document.querySelectorAll(".lang-pill").forEach(function (b) {
+        const match = (l === "py" && b.textContent === "Python") || (l === "js" && b.textContent === "JavaScript") || (l === "curl" && b.textContent === "cURL");
+        b.className = match ? "lang-pill px-2.5 py-1 rounded text-xs bg-indigo-600 text-white" : "lang-pill px-2.5 py-1 rounded text-xs bg-slate-800 text-slate-300";
+      });
+      renderAllSnippets();
+    }
+
+    function renderAllSnippets() {
+      const u = state.origin;
+      const k = state.apiKey || "sk-studio-8888";
+      const l = state.lang;
+
+      // 1. Video
+      const [vw, vh] = (document.getElementById("vidSize").value || "864x480").split("x");
+      const vp = document.getElementById("vidPrompt").value.trim();
+      const vd = document.getElementById("vidDur").value || 5;
+      const vt = document.getElementById("vidTurbo").checked;
+      document.getElementById("code-video").textContent = l === "py"
+        ? `import time, requests\n\nBASE = "${u}"\nHEADERS = {"X-API-Key": "${k}"}\n\n# 1. 提交异步有声视频任务\njob = requests.post(f"{BASE}/v1/video/generate", headers=HEADERS, json={\n    "prompt": ${JSON.stringify(vp)},\n    "width": ${vw}, "height": ${vh}, "duration_sec": ${vd}, "use_turbo_lora": ${vt ? "True" : "False"}\n}).json()\n\n# 2. 轮询直到渲染完成\nwhile True:\n    res = requests.get(f"{BASE}/v1/tasks/{job['task_id']}", headers=HEADERS).json()\n    if res["status"] in ("succeeded", "failed"):\n        print("视频下载链接:", res.get("url") or res.get("error"))\n        break\n    time.sleep(3)`
+        : l === "js"
+        ? `const res = await fetch("${u}/v1/video/generate", {\n  method: "POST",\n  headers: { "Content-Type": "application/json", "X-API-Key": "${k}" },\n  body: JSON.stringify({ prompt: ${JSON.stringify(vp)}, width: ${vw}, height: ${vh}, duration_sec: ${vd}, use_turbo_lora: ${vt} })\n});\nconst { task_id } = await res.json();\n// 随后每 3 秒 GET ${u}/v1/tasks/\${task_id} 即可获取成品 MP4 的 url`
+        : `curl -X POST "${u}/v1/video/generate" \\\n  -H "Content-Type: application/json" \\\n  -H "X-API-Key: ${k}" \\\n  -d '{"prompt": ${JSON.stringify(vp)}, "width": ${vw}, "height": ${vh}, "duration_sec": ${vd}, "use_turbo_lora": ${vt}}'`;
+
+      // 2. Image
+      const [iw, ih] = (document.getElementById("imgSize").value || "1024x1024").split("x");
+      const ip = document.getElementById("imgPrompt").value.trim();
+      const is = document.getElementById("imgSteps").value || 16;
+      document.getElementById("code-image").textContent = l === "py"
+        ? `import time, requests\n\nBASE = "${u}"\nHEADERS = {"X-API-Key": "${k}"}\n\njob = requests.post(f"{BASE}/v1/image/generate", headers=HEADERS, json={\n    "prompt": ${JSON.stringify(ip)},\n    "width": ${iw}, "height": ${ih}, "steps": ${is},\n    "ref_image_url": None  # 填入图片链接即为改图模式\n}).json()\n\nwhile True:\n    res = requests.get(f"{BASE}/v1/tasks/{job['task_id']}", headers=HEADERS).json()\n    if res["status"] in ("succeeded", "failed"):\n        print("图片地址:", res.get("url") or res.get("error"))\n        break\n    time.sleep(2)`
+        : l === "js"
+        ? `const res = await fetch("${u}/v1/image/generate", {\n  method: "POST",\n  headers: { "Content-Type": "application/json", "X-API-Key": "${k}" },\n  body: JSON.stringify({ prompt: ${JSON.stringify(ip)}, width: ${iw}, height: ${ih}, steps: ${is} })\n});\nconst { task_id } = await res.json();`
+        : `curl -X POST "${u}/v1/image/generate" \\\n  -H "Content-Type: application/json" \\\n  -H "X-API-Key: ${k}" \\\n  -d '{"prompt": ${JSON.stringify(ip)}, "width": ${iw}, "height": ${ih}, "steps": ${is}}'`;
+
+      // 3. Separate
+      document.getElementById("code-separate").textContent = l === "py"
+        ? `import requests\n\nwith open("input_video_or_song.mp3", "rb") as f:\n    res = requests.post(\n        "${u}/v1/audio/separate",\n        headers={"X-API-Key": "${k}"},\n        files={"file": f}\n    ).json()\nprint("分离后的人声与伴奏下载链接:", res["urls"])`
+        : l === "js"
+        ? `const fd = new FormData();\nfd.append("file", fileInput.files[0]);\nconst res = await fetch("${u}/v1/audio/separate", {\n  method: "POST",\n  headers: { "X-API-Key": "${k}" },\n  body: fd\n});\nconst { urls } = await res.json();`
+        : `curl -X POST "${u}/v1/audio/separate" \\\n  -H "X-API-Key: ${k}" \\\n  -F "file=@./input.mp3"`;
+
+      // 4. ASR
+      document.getElementById("code-asr").textContent = l === "py"
+        ? `import requests\n\nwith open("speech.wav", "rb") as f:\n    res = requests.post(\n        "${u}/v1/audio/transcribe",\n        headers={"X-API-Key": "${k}"},\n        files={"file": f},\n        data={"return_timestamps": "true"}\n    ).json()\nprint("语种:", res["language"])\nprint("文本:", res["text"])\nprint("逐词时间轴:", res["timestamps"][:5])`
+        : l === "js"
+        ? `const fd = new FormData();\nfd.append("file", audioFile);\nfd.append("return_timestamps", "true");\nconst res = await fetch("${u}/v1/audio/transcribe", {\n  method: "POST",\n  headers: { "X-API-Key": "${k}" },\n  body: fd\n});\nconst data = await res.json();`
+        : `curl -X POST "${u}/v1/audio/transcribe" \\\n  -H "X-API-Key: ${k}" \\\n  -F "file=@./speech.wav" \\\n  -F "return_timestamps=true"`;
+
+      // 5. Translate
+      const mtTxt = document.getElementById("mtInput").value.trim();
+      const mtLng = document.getElementById("mtLang").value;
+      document.getElementById("code-translate").textContent = l === "py"
+        ? `import requests\n\nres = requests.post(\n    "${u}/v1/text/translate",\n    headers={"X-API-Key": "${k}"},\n    json={"text": ${JSON.stringify(mtTxt)}, "target_lang": "${mtLng}"}\n).json()\nprint("译文:", res["translated_text"])`
+        : l === "js"
+        ? `const res = await fetch("${u}/v1/text/translate", {\n  method: "POST",\n  headers: { "Content-Type": "application/json", "X-API-Key": "${k}" },\n  body: JSON.stringify({ text: ${JSON.stringify(mtTxt)}, target_lang: "${mtLng}" })\n});\nconst { translated_text } = await res.json();`
+        : `curl -X POST "${u}/v1/text/translate" \\\n  -H "Content-Type: application/json" \\\n  -H "X-API-Key: ${k}" \\\n  -d '{"text": ${JSON.stringify(mtTxt)}, "target_lang": "${mtLng}"}'`;
+    }
+
+    function copyStr(str) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(str).then(function () { toast("已复制到剪贴板！", "ok"); });
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = str; document.body.appendChild(ta); ta.select();
+        document.execCommand("copy"); document.body.removeChild(ta);
+        toast("已复制到剪贴板！", "ok");
+      }
+    }
+
+    function copyById(id) {
+      const el = document.getElementById(id);
+      if (el) copyStr(el.textContent || el.value || "");
+    }
+
+    window.addEventListener("DOMContentLoaded", function () {
+      if (window.lucide) window.lucide.createIcons();
+      initAuth();
+      renderAllSnippets();
+      refreshHealth(false);
+    });
+  </script>
+</body>
+</html>
