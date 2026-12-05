@@ -151,6 +151,13 @@ def resolve_media_source(source: str, default_ext: str) -> str:
             )
 
         ext = _guess_ext_from_mime(resp.headers.get("content-type"), "")
+        ctype_low = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+        if ctype_low in ("text/html", "application/xhtml+xml"):
+            raise GatewayError(
+                code="invalid_media_url",
+                message="远程 URL 返回的是 HTML 网页而非媒体直链，请检查链接地址",
+                status_code=400,
+            )
         if not ext:
             ext = _guess_ext_from_url(value, default_ext)
         dst = settings.tmp_dir / f"{uuid.uuid4().hex}{ext}"
@@ -275,7 +282,14 @@ async def parse_dual_request(
             else:
                 coerced = _coerce_form_value(str(value))
                 if coerced is not None:
-                    raw_data[key] = coerced
+                    if key in raw_data:
+                        existing = raw_data[key]
+                        if isinstance(existing, list):
+                            existing.append(coerced)
+                        else:
+                            raw_data[key] = [existing, coerced]
+                    else:
+                        raw_data[key] = coerced
     else:
         body_bytes = await request.body()
         if body_bytes:

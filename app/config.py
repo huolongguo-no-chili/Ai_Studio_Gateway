@@ -55,6 +55,9 @@ class Settings:
         self.request_download_timeout: int = int(
             os.environ.get("DOWNLOAD_TIMEOUT_SEC", "120")
         )
+        self.minimax_timeout_sec: int = int(
+            os.environ.get("MINIMAX_TIMEOUT_SEC", "1800")
+        )
 
         # 精确模型目录契约（严禁更改真实落盘路径）
         self.minimax_h3_dir: Path = self.models_dir / "minimax_h3"

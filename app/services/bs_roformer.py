@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import shutil
 import time
@@ -53,36 +54,44 @@ class BSRoFormerService:
         free_cuda_memory()
 
         if req is None:
-            sep = Separator(
-                model_file_dir=str(settings.separation_dir),
-                output_dir=work_dir,
-                output_format="WAV",
-                sample_rate=44100,
-                normalization_threshold=0.9,
-                amplification_threshold=0.0,
-                invert_using_spec=False,
-                mdxc_params={
+            raw_kwargs: Dict[str, Any] = {
+                "model_file_dir": str(settings.separation_dir),
+                "output_dir": work_dir,
+                "output_format": "WAV",
+                "sample_rate": 44100,
+                "normalization_threshold": 0.9,
+                "amplification_threshold": 0.0,
+                "invert_using_spec": False,
+                "mdxc_params": {
                     "segment_size": 256,
                     "override_model_segment_size": False,
                     "batch_size": 1,
                     "overlap": 8,
                     "pitch_shift": 0,
                 },
-            )
+            }
         else:
             bitrate = req.bitrate if req.output_format in ("mp3", "m4a") else None
-            sep = Separator(
-                model_file_dir=str(settings.separation_dir),
-                output_dir=work_dir,
-                output_format=req.output_format.upper(),
-                output_bitrate=bitrate,
-                sample_rate=req.sample_rate,
-                output_single_stem=req.output_single_stem,
-                normalization_threshold=req.normalization_threshold,
-                amplification_threshold=req.amplification_threshold,
-                invert_using_spec=req.invert_using_spec,
-                mdxc_params=req.mdxc_params.model_dump(),
-            )
+            raw_kwargs = {
+                "model_file_dir": str(settings.separation_dir),
+                "output_dir": work_dir,
+                "output_format": req.output_format.upper(),
+                "output_bitrate": bitrate,
+                "sample_rate": req.sample_rate,
+                "output_single_stem": req.output_single_stem,
+                "normalization_threshold": req.normalization_threshold,
+                "amplification_threshold": req.amplification_threshold,
+                "invert_using_spec": req.invert_using_spec,
+                "mdxc_params": req.mdxc_params.model_dump(),
+            }
+
+        # 动态对齐当前安装的 audio-separator 版本签名，免疫小版本差异
+        try:
+            valid_params = set(inspect.signature(Separator.__init__).parameters.keys())
+            sep_kwargs = {k: v for k, v in raw_kwargs.items() if k in valid_params}
+        except (TypeError, ValueError):
+            sep_kwargs = raw_kwargs
+        sep = Separator(**sep_kwargs)
 
         sep.load_model(model_filename=settings.bs_roformer_ckpt)
         self._separator = sep

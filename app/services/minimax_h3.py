@@ -88,8 +88,28 @@ class MiniMaxH3Service:
             status_code=503,
         )
 
+    def _ensure_model_symlinks(self) -> None:
+        """确保云盘 MiniMax-H3 模型权重在 ComfyUI/models 下具备软链接。"""
+        if not settings.comfy_dir.exists() or not settings.minimax_h3_dir.exists():
+            return
+        for folder in ("diffusion_models", "text_encoders", "vae", "loras"):
+            src_dir = settings.minimax_h3_dir / folder
+            if not src_dir.is_dir():
+                continue
+            dst_dir = settings.comfy_dir / "models" / folder
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            for item in src_dir.iterdir():
+                if not item.is_file():
+                    continue
+                link_path = dst_dir / item.name
+                if not link_path.exists():
+                    try:
+                        link_path.symlink_to(item)
+                    except OSError as exc:
+                        logger.warning("创建 ComfyUI 软链接失败 %s: %s", link_path, exc)
+
     def preload(self) -> None:
-        """预热启动 ComfyUI 引擎并校验模型落盘。"""
+        """预热启动 ComfyUI 引擎并校验模型落盘与软链接。"""
         disk = settings.check_model_disk_status("minimax_h3")
         if not disk["disk_ready"]:
             raise GatewayError(
@@ -98,6 +118,7 @@ class MiniMaxH3Service:
                 status_code=503,
                 details=disk,
             )
+        self._ensure_model_symlinks()
         self.ensure_comfy_running()
 
     def unload(self) -> None:
@@ -123,6 +144,29 @@ class MiniMaxH3Service:
             return {**info.get("required", {}), **info.get("optional", {})}
         except requests.RequestException:
             return {}
+
+    def _resolve_output_video(
+        self, hist_entry: Dict[str, Any], task_id: str
+    ) -> Optional[str]:
+        """优先从 ComfyUI history outputs 精确提取产物路径，回退至 output 目录 glob 检索。"""
+        outputs = hist_entry.get("outputs") or {}
+        if isinstance(outputs, dict):
+            for node_out in outputs.values():
+                if not isinstance(node_out, dict):
+                    continue
+                for key in ("videos", "gifs", "images"):
+                    items = node_out.get(key)
+                    if not isinstance(items, list):
+                        continue
+                    for item in items:
+                        if not isinstance(item, dict) or not item.get("filename"):
+                            continue
+                        sub = item.get("subfolder") or ""
+                        cand = settings.comfy_dir / "output" / sub / item["filename"]
+                        if cand.exists() and cand.is_file():
+                            return str(cand)
+        matches = sorted(glob.glob(f"{settings.comfy_dir}/output/h3_{task_id}*"))
+        return matches[-1] if matches else None
 
     def _stage_comfy_image(self, src_path: str, dst_name: str) -> str:
         input_dir = settings.comfy_dir / "input"
@@ -370,16 +414,44 @@ class MiniMaxH3Service:
                     )
                 prompt_id = resp.json()["prompt_id"]
 
+                deadline = time.monotonic() + settings.minimax_timeout_sec
+                consecutive_err = 0
+                hist_entry: Dict[str, Any] = {}
                 while True:
+                    if time.monotonic() > deadline:
+                        raise GatewayError(
+                            code="comfy_timeout",
+                            message=f"MiniMax-H3 视频渲染超时（>{settings.minimax_timeout_sec}s）",
+                            status_code=504,
+                        )
+                    if self._comfy_proc is not None and self._comfy_proc.poll() is not None:
+                        self._comfy_proc = None
+                        raise GatewayError(
+                            code="comfy_crashed",
+                            message="ComfyUI 引擎进程异常退出（可能触发显存 OOM），请查看 comfyui.log",
+                            status_code=500,
+                        )
                     time.sleep(2)
-                    hist_resp = requests.get(
-                        f"{settings.comfy_url}/history/{prompt_id}", timeout=10
-                    )
+                    try:
+                        hist_resp = requests.get(
+                            f"{settings.comfy_url}/history/{prompt_id}", timeout=10
+                        )
+                        consecutive_err = 0
+                    except requests.RequestException as exc:
+                        consecutive_err += 1
+                        if consecutive_err >= 5:
+                            raise GatewayError(
+                                code="comfy_unreachable",
+                                message=f"轮询 ComfyUI 连续失败: {exc}",
+                                status_code=503,
+                            )
+                        continue
                     if hist_resp.status_code != 200:
                         continue
                     hist = hist_resp.json()
                     if prompt_id in hist:
-                        status_info = hist[prompt_id].get("status", {})
+                        hist_entry = hist[prompt_id]
+                        status_info = hist_entry.get("status", {})
                         if status_info.get("status_str") == "error":
                             raise GatewayError(
                                 code="comfy_execution_error",
@@ -389,14 +461,13 @@ class MiniMaxH3Service:
                             )
                         break
 
-                matches = sorted(glob.glob(f"{settings.comfy_dir}/output/h3_{task_id}*"))
-                if not matches:
+                src_video = self._resolve_output_video(hist_entry, task_id)
+                if not src_video:
                     raise GatewayError(
                         code="video_output_missing",
                         message="ComfyUI 执行完成但未找到输出视频文件",
                         status_code=500,
                     )
-                src_video = matches[-1]
                 final_name = self._transcode_if_needed(
                     src_video=src_video,
                     target_format=req.output_format,

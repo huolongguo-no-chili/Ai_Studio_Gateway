@@ -12,7 +12,7 @@ from PIL import Image
 from app.auth import build_file_url
 from app.config import settings
 from app.core.media import cleanup_temp_files, resolve_media_source
-from app.core.vram_manager import vram_manager
+from app.core.vram_manager import free_cuda_memory, vram_manager
 from app.errors import GatewayError
 from app.schemas.flux3_klein import Flux3KleinRequest
 
@@ -57,52 +57,57 @@ class Flux3KleinService:
         )
         from diffusers.modular_pipelines import Flux3DistilledAutoBlocks
 
-        flux_dir = str(settings.flux3_klein_dir)
-        transformer = Flux3Transformer2DModel.from_single_file(
-            f"{flux_dir}/model.safetensors",
-            config=flux_dir,
-            subfolder="transformer",
-            torch_dtype=torch.bfloat16,
-        )
-
         try:
-            vae = AutoencoderKLFlux2.from_single_file(
-                f"{flux_dir}/ae.safetensors",
+            flux_dir = str(settings.flux3_klein_dir)
+            transformer = Flux3Transformer2DModel.from_single_file(
+                f"{flux_dir}/model.safetensors",
                 config=flux_dir,
-                subfolder="vae",
-                torch_dtype=torch.float32,
-            )
-        except Exception:
-            from diffusers.loaders.single_file_utils import (
-                convert_flux2_vae_checkpoint_to_diffusers,
+                subfolder="transformer",
+                torch_dtype=torch.bfloat16,
             )
 
-            vae = AutoencoderKLFlux2.from_config(f"{flux_dir}/vae/config.json")
-            sd = safetensors.torch.load_file(f"{flux_dir}/ae.safetensors")
             try:
-                sd = convert_flux2_vae_checkpoint_to_diffusers(sd, vae.config)
-            except TypeError:
-                sd = convert_flux2_vae_checkpoint_to_diffusers(sd)
-            vae.load_state_dict(sd, strict=False)
-            vae.to(torch.float32).eval()
+                vae = AutoencoderKLFlux2.from_single_file(
+                    f"{flux_dir}/ae.safetensors",
+                    config=flux_dir,
+                    subfolder="vae",
+                    torch_dtype=torch.float32,
+                )
+            except Exception:
+                from diffusers.loaders.single_file_utils import (
+                    convert_flux2_vae_checkpoint_to_diffusers,
+                )
 
-        blocks = Flux3DistilledAutoBlocks()
-        if "prompt_upsampler" in blocks.sub_blocks:
-            blocks.sub_blocks.pop("prompt_upsampler")
+                vae = AutoencoderKLFlux2.from_config(f"{flux_dir}/vae/config.json")
+                sd = safetensors.torch.load_file(f"{flux_dir}/ae.safetensors")
+                try:
+                    sd = convert_flux2_vae_checkpoint_to_diffusers(sd, vae.config)
+                except TypeError:
+                    sd = convert_flux2_vae_checkpoint_to_diffusers(sd)
+                vae.load_state_dict(sd, strict=False)
+                vae.to(torch.float32).eval()
 
-        mgr = ComponentsManager()
-        if torch.cuda.is_available():
-            mgr.enable_auto_cpu_offload(device="cuda")
+            blocks = Flux3DistilledAutoBlocks()
+            if "prompt_upsampler" in blocks.sub_blocks:
+                blocks.sub_blocks.pop("prompt_upsampler")
 
-        pipe = blocks.init_pipeline(flux_dir, components_manager=mgr)
-        pipe.load_components(
-            names=["text_encoder", "tokenizer"], dtype={"default": torch.bfloat16}
-        )
-        pipe.update_components(transformer=transformer, vae=vae)
+            mgr = ComponentsManager()
+            if torch.cuda.is_available():
+                mgr.enable_auto_cpu_offload(device="cuda")
 
-        self._pipe = pipe
-        self._manager = mgr
-        logger.info("FLUX.3 Image Klein 加载完成（已启用 auto_cpu_offload）")
+            pipe = blocks.init_pipeline(flux_dir, components_manager=mgr)
+            pipe.load_components(
+                names=["text_encoder", "tokenizer"], dtype={"default": torch.bfloat16}
+            )
+            pipe.update_components(transformer=transformer, vae=vae)
+
+            self._pipe = pipe
+            self._manager = mgr
+            logger.info("FLUX.3 Image Klein 加载完成（已启用 auto_cpu_offload）")
+        except Exception:
+            self.unload()
+            free_cuda_memory()
+            raise
 
     def unload(self) -> None:
         """彻底释放 FLUX.3 Pipeline 与 ComponentsManager 引用。"""
@@ -194,7 +199,14 @@ class Flux3KleinService:
                         kwargs["image"] = ref_pil_images
 
                     out = pipe(**kwargs)
-                    img = out[0] if isinstance(out, list) else out["images"][0]
+                    if isinstance(out, list):
+                        img = out[0]
+                    elif isinstance(out, dict):
+                        img = out["images"][0]
+                    elif hasattr(out, "images"):
+                        img = out.images[0]
+                    else:
+                        img = out[0]
                     suffix = f"_{idx}" if req.num_images > 1 else ""
                     fname = f"flux3_{task_id}{suffix}.{ext}"
                     dst_path = str(settings.output_dir / fname)
