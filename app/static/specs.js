@@ -56,18 +56,19 @@ window.GATEWAY_SPECS = (() => {
   ];
 
   const ICONS = {
-    video: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 8h20"/><path d="M8 4l2 4"/><path d="M14 4l2 4"/><polygon points="10 12 15 15 10 18 10 12"/></svg>`,
-    image: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>`,
-    translate: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8l6 6"/><path d="M4 14l6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="M22 22l-5-10-5 10"/><path d="M14 18h6"/></svg>`,
-    asr: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>`,
-    align: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="14" y2="12"/><line x1="4" y1="18" x2="18" y2="18"/><circle cx="18" cy="12" r="2.5"/></svg>`,
-    separate: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h4l3-7 4 14 3-7h6"/></svg>`,
+    video: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 8h20"/><path d="M8 4l2 4"/><path d="M14 4l2 4"/><polygon points="10 12 15 15 10 18 10 12"/></svg>`,
+    image: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>`,
+    translate: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8l6 6"/><path d="M4 14l6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="M22 22l-5-10-5 10"/><path d="M14 18h6"/></svg>`,
+    asr: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>`,
+    align: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="14" y2="12"/><line x1="4" y1="18" x2="18" y2="18"/><circle cx="18" cy="12" r="2.5"/></svg>`,
+    separate: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h4l3-7 4 14 3-7h6"/></svg>`,
   };
 
   const MODELS = {
     minimax_h3: {
       id: "minimax_h3",
       shortName: "MiniMax-H3",
+      railName: "MiniMax-H3",
       tag: "有声视频",
       theme: "violet",
       icon: ICONS.video,
@@ -107,6 +108,7 @@ window.GATEWAY_SPECS = (() => {
     flux3_klein: {
       id: "flux3_klein",
       shortName: "FLUX.3 Klein",
+      railName: "FLUX.3",
       tag: "生图编辑",
       theme: "fuchsia",
       icon: ICONS.image,
@@ -138,6 +140,7 @@ window.GATEWAY_SPECS = (() => {
     hy_mt3: {
       id: "hy_mt3",
       shortName: "Hy-MT3-7B",
+      railName: "Hy-MT3",
       tag: "多语精翻",
       theme: "sky",
       icon: ICONS.translate,
@@ -172,6 +175,7 @@ window.GATEWAY_SPECS = (() => {
     qwen3_asr: {
       id: "qwen3_asr",
       shortName: "Qwen3-ASR",
+      railName: "Qwen-ASR",
       tag: "语音识别",
       theme: "emerald",
       icon: ICONS.asr,
@@ -201,6 +205,7 @@ window.GATEWAY_SPECS = (() => {
     qwen3_aligner: {
       id: "qwen3_aligner",
       shortName: "Qwen3-Aligner",
+      railName: "Aligner",
       tag: "时间轴对齐",
       theme: "teal",
       icon: ICONS.align,
@@ -228,6 +233,7 @@ window.GATEWAY_SPECS = (() => {
     bs_roformer: {
       id: "bs_roformer",
       shortName: "BS-RoFormer",
+      railName: "RoFormer",
       tag: "人声分离",
       theme: "amber",
       icon: ICONS.separate,
