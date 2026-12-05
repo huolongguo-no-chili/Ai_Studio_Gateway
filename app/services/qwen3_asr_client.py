@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import logging
+import shutil
 import subprocess
 import threading
 import time
+import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional
+
+VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".flv", ".ts"}
 
 from app.config import settings
 from app.core.media import cleanup_temp_files, resolve_media_source
@@ -32,6 +37,7 @@ class Qwen3IsolatedClient:
     def __init__(self) -> None:
         self._proc_lock = threading.Lock()
         self._proc: Optional[subprocess.Popen[str]] = None
+        self._stderr_ring: Deque[str] = deque(maxlen=200)
         vram_manager.register_model(
             model_id="qwen3_asr",
             loader=self.preload_asr,
@@ -42,6 +48,58 @@ class Qwen3IsolatedClient:
             loader=self.preload_aligner,
             unloader=self.stop_daemon,
         )
+
+    def _drain_stderr(self, stream: Any) -> None:
+        """持续排空子进程 stderr，彻底杜绝 Linux 64KB PIPE 缓冲写满导致死锁。"""
+        try:
+            for line in stream:
+                text = line.rstrip("\r\n")
+                if text:
+                    self._stderr_ring.append(text)
+        except Exception:
+            pass
+
+    def _recent_stderr(self) -> str:
+        return "\n".join(list(self._stderr_ring)[-40:])[-1200:]
+
+    @staticmethod
+    def _ensure_audio_wav(media_path: str, temp_files: List[Optional[str]]) -> str:
+        """若上传文件为视频容器格式，自动通过 ffmpeg 提取 16kHz 单声道 WAV 送入 ASR/Aligner。"""
+        ext = Path(media_path).suffix.lower()
+        if ext not in VIDEO_EXTS:
+            return media_path
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            return media_path
+        settings.ensure_runtime_dirs()
+        wav_path = str(settings.tmp_dir / f"extract_{uuid.uuid4().hex}.wav")
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-i",
+                media_path,
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                wav_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if proc.returncode != 0 or not Path(wav_path).exists():
+            raise GatewayError(
+                code="audio_extract_failed",
+                message=f"从视频提取音轨失败: {proc.stderr[-400:]}",
+                status_code=400,
+            )
+        temp_files.append(wav_path)
+        return wav_path
 
     def _start_daemon_locked(self) -> subprocess.Popen[str]:
         if self._proc is not None and self._proc.poll() is None:
@@ -55,6 +113,7 @@ class Qwen3IsolatedClient:
                 status_code=503,
             )
 
+        self._stderr_ring.clear()
         proc = subprocess.Popen(
             [str(python_bin), str(settings.asr_daemon_script)],
             stdin=subprocess.PIPE,
@@ -63,10 +122,18 @@ class Qwen3IsolatedClient:
             text=True,
             bufsize=1,
         )
+        if proc.stderr is not None:
+            threading.Thread(
+                target=self._drain_stderr,
+                args=(proc.stderr,),
+                daemon=True,
+                name="asr-stderr-drain",
+            ).start()
         assert proc.stdout is not None
         ready_line = proc.stdout.readline()
         if not ready_line:
-            stderr_tail = (proc.stderr.read() if proc.stderr else "")[-800:]
+            time.sleep(0.1)
+            stderr_tail = self._recent_stderr()
             proc.kill()
             raise GatewayError(
                 code="asr_daemon_start_failed",
@@ -112,12 +179,8 @@ class Qwen3IsolatedClient:
                 )
 
             if not resp_line:
-                stderr_tail = ""
-                if proc.stderr:
-                    try:
-                        stderr_tail = proc.stderr.read()[-1000:]
-                    except Exception:
-                        pass
+                time.sleep(0.1)
+                stderr_tail = self._recent_stderr()
                 self._terminate_locked()
                 raise GatewayError(
                     code="asr_daemon_crashed",
@@ -231,6 +294,7 @@ class Qwen3IsolatedClient:
                     )
                 audio_path = resolve_media_source(audio_ref, ".wav")
                 temp_files.append(audio_path)
+            audio_path = self._ensure_audio_wav(audio_path, temp_files)
 
             # 请求 SRT/VTT 字幕时自动启用时间戳对齐
             need_timestamps = bool(req.with_timestamps or req.response_format in ("srt", "vtt"))
@@ -313,6 +377,7 @@ class Qwen3IsolatedClient:
                     )
                 audio_path = resolve_media_source(audio_ref, ".wav")
                 temp_files.append(audio_path)
+            audio_path = self._ensure_audio_wav(audio_path, temp_files)
 
             with vram_manager.acquire("qwen3_aligner", auto_load=False):
                 disk = settings.check_model_disk_status("qwen3_aligner")

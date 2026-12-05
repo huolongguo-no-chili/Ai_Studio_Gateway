@@ -106,15 +106,15 @@
       ? window.location.origin
       : "http://127.0.0.1:8000",
     apiKey: "",
-    route: "overview", // overview | tasks | <model_id>
-    outTab: "result", // result | api
-    codeLang: "curl", // curl | python | typescript
+    route: "overview",
+    outTab: "result",
+    codeLang: "curl",
     taskFilter: "",
     health: null,
     modelsMeta: {},
     tasksList: [],
     forms: defaultFormState(),
-    runs: {}, // modelId -> { status, startedAt, taskId, data, rawText, rawFormat, error, timerId, pollId }
+    runs: {},
   };
 
   const $ = (id) => document.getElementById(id);
@@ -141,7 +141,7 @@
   async function copyText(str) {
     try {
       await navigator.clipboard.writeText(str);
-      toast("已复制", "ok");
+      toast("已复制到剪贴板", "ok");
     } catch {
       const ta = document.createElement("textarea");
       ta.value = str;
@@ -149,7 +149,7 @@
       ta.select();
       document.execCommand("copy");
       document.body.removeChild(ta);
-      toast("已复制", "ok");
+      toast("已复制到剪贴板", "ok");
     }
   }
 
@@ -174,8 +174,7 @@
 
   function fmtTime(ts) {
     if (!ts) return "--";
-    const d = new Date(ts * 1000);
-    return d.toLocaleTimeString([], { hour12: false });
+    return new Date(ts * 1000).toLocaleTimeString([], { hour12: false });
   }
 
   function authHeaders(extra = {}) {
@@ -197,6 +196,12 @@
     return `HTTP ${resp.status}: ${txt.slice(0, 400)}`;
   }
 
+  function vramBarColor(pct) {
+    if (pct >= 85) return "#f43f5e";
+    if (pct >= 65) return "#f59e0b";
+    return "#10b981";
+  }
+
   /* ================= 鉴权初始化 ================= */
   function initAuth() {
     const params = new URLSearchParams(window.location.search);
@@ -216,28 +221,27 @@
       }
     }
     $("apiKeyInput").value = appState.apiKey;
-    $("sidebarOrigin").textContent = appState.origin;
   }
 
-  /* ================= 侧边栏与路由 ================= */
+  /* ================= 极简窄侧边栏（仅图标 + 模型名） ================= */
   function renderSidebarModels() {
     const container = $("sidebarModels");
     container.innerHTML = MODEL_ORDER.map((id) => {
       const spec = MODELS[id];
       const meta = appState.modelsMeta[id];
-      let dotClass = "";
+      let pipCls = "";
       if (meta) {
-        dotClass = meta.resident ? "ok" : meta.disk_ready ? "" : "err";
+        pipCls = meta.resident ? "resident" : meta.disk_ready ? "" : "missing";
       }
       const activeClass = appState.route === id ? "active" : "";
       return `
-        <button type="button" class="nav-item ${activeClass}" data-route="${id}">
+        <button type="button" class="nav-item ${activeClass}" data-route="${id}" data-theme="${spec.theme}" title="${esc(spec.shortName)} · ${esc(spec.tag)}">
           <span class="nav-item-left">
-            <span class="dot ${dotClass}"></span>
+            <span class="nav-icon-box">
+              ${spec.icon}
+              <span class="nav-status-pip ${pipCls}"></span>
+            </span>
             <span class="nav-item-title">${esc(spec.shortName)}</span>
-          </span>
-          <span class="nav-meta">
-            <span class="nav-tag">${esc(spec.tag)}</span>
           </span>
         </button>
       `;
@@ -269,7 +273,7 @@
     }
   }
 
-  /* ================= 健康与模型状态轮询 ================= */
+  /* ================= 健康与模型状态 ================= */
   async function refreshAllStatus(showToast = false) {
     const t0 = performance.now();
     try {
@@ -289,26 +293,29 @@
         appState.modelsMeta = map;
       }
 
-      updateHeaderTelemetry(health, latency);
+      updateHeaderTelemetry(health);
       renderSidebarModels();
       renderOverview(health, latency);
       if (MODELS[appState.route]) updateWorkspaceStatusBadge(appState.route);
-      if (showToast) toast("状态已刷新", "ok");
+      if (showToast) toast("节点状态已刷新", "ok");
     } catch (err) {
       $("healthDot").className = "dot err";
-      $("topGpuName").textContent = "离线";
+      $("topGpuName").textContent = "连接断开";
       if (showToast) toast(`连接失败: ${err.message}`, "err");
     }
   }
 
-  function updateHeaderTelemetry(h, latency) {
+  function updateHeaderTelemetry(h) {
     $("appVersion").textContent = `v${h.version || "3.0"}`;
     $("healthDot").className = h.busy ? "dot warn" : "dot ok";
     $("topGpuName").textContent = h.gpu_name || "GPU";
     const total = Number(h.vram_total_gb || 0);
     const used = Number(h.vram_used_gb || 0);
+    const pct = Math.min(100, Math.max(0, Number(h.vram_utilization_pct || 0)));
     $("topVramNums").textContent = total > 0 ? `${used.toFixed(1)} / ${total.toFixed(1)} GB` : "CPU";
-    $("topVramFill").style.width = `${Math.min(100, Math.max(0, Number(h.vram_utilization_pct || 0)))}%`;
+    const fill = $("topVramFill");
+    fill.style.width = `${pct}%`;
+    fill.style.background = vramBarColor(pct);
 
     const resName = h.resident_model && MODELS[h.resident_model]
       ? MODELS[h.resident_model].shortName
@@ -323,17 +330,22 @@
 
   function renderOverview(h, latency) {
     $("ovGpu").textContent = h.gpu_name || "--";
-    $("ovLatency").textContent = `${latency} ms`;
+    $("ovLatency").textContent = `在线 · 延迟 ${latency} ms`;
     const total = Number(h.vram_total_gb || 0);
     const used = Number(h.vram_used_gb || 0);
-    $("ovVram").textContent = total > 0 ? `${used.toFixed(2)} / ${total.toFixed(2)} GB` : "N/A";
-    $("ovVramPct").textContent = total > 0 ? `${Number(h.vram_utilization_pct || 0).toFixed(1)}%` : "CPU Mode";
+    const pct = Math.min(100, Math.max(0, Number(h.vram_utilization_pct || 0)));
+    $("ovVram").textContent = total > 0 ? `${used.toFixed(2)} / ${total.toFixed(2)} GB` : "CPU 模式";
+    $("ovVramPct").textContent = total > 0 ? `显存占比 ${pct.toFixed(1)}%` : "未检测到 CUDA";
+    const bar = $("ovVramBar");
+    bar.style.width = `${pct}%`;
+    bar.style.background = vramBarColor(pct);
+
     $("ovResident").textContent = h.resident_model && MODELS[h.resident_model]
       ? MODELS[h.resident_model].shortName
-      : "空闲";
-    $("ovBusy").textContent = h.busy ? `running: ${h.active_model || ""}` : "idle";
+      : "空闲待命";
+    $("ovBusy").textContent = h.busy ? `推理中: ${h.active_model || ""}` : "随时响应";
     $("ovQueue").textContent = String((h.queue_length || 0) + (h.running_tasks || 0));
-    $("ovRunning").textContent = `queued ${h.queue_length || 0} · running ${h.running_tasks || 0}`;
+    $("ovRunning").textContent = `排队 ${h.queue_length || 0} · 运行 ${h.running_tasks || 0}`;
 
     const grid = $("overviewModelsGrid");
     grid.innerHTML = MODEL_ORDER.map((id) => {
@@ -342,30 +354,35 @@
       const diskBadge = meta.disk_ready
         ? `<span class="badge green">已落盘</span>`
         : `<span class="badge red">未落盘</span>`;
-      const resBadge = meta.resident
-        ? `<span class="badge dark">驻留显存</span>`
-        : `<span class="badge">${spec.tag}</span>`;
+      const vramHint = meta.vram_hint_gb ? `<span class="badge mono">~${meta.vram_hint_gb}G</span>` : "";
+      const tagBadge = meta.resident
+        ? `<span class="badge green">驻留显存</span>`
+        : `<span class="badge theme">${esc(spec.tag)}</span>`;
       const vramBtn = meta.resident
-        ? `<button type="button" class="btn sm" data-unload-model="${id}">卸载</button>`
+        ? `<button type="button" class="btn sm danger-soft" data-unload-model="${id}">卸载</button>`
         : `<button type="button" class="btn sm" data-preload-model="${id}" ${meta.disk_ready ? "" : "disabled"}>预热</button>`;
 
       return `
-        <div class="model-card">
+        <div class="model-card" data-theme="${spec.theme}">
           <div>
             <div class="model-card-top">
-              <div>
-                <div class="model-card-name">${esc(spec.shortName)}</div>
-                <div class="model-card-repo">${esc(spec.repo)}</div>
+              <div class="model-card-idwrap">
+                <span class="model-card-icon">${spec.icon}</span>
+                <div class="model-card-titlewrap">
+                  <div class="model-card-name">${esc(spec.shortName)}</div>
+                  <div class="model-card-repo" title="${esc(spec.repo)}">${esc(spec.repo)}</div>
+                </div>
               </div>
-              <div class="badges-row">${resBadge}</div>
+              ${tagBadge}
             </div>
+            <p class="model-card-desc" style="margin-top:9px">${esc(spec.summary)}</p>
           </div>
           <div class="model-card-endpoint">POST ${esc(spec.endpoint)}</div>
           <div class="model-card-actions">
-            <div class="badges-row">${diskBadge}</div>
+            <div class="badges-row">${diskBadge}${vramHint}</div>
             <div class="badges-row">
               ${vramBtn}
-              <button type="button" class="btn sm primary" data-open-model="${id}">打开</button>
+              <button type="button" class="btn sm primary" data-open-model="${id}">进入工作台</button>
             </div>
           </div>
         </div>
@@ -391,7 +408,7 @@
         body: JSON.stringify(modelId ? { model: modelId } : {}),
       });
       if (!resp.ok) throw new Error(await parseErrorResponse(resp));
-      toast("显存已释放", "ok");
+      toast("GPU 显存已清空释放", "ok");
       await refreshAllStatus();
     } catch (err) {
       toast(err.message, "err");
@@ -400,7 +417,7 @@
 
   async function preloadModel(modelId, btn) {
     if (btn) btn.disabled = true;
-    toast(`正在预热 ${MODELS[modelId].shortName}`);
+    toast(`正在预热 ${MODELS[modelId].shortName}...`);
     try {
       const resp = await fetch(`${appState.origin}/api/v1/system/vram/preload`, {
         method: "POST",
@@ -409,7 +426,7 @@
       });
       if (!resp.ok) throw new Error(await parseErrorResponse(resp));
       const data = await resp.json();
-      toast(`${MODELS[modelId].shortName} 就绪 (${data.elapsed_sec}s)`, "ok");
+      toast(`${MODELS[modelId].shortName} 已驻留 (${data.elapsed_sec}s)`, "ok");
       await refreshAllStatus();
     } catch (err) {
       toast(err.message, "err");
@@ -417,8 +434,8 @@
     }
   }
 
-  /* ================= 通用表单构建小部件 ================= */
-  function renderMediaWidget(label, prefix, mediaObj, accept) {
+  /* ================= 通用表单控件 ================= */
+  function renderMediaWidget(label, hint, prefix, mediaObj, accept) {
     const modes = [
       ["file", "文件"],
       ["url", "URL"],
@@ -433,7 +450,7 @@
 
     let body = "";
     if (mediaObj.mode === "file") {
-      const nameTag = mediaObj.file ? `<span class="mono">${esc(mediaObj.file.name)}</span>` : "";
+      const nameTag = mediaObj.file ? `<span class="mono" style="font-size:11px;color:var(--theme-text)">已选: ${esc(mediaObj.file.name)}</span>` : "";
       body = `
         <div class="file-drop">
           <input type="file" accept="${accept}" data-media-file="${prefix}" />
@@ -453,6 +470,7 @@
           <div class="segmented">${seg}</div>
         </div>
         <div class="media-input-box">${body}</div>
+        ${hint ? `<div class="field-hint">${esc(hint)}</div>` : ""}
       </div>
     `;
   }
@@ -485,7 +503,7 @@
     return `<svg class="advanced-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>`;
   }
 
-  /* ================= 6 个独立模型表单渲染 ================= */
+  /* ================= 6 个独立模型表单构建 ================= */
   function buildFormHtml(modelId) {
     const f = appState.forms[modelId];
 
@@ -495,30 +513,32 @@
         : align17k5(Number(f.duration_sec || 5) * Number(f.fps || 24));
       return `
         <div class="field">
-          <div class="field-head"><span class="field-label">Prompt</span></div>
+          <div class="field-head"><span class="field-label">画面与声音提示词 (Prompt)</span></div>
           <textarea class="textarea" rows="4" data-bind="prompt">${esc(f.prompt)}</textarea>
-        </div>
-
-        <div class="grid-2">
-          <div class="field">
-            <div class="field-head">
-              <span class="field-label">宽度</span>
-              <span class="field-unit">${align32(f.width)} px</span>
-            </div>
-            <input class="input mono" type="number" min="256" max="1920" step="32" value="${f.width}" data-bind="width" data-type="int" />
-          </div>
-          <div class="field">
-            <div class="field-head">
-              <span class="field-label">高度</span>
-              <span class="field-unit">${align32(f.height)} px</span>
-            </div>
-            <input class="input mono" type="number" min="256" max="1920" step="32" value="${f.height}" data-bind="height" data-type="int" />
-          </div>
+          <div class="field-hint">可同时描述镜头运动、画面主体与环境音效 / 对白。</div>
         </div>
 
         <div class="field">
           <div class="field-head">
-            <span class="field-label">时长 / 帧数</span>
+            <span class="field-label">分辨率</span>
+            <span class="field-unit" id="h3SizeUnit">${align32(f.width)} × ${align32(f.height)} px</span>
+          </div>
+          <div class="preset-row">
+            <button type="button" class="preset-chip" data-size-preset="minimax_h3:864:480">16:9 864×480</button>
+            <button type="button" class="preset-chip" data-size-preset="minimax_h3:480:864">9:16 480×864</button>
+            <button type="button" class="preset-chip" data-size-preset="minimax_h3:640:640">1:1 640×640</button>
+            <button type="button" class="preset-chip" data-size-preset="minimax_h3:1280:736">HD 1280×736</button>
+          </div>
+          <div class="grid-2" style="margin-top:4px">
+            <input class="input mono" type="number" min="256" max="1920" step="32" value="${f.width}" data-bind="width" data-type="int" />
+            <input class="input mono" type="number" min="256" max="1920" step="32" value="${f.height}" data-bind="height" data-type="int" />
+          </div>
+          <div class="field-hint">宽高自动向下对齐 32 倍数。</div>
+        </div>
+
+        <div class="field">
+          <div class="field-head">
+            <span class="field-label">时长 / 精确帧数</span>
             <div class="segmented">
               <button type="button" class="seg-btn ${f.lengthMode === "duration" ? "active" : ""}" data-action="h3-len-mode" data-val="duration">秒数</button>
               <button type="button" class="seg-btn ${f.lengthMode === "frames" ? "active" : ""}" data-action="h3-len-mode" data-val="frames">帧数</button>
@@ -528,43 +548,47 @@
             f.lengthMode === "duration"
               ? `<div class="grid-2">
                   <input class="input mono" type="number" min="0.5" max="30" step="0.5" value="${f.duration_sec}" data-bind="duration_sec" data-type="float" />
-                  <div class="input mono" style="background:#f4f4f5;color:#62626a">${effFrames} f</div>
+                  <div class="input mono" id="h3FramePreview" style="background:var(--bg-subtle);color:var(--theme-text)">实际 ${effFrames} 帧</div>
                  </div>`
               : `<div class="grid-2">
                   <input class="input mono" type="number" min="5" max="720" step="17" value="${f.frame_length}" data-bind="frame_length" data-type="int" />
-                  <div class="input mono" style="background:#f4f4f5;color:#62626a">${effFrames} f</div>
+                  <div class="input mono" id="h3FramePreview" style="background:var(--bg-subtle);color:var(--theme-text)">实际 ${effFrames} 帧</div>
                  </div>`
           }
+          <div class="field-hint">自动向上对齐模型原生 17k + 5 时间网格。</div>
         </div>
 
         <label class="switch-row">
-          <span class="field-label">Turbo LoRA</span>
+          <div>
+            <div class="field-label">4 步极速 Turbo LoRA</div>
+            <div class="field-hint">开启默认 4 步高速推理，关闭则使用 20 步标准采样</div>
+          </div>
           <input type="checkbox" ${f.use_turbo_lora ? "checked" : ""} data-bind="use_turbo_lora" data-type="bool" />
         </label>
 
-        ${renderMediaWidget("首帧 first_frame", "first_frame", f.first_frame, "image/*")}
+        ${renderMediaWidget("首帧参考图 first_frame", "留空为纯文生视频；填入后进入图生视频模式。", "first_frame", f.first_frame, "image/*")}
 
         <details class="advanced-box">
-          <summary><span>高级参数</span>${chevronSvg()}</summary>
+          <summary><span>高级参数（尾帧 / 采样器 / 音频 / 格式）</span>${chevronSvg()}</summary>
           <div class="advanced-body">
-            ${renderMediaWidget("尾帧 last_frame", "last_frame", f.last_frame, "image/*")}
+            ${renderMediaWidget("尾帧参考图 last_frame", "配合首帧可实现起止关键帧平滑过渡（fl2va）。", "last_frame", f.last_frame, "image/*")}
             <div class="grid-2">
               <div class="field">
-                <div class="field-head"><span class="field-label">帧率</span><span class="field-unit">fps</span></div>
+                <div class="field-head"><span class="field-label">帧率 fps</span><span class="field-unit">默认 24</span></div>
                 <input class="input mono" type="number" min="8" max="60" step="1" value="${f.fps}" data-bind="fps" data-type="float" />
               </div>
               <div class="field">
-                <div class="field-head"><span class="field-label">步数 steps</span><span class="field-unit">${f.steps === "" ? (f.use_turbo_lora ? "auto 4" : "auto 20") : f.steps}</span></div>
+                <div class="field-head"><span class="field-label">采样步数 steps</span><span class="field-unit">${f.steps === "" ? (f.use_turbo_lora ? "auto 4" : "auto 20") : f.steps}</span></div>
                 <input class="input mono" type="number" min="1" max="100" placeholder="auto" value="${esc(f.steps)}" data-bind="steps" data-type="opt-int" />
               </div>
             </div>
             <div class="grid-2">
               <div class="field">
-                <div class="field-head"><span class="field-label">LoRA 强度</span><span class="field-unit">0~1.5</span></div>
-                <input class="input mono" type="number" min="0" max="1.5" step="0.05" value="${f.lora_strength}" data-bind="lora_strength" data-type="float" />
+                <div class="field-head"><span class="field-label">LoRA 强度</span><span class="field-unit">0.0~1.5</span></div>
+                <input class="input mono" type="number" min="0" max="1.5" step="0.05" value="${f.lora_strength}" data-bind="lora_strength" data-type="float" ${f.use_turbo_lora ? "" : "disabled"} />
               </div>
               <div class="field">
-                <div class="field-head"><span class="field-label">Denoise</span><span class="field-unit">0.05~1</span></div>
+                <div class="field-head"><span class="field-label">去噪强度 denoise</span><span class="field-unit">0.05~1.0</span></div>
                 <input class="input mono" type="number" min="0.05" max="1" step="0.05" value="${f.denoise}" data-bind="denoise" data-type="float" />
               </div>
             </div>
@@ -580,16 +604,19 @@
             </div>
             <div class="grid-2">
               <div class="field">
-                <span class="field-label">Seed</span>
-                <input class="input mono" type="number" min="0" placeholder="random" value="${esc(f.seed)}" data-bind="seed" data-type="opt-int" />
+                <span class="field-label">随机种子 seed</span>
+                <input class="input mono" type="number" min="0" placeholder="留空随机" value="${esc(f.seed)}" data-bind="seed" data-type="opt-int" />
               </div>
               <div class="field">
-                <span class="field-label">输出格式</span>
+                <span class="field-label">封装格式 output_format</span>
                 <select class="select mono" data-bind="output_format">${renderSelectOptions(["mp4", "webm"], f.output_format)}</select>
               </div>
             </div>
             <label class="switch-row">
-              <span class="field-label">原生双声道音频 enable_audio</span>
+              <div>
+                <div class="field-label">合成原生双声道音频 enable_audio</div>
+                <div class="field-hint">关闭后跳过音频 VAE 解码，仅输出静音视频</div>
+              </div>
               <input type="checkbox" ${f.enable_audio ? "checked" : ""} data-bind="enable_audio" data-type="bool" />
             </label>
           </div>
@@ -613,7 +640,7 @@
           </div>
           ${
             ref.mode === "file"
-              ? `<div class="file-drop"><input type="file" accept="image/*" data-ref-file="${idx}" /></div>${ref.file ? `<span class="mono" style="font-size:11px">${esc(ref.file.name)}</span>` : ""}`
+              ? `<div class="file-drop"><input type="file" accept="image/*" data-ref-file="${idx}" /></div>${ref.file ? `<span class="mono" style="font-size:11px;color:var(--theme-text)">${esc(ref.file.name)}</span>` : ""}`
               : ref.mode === "url"
               ? `<input class="input mono" type="url" placeholder="https://..." value="${esc(ref.url)}" data-ref-url="${idx}" />`
               : `<textarea class="textarea mono" rows="2" placeholder="data:image/png;base64,..." data-ref-b64="${idx}">${esc(ref.base64)}</textarea>`
@@ -625,73 +652,84 @@
         <div class="bbox-row">
           <input class="input mono" placeholder="id" value="${esc(box.id)}" data-box-id="${idx}" />
           <input class="input mono" placeholder="y1,x1,y2,x2" value="${esc(box.bboxStr)}" data-box-coords="${idx}" />
-          <button type="button" class="icon-btn danger" data-box-del="${idx}">×</button>
-          <input class="input bbox-desc" placeholder="desc" value="${esc(box.desc)}" data-box-desc="${idx}" />
+          <button type="button" class="icon-btn danger" data-box-del="${idx}" title="移除">×</button>
+          <input class="input bbox-desc" placeholder="该区域画面描述（可选）" value="${esc(box.desc)}" data-box-desc="${idx}" />
         </div>
       `).join("");
 
       return `
         <div class="field">
-          <div class="field-head"><span class="field-label">Prompt</span></div>
+          <div class="field-head"><span class="field-label">图像描述 / 编辑指令 (Prompt)</span></div>
           <textarea class="textarea" rows="4" data-bind="prompt">${esc(f.prompt)}</textarea>
+          <div class="field-hint">添加参考图后，可在提示词中使用 &lt;ref_image_0&gt;..&lt;ref_image_9&gt; 指代。</div>
         </div>
 
-        <div class="grid-2">
-          <div class="field">
-            <div class="field-head"><span class="field-label">宽度</span><span class="field-unit">${align16(f.width)} px</span></div>
-            <input class="input mono" type="number" min="256" max="2048" step="16" value="${f.width}" data-bind="width" data-type="int" />
+        <div class="field">
+          <div class="field-head">
+            <span class="field-label">输出尺寸</span>
+            <span class="field-unit" id="fluxSizeUnit">${align16(f.width)} × ${align16(f.height)} px</span>
           </div>
-          <div class="field">
-            <div class="field-head"><span class="field-label">高度</span><span class="field-unit">${align16(f.height)} px</span></div>
+          <div class="preset-row">
+            <button type="button" class="preset-chip" data-size-preset="flux3_klein:1024:1024">1:1 1024×1024</button>
+            <button type="button" class="preset-chip" data-size-preset="flux3_klein:1360:768">16:9 1360×768</button>
+            <button type="button" class="preset-chip" data-size-preset="flux3_klein:768:1360">9:16 768×1360</button>
+          </div>
+          <div class="grid-2" style="margin-top:4px">
+            <input class="input mono" type="number" min="256" max="2048" step="16" value="${f.width}" data-bind="width" data-type="int" />
             <input class="input mono" type="number" min="256" max="2048" step="16" value="${f.height}" data-bind="height" data-type="int" />
           </div>
+          <div class="field-hint">宽高自动对齐 16 倍数。</div>
         </div>
 
         <div class="grid-3">
           <div class="field">
-            <span class="field-label">步数</span>
+            <span class="field-label">采样步数</span>
             <input class="input mono" type="number" min="1" max="50" value="${f.num_inference_steps}" data-bind="num_inference_steps" data-type="int" />
           </div>
           <div class="field">
-            <span class="field-label">数量</span>
+            <span class="field-label">生成张数</span>
             <input class="input mono" type="number" min="1" max="4" value="${f.num_images}" data-bind="num_images" data-type="int" />
           </div>
           <div class="field">
-            <span class="field-label">格式</span>
+            <span class="field-label">输出格式</span>
             <select class="select mono" data-bind="output_format">${renderSelectOptions(["png", "webp", "jpeg"], f.output_format)}</select>
           </div>
         </div>
 
         <div class="field">
           <div class="field-head">
-            <span class="field-label">参考图 (${f.refs.length}/10)</span>
-            <button type="button" class="btn sm" data-action="flux-add-ref" ${f.refs.length >= 10 ? "disabled" : ""}>+ 添加</button>
+            <span class="field-label">多参考图输入 (${f.refs.length}/10)</span>
+            <button type="button" class="btn sm" data-action="flux-add-ref" ${f.refs.length >= 10 ? "disabled" : ""}>+ 添加参考图</button>
           </div>
           <div class="list-stack">${refsHtml}</div>
         </div>
 
         <details class="advanced-box">
-          <summary><span>高级参数</span>${chevronSvg()}</summary>
+          <summary><span>高级参数（Seed / 质量 / 布局框 / 同步）</span>${chevronSvg()}</summary>
           <div class="advanced-body">
             <div class="grid-2">
               <div class="field">
-                <span class="field-label">Seed</span>
-                <input class="input mono" type="number" min="0" placeholder="random" value="${esc(f.seed)}" data-bind="seed" data-type="opt-int" />
+                <span class="field-label">随机种子 seed</span>
+                <input class="input mono" type="number" min="0" placeholder="留空随机" value="${esc(f.seed)}" data-bind="seed" data-type="opt-int" />
               </div>
               <div class="field">
-                <div class="field-head"><span class="field-label">质量 quality</span><span class="field-unit">1~100</span></div>
+                <div class="field-head"><span class="field-label">压缩质量 quality</span><span class="field-unit">1~100</span></div>
                 <input class="input mono" type="number" min="1" max="100" value="${f.output_quality}" data-bind="output_quality" data-type="int" />
               </div>
             </div>
             <label class="switch-row">
-              <span class="field-label">同步模式 sync</span>
+              <div>
+                <div class="field-label">同步返回 sync</div>
+                <div class="field-hint">关闭走异步排队，开启直接阻塞等待出图</div>
+              </div>
               <input type="checkbox" ${f.sync ? "checked" : ""} data-bind="sync" data-type="bool" />
             </label>
             <div class="field">
               <div class="field-head">
-                <span class="field-label">Layout Boxes</span>
-                <button type="button" class="btn sm" data-action="flux-add-box">+ 区域</button>
+                <span class="field-label">空间布局框 layout_boxes</span>
+                <button type="button" class="btn sm" data-action="flux-add-box">+ 添加区域</button>
               </div>
+              <div class="field-hint">坐标格式 [y_min, x_min, y_max, x_max]（0~1000），在提示词中用 &lt;id&gt; 引用。</div>
               <div class="list-stack">${boxesHtml}</div>
             </div>
           </div>
@@ -702,67 +740,70 @@
     if (modelId === "hy_mt3") {
       const glossaryHtml = f.glossary.map((item, idx) => `
         <div class="kv-row">
-          <input class="input mono" placeholder="Source" value="${esc(item.k)}" data-gloss-k="${idx}" />
-          <input class="input mono" placeholder="Target" value="${esc(item.v)}" data-gloss-v="${idx}" />
-          <button type="button" class="icon-btn danger" data-gloss-del="${idx}">×</button>
+          <input class="input mono" placeholder="原术语" value="${esc(item.k)}" data-gloss-k="${idx}" />
+          <input class="input mono" placeholder="指定译法" value="${esc(item.v)}" data-gloss-v="${idx}" />
+          <button type="button" class="icon-btn danger" data-gloss-del="${idx}" title="移除">×</button>
         </div>
       `).join("");
 
       return `
         <div class="field">
           <div class="field-head">
-            <span class="field-label">输入模式</span>
+            <span class="field-label">翻译模式</span>
             <div class="segmented">
-              <button type="button" class="seg-btn ${!f.batchMode ? "active" : ""}" data-action="mt-mode" data-val="single">单条</button>
-              <button type="button" class="seg-btn ${f.batchMode ? "active" : ""}" data-action="mt-mode" data-val="batch">批量</button>
+              <button type="button" class="seg-btn ${!f.batchMode ? "active" : ""}" data-action="mt-mode" data-val="single">单条文本</button>
+              <button type="button" class="seg-btn ${f.batchMode ? "active" : ""}" data-action="mt-mode" data-val="batch">批量字幕</button>
             </div>
           </div>
           ${
             !f.batchMode
               ? `<textarea class="textarea" rows="6" data-bind="text">${esc(f.text)}</textarea>`
-              : `<textarea class="textarea" rows="6" placeholder="每行一条文本" data-bind="textsRaw">${esc(f.textsRaw)}</textarea>`
+              : `<textarea class="textarea" rows="6" placeholder="每行一条字幕或段落文本" data-bind="textsRaw">${esc(f.textsRaw)}</textarea>
+                 <div class="field-hint">按换行符拆分为 texts 数组批量推理，空行自动原样保留。</div>`
           }
         </div>
 
         <div class="grid-2">
           <div class="field">
-            <span class="field-label">源语言</span>
+            <span class="field-label">源语言 source_lang</span>
             <select class="select" data-bind="source_lang">
               <option value="" ${f.source_lang === "" ? "selected" : ""}>自动检测</option>
               ${renderSelectOptions(HY_MT3_LANGS, f.source_lang)}
             </select>
           </div>
           <div class="field">
-            <span class="field-label">目标语言</span>
+            <span class="field-label">目标语言 target_lang</span>
             <select class="select" data-bind="target_lang">${renderSelectOptions(HY_MT3_LANGS, f.target_lang)}</select>
           </div>
         </div>
 
         <div class="field">
           <div class="field-head">
-            <span class="field-label">术语表 glossary</span>
-            <button type="button" class="btn sm" data-action="mt-add-gloss">+ 词条</button>
+            <span class="field-label">术语表锁定 glossary</span>
+            <button type="button" class="btn sm" data-action="mt-add-gloss">+ 添加词条</button>
           </div>
           <div class="list-stack">${glossaryHtml}</div>
+          <div class="field-hint">强制指定专有名词译法，避免译文口径漂移。</div>
         </div>
 
         <details class="advanced-box">
-          <summary><span>高级参数</span>${chevronSvg()}</summary>
+          <summary><span>高级参数（上下文 / 采样超参 / 异步）</span>${chevronSvg()}</summary>
           <div class="advanced-body">
             <div class="field">
-              <span class="field-label">上下文 context</span>
-              <textarea class="textarea" rows="2" data-bind="context">${esc(f.context)}</textarea>
+              <span class="field-label">背景上下文 context</span>
+              <textarea class="textarea" rows="2" placeholder="可选背景设定或前文语境" data-bind="context">${esc(f.context)}</textarea>
             </div>
             <div class="grid-2">
               <div class="field">
-                <div class="field-head"><span class="field-label">Temperature</span><span class="field-unit">0~2</span></div>
+                <div class="field-head"><span class="field-label">Temperature</span><span class="field-unit">0~2.0</span></div>
                 <input class="input mono" type="number" min="0" max="2" step="0.05" value="${f.temperature}" data-bind="temperature" data-type="float" />
               </div>
               <div class="field">
-                <div class="field-head"><span class="field-label">Top P</span><span class="field-unit">0.01~1</span></div>
+                <div class="field-head"><span class="field-label">Top P</span><span class="field-unit">0.01~1.0</span></div>
                 <input class="input mono" type="number" min="0.01" max="1" step="0.05" value="${f.top_p}" data-bind="top_p" data-type="float" />
               </div>
             </div>
+            <div class="field-hint">Temperature 设为 0 将切换为确定性贪婪解码。</div>
             <div class="grid-3">
               <div class="field">
                 <span class="field-label">Top K</span>
@@ -778,7 +819,7 @@
               </div>
             </div>
             <label class="switch-row">
-              <span class="field-label">同步模式 sync</span>
+              <span class="field-label">同步返回 sync</span>
               <input type="checkbox" ${f.sync ? "checked" : ""} data-bind="sync" data-type="bool" />
             </label>
           </div>
@@ -788,17 +829,17 @@
 
     if (modelId === "qwen3_asr") {
       return `
-        ${renderMediaWidget("音频输入", "audio", f.audio, "audio/*,video/*")}
+        ${renderMediaWidget("音频 / 视频输入", "支持音频与常见视频文件（视频自动提取 16kHz 音轨）。", "audio", f.audio, "audio/*,video/*")}
 
         <div class="grid-2">
           <div class="field">
-            <span class="field-label">语言 / 方言</span>
+            <span class="field-label">识别语言 / 方言</span>
             <select class="select" data-bind="language">
-              <option value="auto" ${f.language === "auto" ? "selected" : ""}>auto</option>
-              <optgroup label="30 核心语言">
+              <option value="auto" ${f.language === "auto" ? "selected" : ""}>自动检测 (auto)</option>
+              <optgroup label="30 种核心语言">
                 ${renderSelectOptions(QWEN3_ASR_CORE_LANGS, f.language)}
               </optgroup>
-              <optgroup label="22 中文方言">
+              <optgroup label="22 种中文方言">
                 ${renderSelectOptions(QWEN3_ASR_DIALECTS, f.language)}
               </optgroup>
             </select>
@@ -810,12 +851,15 @@
         </div>
 
         <label class="switch-row">
-          <span class="field-label">时间戳对齐 with_timestamps</span>
+          <div>
+            <div class="field-label">串联毫秒级时间戳 with_timestamps</div>
+            <div class="field-hint">选择 srt / vtt 格式时会自动启用时间戳对齐</div>
+          </div>
           <input type="checkbox" ${f.with_timestamps ? "checked" : ""} data-bind="with_timestamps" data-type="bool" />
         </label>
 
         <details class="advanced-box">
-          <summary><span>高级参数</span>${chevronSvg()}</summary>
+          <summary><span>高级参数（解码长度 / 批大小 / 异步）</span>${chevronSvg()}</summary>
           <div class="advanced-body">
             <div class="grid-2">
               <div class="field">
@@ -828,7 +872,7 @@
               </div>
             </div>
             <label class="switch-row">
-              <span class="field-label">同步模式 sync</span>
+              <span class="field-label">同步返回 sync</span>
               <input type="checkbox" ${f.sync ? "checked" : ""} data-bind="sync" data-type="bool" />
             </label>
           </div>
@@ -838,11 +882,11 @@
 
     if (modelId === "qwen3_aligner") {
       return `
-        ${renderMediaWidget("音频输入", "audio", f.audio, "audio/*,video/*")}
+        ${renderMediaWidget("音频 / 视频输入", "提供包含对应台词的音频或视频文件。", "audio", f.audio, "audio/*,video/*")}
 
         <div class="field">
-          <span class="field-label">待对齐原文</span>
-          <textarea class="textarea" rows="5" placeholder="输入台词或歌词原文" data-bind="text">${esc(f.text)}</textarea>
+          <span class="field-label">已知台词 / 歌词原文</span>
+          <textarea class="textarea" rows="5" placeholder="粘贴准确原文，对齐器严格保持原词不改写" data-bind="text">${esc(f.text)}</textarea>
         </div>
 
         <div class="grid-3">
@@ -851,7 +895,7 @@
             <select class="select" data-bind="language">${renderSelectOptions(QWEN3_ALIGNER_LANGS, f.language)}</select>
           </div>
           <div class="field">
-            <span class="field-label">粒度</span>
+            <span class="field-label">输出粒度</span>
             <select class="select mono" data-bind="granularity">${renderSelectOptions(["word", "char"], f.granularity)}</select>
           </div>
           <div class="field">
@@ -859,12 +903,13 @@
             <select class="select mono" data-bind="response_format">${renderSelectOptions(["json", "srt", "vtt"], f.response_format)}</select>
           </div>
         </div>
+        <div class="field-hint">严格支持 11 种官方对齐语种；char 模式可将英文多字母单词细分到逐字符。</div>
 
         <details class="advanced-box">
-          <summary><span>高级参数</span>${chevronSvg()}</summary>
+          <summary><span>高级参数（同步 / 异步模式）</span>${chevronSvg()}</summary>
           <div class="advanced-body">
             <label class="switch-row">
-              <span class="field-label">同步模式 sync</span>
+              <span class="field-label">同步返回 sync</span>
               <input type="checkbox" ${f.sync ? "checked" : ""} data-bind="sync" data-type="bool" />
             </label>
           </div>
@@ -873,8 +918,9 @@
     }
 
     // bs_roformer
+    const lossy = f.output_format === "mp3" || f.output_format === "m4a";
     return `
-      ${renderMediaWidget("音视频输入", "audio", f.audio, "audio/*,video/*")}
+      ${renderMediaWidget("音频 / 视频输入", "支持 MP3 / WAV / FLAC / M4A 及视频文件直传分离。", "audio", f.audio, "audio/*,video/*")}
 
       <div class="grid-2">
         <div class="field">
@@ -882,22 +928,25 @@
           <select class="select mono" data-bind="output_format">${renderSelectOptions(["wav", "flac", "mp3", "m4a"], f.output_format)}</select>
         </div>
         <div class="field">
-          <span class="field-label">导出音轨</span>
+          <span class="field-label">导出轨道</span>
           <select class="select" data-bind="output_single_stem">
-            <option value="" ${f.output_single_stem === "" ? "selected" : ""}>双轨全出</option>
-            <option value="Vocals" ${f.output_single_stem === "Vocals" ? "selected" : ""}>Vocals</option>
-            <option value="Instrumental" ${f.output_single_stem === "Instrumental" ? "selected" : ""}>Instrumental</option>
+            <option value="" ${f.output_single_stem === "" ? "selected" : ""}>双轨全出（人声+伴奏）</option>
+            <option value="Vocals" ${f.output_single_stem === "Vocals" ? "selected" : ""}>仅人声 (Vocals)</option>
+            <option value="Instrumental" ${f.output_single_stem === "Instrumental" ? "selected" : ""}>仅伴奏 (Instrumental)</option>
           </select>
         </div>
       </div>
 
       <label class="switch-row">
-        <span class="field-label">同步模式 sync</span>
+        <div>
+          <div class="field-label">同步返回 sync</div>
+          <div class="field-hint">长音频建议关闭，通过异步队列防网关超时</div>
+        </div>
         <input type="checkbox" ${f.sync ? "checked" : ""} data-bind="sync" data-type="bool" />
       </label>
 
       <details class="advanced-box">
-        <summary><span>高级参数</span>${chevronSvg()}</summary>
+        <summary><span>高级参数（音频参数与 MDXC 推理）</span>${chevronSvg()}</summary>
         <div class="advanced-body">
           <div class="grid-2">
             <div class="field">
@@ -905,22 +954,25 @@
               <input class="input mono" type="number" min="8000" max="192000" step="100" value="${f.sample_rate}" data-bind="sample_rate" data-type="int" />
             </div>
             <div class="field">
-              <span class="field-label">比特率</span>
-              <select class="select mono" data-bind="bitrate">${renderSelectOptions(["128k", "192k", "256k", "320k"], f.bitrate)}</select>
+              <span class="field-label">比特率 (mp3/m4a)</span>
+              <select class="select mono" data-bind="bitrate" ${lossy ? "" : "disabled"}>${renderSelectOptions(["128k", "192k", "256k", "320k"], f.bitrate)}</select>
             </div>
           </div>
           <div class="grid-2">
             <div class="field">
-              <div class="field-head"><span class="field-label">归一化阈值</span><span class="field-unit">0.1~1</span></div>
+              <div class="field-head"><span class="field-label">归一化阈值</span><span class="field-unit">0.1~1.0</span></div>
               <input class="input mono" type="number" min="0.1" max="1" step="0.05" value="${f.normalization_threshold}" data-bind="normalization_threshold" data-type="float" />
             </div>
             <div class="field">
-              <div class="field-head"><span class="field-label">增益阈值</span><span class="field-unit">0~1</span></div>
+              <div class="field-head"><span class="field-label">增益阈值</span><span class="field-unit">0~1.0</span></div>
               <input class="input mono" type="number" min="0" max="1" step="0.05" value="${f.amplification_threshold}" data-bind="amplification_threshold" data-type="float" />
             </div>
           </div>
           <label class="switch-row">
-            <span class="field-label">频谱反相 invert_using_spec</span>
+            <div>
+              <div class="field-label">频谱反相 invert_using_spec</div>
+              <div class="field-hint">以频谱差值计算伴奏副轨，可减少部分相位抵消</div>
+            </div>
             <input type="checkbox" ${f.invert_using_spec ? "checked" : ""} data-bind="invert_using_spec" data-type="bool" />
           </label>
           <div class="grid-2">
@@ -929,7 +981,7 @@
               <input class="input mono" type="number" min="32" max="1024" step="32" value="${f.segment_size}" data-bind="segment_size" data-type="int" />
             </div>
             <div class="field">
-              <span class="field-label">overlap</span>
+              <span class="field-label">overlap (2~50)</span>
               <input class="input mono" type="number" min="2" max="50" value="${f.overlap}" data-bind="overlap" data-type="int" />
             </div>
           </div>
@@ -939,12 +991,13 @@
               <input class="input mono" type="number" min="1" max="16" value="${f.batch_size}" data-bind="batch_size" data-type="int" />
             </div>
             <div class="field">
-              <div class="field-head"><span class="field-label">pitch_shift</span><span class="field-unit">st</span></div>
+              <div class="field-head"><span class="field-label">pitch_shift</span><span class="field-unit">-12~+12 半音</span></div>
               <input class="input mono" type="number" min="-12" max="12" value="${f.pitch_shift}" data-bind="pitch_shift" data-type="int" />
             </div>
           </div>
+          <div class="field-hint">overlap 越大分离质量越细腻、耗时越长；pitch_shift 用于人声过低/过高时的临时移调分离。</div>
           <label class="switch-row">
-            <span class="field-label">override_model_segment_size</span>
+            <span class="field-label">覆盖默认切片 override_model_segment_size</span>
             <input type="checkbox" ${f.override_model_segment_size ? "checked" : ""} data-bind="override_model_segment_size" data-type="bool" />
           </label>
         </div>
@@ -952,8 +1005,8 @@
     `;
   }
 
-  /* ================= 组装当前模型的实际请求 Payload 与文件 ================= */
-  function buildRequestBundle(modelId) {
+  /* ================= 组装载荷（严格区分代码预览与真实发送） ================= */
+  function buildRequestBundle(modelId, forCode = false) {
     const f = appState.forms[modelId];
     const payload = {};
     const files = [];
@@ -1033,7 +1086,7 @@
     } else if (modelId === "hy_mt3") {
       isAsync = !f.sync;
       if (f.batchMode) {
-        payload.texts = f.textsRaw.split("\n").map((s) => s.trim()).filter(Boolean);
+        payload.texts = f.textsRaw.split("\n");
       } else {
         payload.text = f.text;
       }
@@ -1053,7 +1106,7 @@
       payload.sync = Boolean(f.sync);
     } else if (modelId === "qwen3_asr") {
       isAsync = !f.sync;
-      attachAudioInput(f.audio, payload, files);
+      attachAudioInput(f.audio, payload, files, forCode);
       payload.language = f.language;
       payload.with_timestamps = Boolean(f.with_timestamps);
       payload.max_new_tokens = Number(f.max_new_tokens);
@@ -1062,7 +1115,7 @@
       payload.sync = Boolean(f.sync);
     } else if (modelId === "qwen3_aligner") {
       isAsync = !f.sync;
-      attachAudioInput(f.audio, payload, files);
+      attachAudioInput(f.audio, payload, files, forCode);
       payload.text = f.text;
       payload.language = f.language;
       payload.granularity = f.granularity;
@@ -1070,7 +1123,7 @@
       payload.sync = Boolean(f.sync);
     } else if (modelId === "bs_roformer") {
       isAsync = !f.sync;
-      attachAudioInput(f.audio, payload, files);
+      attachAudioInput(f.audio, payload, files, forCode);
       payload.output_format = f.output_format;
       if (f.output_format === "mp3" || f.output_format === "m4a") {
         payload.bitrate = f.bitrate;
@@ -1093,36 +1146,39 @@
     return { payload, files, isAsync };
   }
 
-  function attachAudioInput(mediaObj, payload, files) {
+  function attachAudioInput(mediaObj, payload, files, forCode) {
     if (mediaObj.mode === "file") {
       if (mediaObj.file) {
         files.push({ field: "file", file: mediaObj.file, filename: mediaObj.file.name });
-      } else {
-        // 代码预览模式下仍给占位文件名，实际提交前会校验 file
+      } else if (forCode) {
         files.push({ field: "file", file: null, filename: "audio.wav", placeholder: true });
       }
     } else if (mediaObj.mode === "url") {
-      payload.audio_url = mediaObj.url.trim() || "https://example.com/audio.wav";
+      const u = mediaObj.url.trim();
+      if (u) payload.audio_url = u;
+      else if (forCode) payload.audio_url = "https://example.com/audio.wav";
     } else {
-      payload.audio_base64 = mediaObj.base64.trim() || "data:audio/wav;base64,...";
+      const b = mediaObj.base64.trim();
+      if (b) payload.audio_base64 = b;
+      else if (forCode) payload.audio_base64 = "data:audio/wav;base64,...";
     }
   }
 
-  /* ================= 工作台渲染与双向绑定 ================= */
+  /* ================= 工作台渲染与联动 ================= */
   function updateWorkspaceStatusBadge(modelId) {
     const meta = appState.modelsMeta[modelId];
     const badge = $("wsStatusBadge");
     if (!meta) {
       badge.className = "badge";
-      badge.textContent = "--";
+      badge.textContent = "检测中";
       return;
     }
     if (meta.resident) {
-      badge.className = "badge dark";
+      badge.className = "badge green";
       badge.textContent = "驻留显存";
     } else if (meta.disk_ready) {
-      badge.className = "badge green";
-      badge.textContent = "就绪";
+      badge.className = "badge theme";
+      badge.textContent = "磁盘就绪";
     } else {
       badge.className = "badge red";
       badge.textContent = "未落盘";
@@ -1131,15 +1187,16 @@
 
   function renderModelWorkspace(modelId) {
     const spec = MODELS[modelId];
+    $("view-model").setAttribute("data-theme", spec.theme);
+    $("wsIcon").innerHTML = spec.icon;
     $("wsTitle").textContent = spec.shortName;
-    $("wsRepo").textContent = spec.repo;
+    $("wsDesc").textContent = spec.summary;
     $("wsEndpointText").textContent = spec.endpoint;
     $("btnRunModel").textContent = spec.actionLabel;
     $("wsContentTypeHint").textContent = spec.contentTypeHint;
     $("wsRespModeHint").textContent = spec.respModeHint;
     updateWorkspaceStatusBadge(modelId);
 
-    // 保留高级参数折叠状态
     const prevOpen = $("wsFormRoot").querySelector("details.advanced-box")?.open || false;
     $("wsFormRoot").innerHTML = buildFormHtml(modelId);
     const det = $("wsFormRoot").querySelector("details.advanced-box");
@@ -1155,7 +1212,16 @@
     const root = $("wsFormRoot");
     const f = appState.forms[modelId];
 
-    // 普通字段绑定
+    // 分辨率快捷预设芯片
+    root.querySelectorAll("[data-size-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const [, w, h] = btn.dataset.sizePreset.split(":");
+        f.width = parseInt(w, 10);
+        f.height = parseInt(h, 10);
+        renderModelWorkspace(modelId);
+      });
+    });
+
     root.querySelectorAll("[data-bind]").forEach((el) => {
       const key = el.dataset.bind;
       const dtype = el.dataset.type || "str";
@@ -1167,9 +1233,15 @@
         else if (dtype === "opt-int") f[key] = el.value === "" ? "" : parseInt(el.value, 10);
         else f[key] = el.value;
 
-        // 实时更新单位显示与代码片段
         if (
-          (modelId === "minimax_h3" && ["width", "height", "duration_sec", "frame_length", "fps", "use_turbo_lora"].includes(key)) ||
+          (modelId === "minimax_h3" && key === "use_turbo_lora") ||
+          (modelId === "bs_roformer" && key === "output_format")
+        ) {
+          renderModelWorkspace(modelId);
+          return;
+        }
+        if (
+          (modelId === "minimax_h3" && ["width", "height", "duration_sec", "frame_length", "fps"].includes(key)) ||
           (modelId === "flux3_klein" && ["width", "height"].includes(key))
         ) {
           updateDynamicUnits(modelId);
@@ -1178,7 +1250,6 @@
       });
     });
 
-    // 媒体三合一切换与输入
     root.querySelectorAll("[data-media-mode]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const [prefix, mode] = btn.dataset.mediaMode.split(":");
@@ -1206,7 +1277,6 @@
       });
     });
 
-    // 模型专属动态列表事件
     root.querySelectorAll("[data-action]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const act = btn.dataset.action;
@@ -1229,7 +1299,6 @@
       });
     });
 
-    // FLUX.3 参考图与布局框
     root.querySelectorAll("[data-ref-mode]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const [idx, mode] = btn.dataset.refMode.split(":");
@@ -1287,7 +1356,6 @@
       });
     });
 
-    // Hy-MT3 术语表
     root.querySelectorAll("[data-gloss-k]").forEach((inp) => {
       inp.addEventListener("input", () => {
         f.glossary[Number(inp.dataset.glossK)].k = inp.value;
@@ -1310,24 +1378,21 @@
 
   function updateDynamicUnits(modelId) {
     const f = appState.forms[modelId];
-    const root = $("wsFormRoot");
     if (modelId === "minimax_h3") {
-      const units = root.querySelectorAll(".field-unit");
-      if (units[0]) units[0].textContent = `${align32(f.width)} px`;
-      if (units[1]) units[1].textContent = `${align32(f.height)} px`;
+      const sz = $("h3SizeUnit");
+      if (sz) sz.textContent = `${align32(f.width)} × ${align32(f.height)} px`;
       const effFrames = f.lengthMode === "frames"
         ? align17k5(f.frame_length)
         : align17k5(Number(f.duration_sec || 5) * Number(f.fps || 24));
-      const frameBox = root.querySelector(".grid-2 div.input.mono");
-      if (frameBox) frameBox.textContent = `${effFrames} f`;
+      const fp = $("h3FramePreview");
+      if (fp) fp.textContent = `实际 ${effFrames} 帧`;
     } else if (modelId === "flux3_klein") {
-      const units = root.querySelectorAll(".field-unit");
-      if (units[0]) units[0].textContent = `${align16(f.width)} px`;
-      if (units[1]) units[1].textContent = `${align16(f.height)} px`;
+      const sz = $("fluxSizeUnit");
+      if (sz) sz.textContent = `${align16(f.width)} × ${align16(f.height)} px`;
     }
   }
 
-  /* ================= 右侧 Tab 2: API 接口文档与实时联动代码 ================= */
+  /* ================= 右侧 Tab 2: API 文档与实时联动代码 ================= */
   function renderApiDocs(modelId) {
     const spec = MODELS[modelId];
     $("wsReqTableBody").innerHTML = spec.reqParams
@@ -1347,7 +1412,7 @@
 
   function renderCodeSnippet(modelId) {
     if (!MODELS[modelId]) return;
-    const { payload, files, isAsync } = buildRequestBundle(modelId);
+    const { payload, files, isAsync } = buildRequestBundle(modelId, true);
     const code = generateSnippet({
       modelId,
       origin: appState.origin,
@@ -1381,17 +1446,16 @@
     if (!MODELS[modelId]) return;
 
     const spec = MODELS[modelId];
-    const { payload, files } = buildRequestBundle(modelId);
+    const { payload, files } = buildRequestBundle(modelId, false);
 
-    // 客户端基础校验（音频必填检查）
     if (["qwen3_asr", "qwen3_aligner", "bs_roformer"].includes(modelId)) {
       const media = appState.forms[modelId].audio;
       if (media.mode === "file" && !media.file) {
-        toast("请选择输入文件", "err");
+        toast("请先选择音频或视频文件", "err");
         return;
       }
       if (media.mode === "url" && !media.url.trim()) {
-        toast("请输入媒体 URL", "err");
+        toast("请输入媒体公网直链 URL", "err");
         return;
       }
       if (media.mode === "base64" && !media.base64.trim()) {
@@ -1403,11 +1467,21 @@
       toast("请输入待对齐原文", "err");
       return;
     }
+    if (modelId === "hy_mt3") {
+      const f = appState.forms.hy_mt3;
+      if (!f.batchMode && !f.text.trim()) {
+        toast("请输入待翻译原文", "err");
+        return;
+      }
+      if (f.batchMode && !f.textsRaw.trim()) {
+        toast("请输入批量原文", "err");
+        return;
+      }
+    }
 
     const realFiles = files.filter((f) => !f.placeholder && f.file);
     const useMultipart = realFiles.length > 0;
 
-    // 切回运行结果 Tab
     setOutputTab("result");
     clearRunTimers(modelId);
 
@@ -1483,6 +1557,7 @@
       syncRunButtonState(modelId);
       if (appState.route === modelId) renderResultPanel(modelId);
       refreshAllStatus();
+      toast(`${spec.shortName} 执行完成`, "ok");
     } catch (err) {
       clearRunTimers(modelId);
       runObj.status = "failed";
@@ -1511,7 +1586,7 @@
           syncRunButtonState(modelId);
           if (appState.route === modelId) renderResultPanel(modelId);
           refreshAllStatus();
-          toast(`${MODELS[modelId].shortName} 完成`, "ok");
+          toast(`${MODELS[modelId].shortName} 执行完成`, "ok");
         } else if (task.status === "failed") {
           clearRunTimers(modelId);
           runObj.error = task.error ? `[${task.error.code}] ${task.error.message}` : "任务失败";
@@ -1529,13 +1604,15 @@
   /* ================= 右侧 Tab 1: 原生预览器渲染 ================= */
   function renderResultPanel(modelId) {
     const root = $("wsResultRoot");
+    const spec = MODELS[modelId];
     const run = appState.runs[modelId];
 
     if (!run) {
       root.innerHTML = `
         <div class="empty-state">
-          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-          <span>等待执行</span>
+          <div class="empty-icon">${spec.icon}</div>
+          <div style="font-weight:600;color:var(--text-primary)">等待运行 ${esc(spec.shortName)}</div>
+          <div class="empty-sub">${esc(spec.emptyHint)}</div>
         </div>
       `;
       return;
@@ -1551,6 +1628,7 @@
             <span class="badge amber" data-live-status>${esc(run.status)}</span>
             ${run.taskId ? `<span class="badge mono">${esc(run.taskId)}</span>` : ""}
           </div>
+          <div class="empty-sub">正在推理中，首次冷启动加载大模型会稍多耗时，后续同模型热驻留秒回。</div>
         </div>
       `;
       return;
@@ -1559,7 +1637,7 @@
     if (run.status === "failed") {
       root.innerHTML = `
         <div class="result-toolbar">
-          <span class="badge red">失败</span>
+          <span class="badge red">执行失败</span>
           ${run.taskId ? `<span class="mono">${esc(run.taskId)}</span>` : ""}
         </div>
         <div class="err-banner">${esc(run.error)}</div>
@@ -1567,14 +1645,13 @@
       return;
     }
 
-    // 纯文本返回（text / srt / vtt）
     if (run.rawText !== null && run.rawText !== undefined) {
       const ext = run.rawFormat || "txt";
       root.innerHTML = `
         <div class="result-toolbar">
           <div class="badges-row">
-            <span class="badge green">完成</span>
-            <span class="badge mono">${esc(ext)}</span>
+            <span class="badge green">已完成</span>
+            <span class="badge theme mono">${esc(ext)}</span>
           </div>
           <div class="badges-row">
             <button type="button" class="btn sm" id="btnCopyRaw">复制</button>
@@ -1593,7 +1670,7 @@
       root.innerHTML = `
         <div class="result-toolbar">
           <div class="meta-strip">
-            <span class="badge green">完成</span>
+            <span class="badge green">已完成</span>
             <span class="meta-chip">${d.width}×${d.height}</span>
             <span class="meta-chip">${d.frame_length}f · ${d.fps}fps</span>
             <span class="meta-chip">seed ${d.seed}</span>
@@ -1608,7 +1685,7 @@
       root.innerHTML = `
         <div class="result-toolbar">
           <div class="meta-strip">
-            <span class="badge green">完成</span>
+            <span class="badge green">已完成</span>
             <span class="meta-chip">${imgs.length} 张</span>
             <span class="meta-chip">${d.num_inference_steps} steps</span>
             <span class="meta-chip">${d.elapsed_sec}s</span>
@@ -1637,7 +1714,7 @@
         btn.addEventListener("click", () => {
           appState.forms.minimax_h3.first_frame = { mode: "url", url: btn.dataset.pipeH3, base64: "", file: null };
           navigate("minimax_h3");
-          toast("已填入 MiniMax-H3 首帧", "ok");
+          toast("已自动填入 MiniMax-H3 首帧", "ok");
         });
       });
     } else if (modelId === "hy_mt3") {
@@ -1645,13 +1722,13 @@
       const singleMode = list.length <= 1;
       const body = singleMode
         ? `<div class="text-output-box">${esc(d.translated_text ?? list[0] ?? "")}</div>`
-        : `<table class="batch-table"><thead><tr><th>#</th><th>译文</th></tr></thead><tbody>${list
+        : `<div class="table-scroll"><table class="batch-table"><thead><tr><th>#</th><th>译文</th></tr></thead><tbody>${list
             .map((t, i) => `<tr><td class="mono">${i + 1}</td><td>${esc(t)}</td></tr>`)
-            .join("")}</tbody></table>`;
+            .join("")}</tbody></table></div>`;
       root.innerHTML = `
         <div class="result-toolbar">
           <div class="meta-strip">
-            <span class="badge green">完成</span>
+            <span class="badge green">已完成</span>
             <span class="meta-chip">${esc(d.target_lang)}</span>
             <span class="meta-chip">${d.count} 条</span>
             <span class="meta-chip">${d.elapsed_sec}s</span>
@@ -1666,15 +1743,15 @@
       root.innerHTML = `
         <div class="result-toolbar">
           <div class="meta-strip">
-            <span class="badge green">完成</span>
+            <span class="badge green">已完成</span>
             <span class="meta-chip">${esc(d.language || d.requested_language || "auto")}</span>
             <span class="meta-chip">${d.elapsed_sec}s</span>
           </div>
           <div class="badges-row">
-            <button type="button" class="btn sm" id="btnAsrToMt">送 Hy-MT3</button>
+            <button type="button" class="btn sm" id="btnAsrToMt">送 Hy-MT3 翻译</button>
             <button type="button" class="btn sm" id="btnAsrToAlign">送 Aligner</button>
-            ${d.srt ? `<button type="button" class="btn sm" id="btnDlSrt">SRT</button>` : ""}
-            ${d.vtt ? `<button type="button" class="btn sm" id="btnDlVtt">VTT</button>` : ""}
+            ${d.srt ? `<button type="button" class="btn sm" id="btnDlSrt">导出 SRT</button>` : ""}
+            ${d.vtt ? `<button type="button" class="btn sm" id="btnDlVtt">导出 VTT</button>` : ""}
             <button type="button" class="btn sm primary" id="btnCopyAsr">复制文本</button>
           </div>
         </div>
@@ -1707,16 +1784,16 @@
       root.innerHTML = `
         <div class="result-toolbar">
           <div class="meta-strip">
-            <span class="badge green">完成</span>
+            <span class="badge green">已完成</span>
             <span class="meta-chip">${esc(d.language)}</span>
             <span class="meta-chip">${esc(d.granularity)}</span>
             <span class="meta-chip">${items.length} units</span>
             <span class="meta-chip">${d.elapsed_sec}s</span>
           </div>
           <div class="badges-row">
-            <button type="button" class="btn sm" id="btnAlSrt">SRT</button>
-            <button type="button" class="btn sm" id="btnAlVtt">VTT</button>
-            <button type="button" class="btn sm primary" id="btnAlJson">JSON</button>
+            <button type="button" class="btn sm" id="btnAlSrt">导出 SRT</button>
+            <button type="button" class="btn sm" id="btnAlVtt">导出 VTT</button>
+            <button type="button" class="btn sm primary" id="btnAlJson">导出 JSON</button>
           </div>
         </div>
         <div class="ts-chips">
@@ -1736,7 +1813,7 @@
       root.innerHTML = `
         <div class="result-toolbar">
           <div class="meta-strip">
-            <span class="badge green">完成</span>
+            <span class="badge green">已完成</span>
             <span class="meta-chip">${esc((d.output_format || "").toUpperCase())}</span>
             <span class="meta-chip">${d.sample_rate} Hz</span>
             <span class="meta-chip">${d.elapsed_sec}s</span>
@@ -1748,7 +1825,7 @@
             <div class="stem-card">
               <div class="field-head">
                 <span class="field-label">${esc(s.stem)}</span>
-                <a class="btn sm primary" href="${esc(s.url)}" target="_blank" rel="noopener" download="${esc(s.filename)}">下载</a>
+                <a class="btn sm primary" href="${esc(s.url)}" target="_blank" rel="noopener" download="${esc(s.filename)}">下载音轨</a>
               </div>
               <audio controls src="${esc(s.url)}"></audio>
             </div>
@@ -1758,11 +1835,10 @@
       `;
     }
 
-    // 统一追加可折叠原始 JSON 查看
     const rawDet = document.createElement("details");
     rawDet.className = "advanced-box";
     rawDet.innerHTML = `
-      <summary><span>原始 JSON</span>${chevronSvg()}</summary>
+      <summary><span>查看完整响应 JSON</span>${chevronSvg()}</summary>
       <pre class="code-pre" style="max-height:260px">${esc(JSON.stringify(d, null, 2))}</pre>
     `;
     root.appendChild(rawDet);
@@ -1788,7 +1864,7 @@
   function renderTasksTable() {
     const tbody = $("tasksTableBody");
     if (!appState.tasksList.length) {
-      tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:32px">暂无任务</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:34px">当前无任务记录</td></tr>`;
       return;
     }
 
@@ -1796,7 +1872,10 @@
       .map((t) => {
         const badgeCls =
           t.status === "succeeded" ? "green" : t.status === "failed" ? "red" : "amber";
-        const modelName = MODELS[t.model] ? MODELS[t.model].shortName : t.model;
+        const spec = MODELS[t.model];
+        const modelTag = spec
+          ? `<span class="badge theme" data-theme="${spec.theme}">${esc(spec.shortName)}</span>`
+          : esc(t.model);
         const summary = Object.entries(t.params_summary || {})
           .slice(0, 3)
           .map(([k, v]) => `${k}=${v}`)
@@ -1805,7 +1884,7 @@
         return `
           <tr>
             <td class="mono">${esc(t.task_id)}</td>
-            <td>${esc(modelName)}</td>
+            <td>${modelTag}</td>
             <td><span class="badge ${badgeCls}">${esc(t.status)}</span></td>
             <td class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(summary)}</td>
             <td class="mono">${t.elapsed_sec != null ? `${t.elapsed_sec}s` : "--"}</td>
@@ -1847,7 +1926,7 @@
             headers: authHeaders(),
           });
           if (!r.ok) throw new Error(await parseErrorResponse(r));
-          toast("已删除", "ok");
+          toast("已删除任务记录", "ok");
           refreshTasks();
           refreshAllStatus();
         } catch (err) {
@@ -1891,7 +1970,7 @@
     $("btnRefreshOverview").addEventListener("click", () => refreshAllStatus(true));
     $("btnCopyOrigin").addEventListener("click", () => copyText(appState.origin));
 
-    document.querySelectorAll('.sidebar .nav-item[data-route]').forEach((btn) => {
+    document.querySelectorAll(".sidebar .nav-item[data-route]").forEach((btn) => {
       btn.addEventListener("click", () => navigate(btn.dataset.route));
     });
 
@@ -1925,7 +2004,7 @@
       if (!MODELS[id]) return;
       appState.forms[id] = defaultFormState()[id];
       renderModelWorkspace(id);
-      toast("已重置", "ok");
+      toast("已恢复默认参数", "ok");
     });
 
     $("taskFilterGroup").querySelectorAll("[data-task-filter]").forEach((btn) => {
@@ -1940,7 +2019,6 @@
 
     $("btnRefreshTasks").addEventListener("click", refreshTasks);
 
-    // 快捷键 Cmd/Ctrl + Enter 执行当前模型
     document.addEventListener("keydown", (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && MODELS[appState.route]) {
         e.preventDefault();
@@ -1949,7 +2027,6 @@
     });
   }
 
-  /* ================= 启动 ================= */
   initAuth();
   renderSidebarModels();
   bindGlobalEvents();

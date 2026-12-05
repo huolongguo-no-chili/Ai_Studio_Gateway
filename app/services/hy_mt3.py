@@ -26,6 +26,29 @@ CHINESE_LANG_TOKENS = {
     "汉语",
 }
 
+ZH_LANG_NAME_MAP = {
+    "chinese": "简体中文",
+    "english": "英语",
+    "japanese": "日语",
+    "korean": "韩语",
+    "french": "法语",
+    "german": "德语",
+    "spanish": "西班牙语",
+    "portuguese": "葡萄牙语",
+    "italian": "意大利语",
+    "russian": "俄语",
+    "arabic": "阿拉伯语",
+    "thai": "泰语",
+    "vietnamese": "越南语",
+    "indonesian": "印度尼西亚语",
+    "malay": "马来语",
+    "turkish": "土耳其语",
+    "dutch": "荷兰语",
+    "polish": "波兰语",
+    "hindi": "印地语",
+    "cantonese": "粤语",
+}
+
 
 class HyMT3Service:
     """Tencent Hy-MT3-7B 翻译推理与显存热驻留服务。"""
@@ -103,20 +126,25 @@ class HyMT3Service:
         parts: List[str] = []
 
         if use_zh:
+            zh_target = ZH_LANG_NAME_MAP.get(target_lang.strip().lower(), target_lang.strip())
+            zh_source = (
+                ZH_LANG_NAME_MAP.get(source_lang.strip().lower(), source_lang.strip())
+                if source_lang
+                else ""
+            )
             if context and context.strip():
                 parts.append(f"【背景信息】\n{context.strip()}")
             if glossary:
                 lines = [f"{k} 翻译成 {v}" for k, v in glossary.items() if k and v]
                 if lines:
                     parts.append("参考下面的翻译：\n" + "\n".join(lines))
-            src_prefix = f"{source_lang}" if source_lang else ""
             if parts:
                 parts.append(
-                    f"请结合以上信息将以下{src_prefix}文本翻译为{target_lang}，注意只需要输出翻译后的结果，不要额外解释：\n{source_text}"
+                    f"请结合以上信息将以下{zh_source}文本翻译为{zh_target}，注意只需要输出翻译后的结果，不要额外解释：\n{source_text}"
                 )
             else:
                 parts.append(
-                    f"将以下{src_prefix}文本翻译为{target_lang}，不要额外解释。\n{source_text}"
+                    f"将以下{zh_source}文本翻译为{zh_target}，不要额外解释。\n{source_text}"
                 )
         else:
             if context and context.strip():
@@ -145,18 +173,23 @@ class HyMT3Service:
         is_batch = req.texts is not None and len(req.texts) > 0
         source_items: List[str] = list(req.texts) if is_batch else [req.text or ""]
 
+        # 空行/纯空白条目原样保留，避免送入 LLM 产生幻觉
+        non_empty_indices: List[int] = [
+            idx for idx, item in enumerate(source_items) if item.strip()
+        ]
         prompts = [
             self.build_prompt(
-                source_text=item,
+                source_text=source_items[idx],
                 target_lang=req.target_lang,
                 source_lang=req.source_lang,
                 glossary=req.glossary,
                 context=req.context,
             )
-            for item in source_items
+            for idx in non_empty_indices
         ]
 
-        translations: List[str] = []
+        translations: List[str] = ["" for _ in source_items]
+        translated_non_empty: List[str] = []
         batch_size = 8
 
         with vram_manager.acquire("hy_mt3", auto_load=True):
@@ -200,7 +233,7 @@ class HyMT3Service:
                     decoded = tok.decode(
                         out_ids[0, input_ids.shape[-1] :], skip_special_tokens=True
                     ).strip()
-                    translations.append(decoded)
+                    translated_non_empty.append(decoded)
                 else:
                     rendered = [
                         tok.apply_chat_template(
@@ -221,7 +254,10 @@ class HyMT3Service:
                         out_ids = mdl.generate(**enc, **gen_kwargs)
                     for row in out_ids:
                         decoded = tok.decode(row[input_len:], skip_special_tokens=True).strip()
-                        translations.append(decoded)
+                        translated_non_empty.append(decoded)
+
+        for pos, result_text in zip(non_empty_indices, translated_non_empty):
+            translations[pos] = result_text
 
         elapsed = round(time.perf_counter() - t0, 2)
         return {
