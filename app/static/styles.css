@@ -1300,6 +1300,7 @@ details.adv-group {
   overflow: hidden;
 }
 
+/* 按钮与折叠区：无箭头，干净文字与极简符号 */
 details.adv-group summary {
   list-style: none;
   padding: 12px 14px;
@@ -1316,8 +1317,59 @@ details.adv-group summary::-webkit-details-marker { display: none; }
 details.adv-group summary:hover { color: var(--text-primary); background: var(--bg-surface-2); }
 details.adv-group[open] summary { border-bottom: 1px solid var(--border-soft); color: var(--accent); }
 
-.adv-chevron { transition: transform 0.16s ease; }
-details.adv-group[open] .adv-chevron { transform: rotate(180deg); }
+.adv-toggle-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+details.adv-group[open] .adv-toggle-hint::before { content: "收起"; }
+details.adv-group:not([open]) .adv-toggle-hint::before { content: "展开"; }
+
+/* 预设尺寸选择网格 */
+.size-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.size-card-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-page);
+  cursor: pointer;
+  text-align: left;
+  transition: all 0.14s;
+}
+
+.size-card-btn:hover {
+  background: var(--bg-surface);
+  border-color: #c2d7f8;
+}
+
+.size-card-btn.active {
+  background: var(--accent-soft-2);
+  border-color: var(--accent);
+}
+
+.size-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.size-card-btn.active .size-card-title {
+  color: var(--accent-on-soft);
+}
+
+.size-card-dim {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
 
 .adv-body {
   padding: 14px;

@@ -46,8 +46,8 @@ window.GATEWAY_SPECS = (() => {
       tag: "有声视频",
       logo: "/assets/logos/minimax.svg",
       repo: "Comfy-Org/MiniMax-H3",
-      summary: "文生视频与首尾帧图生视频，同步合成原生双声道音频。",
-      emptyHint: "在下方输入画面与声音描述，或直接点击示例快速体验。",
+      summary: "文生视频、首帧图生视频与首尾帧过渡生视频，同步合成原生双声道音频。",
+      emptyHint: "不传图为文生视频，传首帧为图生视频，同时传首尾帧可做起止过渡（fl2va 模型原生支持）。",
       starters: [
         ["雨夜霓虹超跑", "A cinematic tracking shot of a silver sports car speeding through a neon rain-soaked street at night. Audio: deep engine roar, rain pattering, distant thunder."],
         ["海边灯塔航拍", "Slow aerial drone shot orbiting a white coastal lighthouse at golden sunset, waves crashing against basalt cliffs. Audio: ocean surf and gentle sea breeze."],
