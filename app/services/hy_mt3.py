@@ -15,6 +15,8 @@ logger = logging.getLogger("gateway.service.hy_mt3")
 
 CHINESE_LANG_TOKENS = {
     "chinese",
+    "traditional chinese",
+    "simplified chinese",
     "zh",
     "zh-cn",
     "zh-tw",
@@ -28,6 +30,8 @@ CHINESE_LANG_TOKENS = {
 
 ZH_LANG_NAME_MAP = {
     "chinese": "简体中文",
+    "simplified chinese": "简体中文",
+    "traditional chinese": "繁体中文",
     "english": "英语",
     "japanese": "日语",
     "korean": "韩语",
@@ -45,7 +49,18 @@ ZH_LANG_NAME_MAP = {
     "turkish": "土耳其语",
     "dutch": "荷兰语",
     "polish": "波兰语",
+    "czech": "捷克语",
+    "swedish": "瑞典语",
+    "danish": "丹麦语",
+    "finnish": "芬兰语",
+    "greek": "希腊语",
+    "hebrew": "希伯来语",
+    "ukrainian": "乌克兰语",
+    "filipino": "菲律宾语",
+    "persian": "波斯语",
     "hindi": "印地语",
+    "burmese": "缅甸语",
+    "khmer": "高棉语",
     "cantonese": "粤语",
 }
 
@@ -120,8 +135,9 @@ class HyMT3Service:
         source_lang: Optional[str] = None,
         glossary: Optional[Dict[str, str]] = None,
         context: Optional[str] = None,
+        format_type: str = "plain",
     ) -> str:
-        """按 Tencent Hy-MT3 官方文档构建中/英文指令、术语干预与背景上下文 Prompt。"""
+        """按 Tencent Hy-MT3 官方文档构建中/英文指令、格式结构锁定、术语干预与背景上下文 Prompt。"""
         use_zh = cls._is_chinese_involved(source_lang, target_lang)
         parts: List[str] = []
 
@@ -138,7 +154,21 @@ class HyMT3Service:
                 lines = [f"{k} 翻译成 {v}" for k, v in glossary.items() if k and v]
                 if lines:
                     parts.append("参考下面的翻译：\n" + "\n".join(lines))
-            if parts:
+
+            if format_type == "srt":
+                parts.append(
+                    f"将以下{zh_source}SRT字幕文本翻译为{zh_target}。必须严格保留所有序号、时间戳格式（如 00:00:00,000 --> 00:00:00,000）和换行符不变，仅翻译字幕对白内容，不要额外解释：\n{source_text}"
+                )
+            elif format_type == "json":
+                parts.append(
+                    f"将以下{zh_source}JSON数据中的面向用户文本字段翻译为{zh_target}。严格保持JSON键名、结构、括号、缩进及数字布尔值不变，仅输出合法JSON，不要额外解释：\n{source_text}"
+                )
+            elif format_type in ("html", "markdown"):
+                fmt_upper = format_type.upper()
+                parts.append(
+                    f"将以下{zh_source}{fmt_upper}内容中的可见文本翻译为{zh_target}。严格保持所有标签、属性、占位符和结构语法完全不变，不要额外解释：\n{source_text}"
+                )
+            elif parts:
                 parts.append(
                     f"请结合以上信息将以下{zh_source}文本翻译为{zh_target}，注意只需要输出翻译后的结果，不要额外解释：\n{source_text}"
                 )
@@ -154,9 +184,18 @@ class HyMT3Service:
                 if lines:
                     parts.append("Reference the following translations:\n" + "\n".join(lines))
             src_clause = f" from {source_lang}" if source_lang else ""
-            if parts:
+            if format_type == "srt":
                 parts.append(
-                    f"Translate the following segment{src_clause} into {target_lang}, without additional explanation.\n{source_text}"
+                    f"Translate the following SRT subtitle segment{src_clause} into {target_lang}. Preserve all numeric index lines, timecode formats (HH:MM:SS,mmm --> HH:MM:SS,mmm), and line breaks exactly. Only translate spoken text, without additional explanation.\n{source_text}"
+                )
+            elif format_type == "json":
+                parts.append(
+                    f"Translate all human-readable string values in the following JSON payload{src_clause} into {target_lang}. Do not modify JSON keys, brackets, placeholders, or numeric/boolean values. Output only valid JSON, without additional explanation.\n{source_text}"
+                )
+            elif format_type in ("html", "markdown"):
+                fmt_upper = format_type.upper()
+                parts.append(
+                    f"Translate the visible text content in the following {fmt_upper} block{src_clause} into {target_lang}. Keep all tags, attributes, links, placeholders, and syntax strictly intact. Output only the translated {fmt_upper}, without additional explanation.\n{source_text}"
                 )
             else:
                 parts.append(
@@ -184,6 +223,7 @@ class HyMT3Service:
                 source_lang=req.source_lang,
                 glossary=req.glossary,
                 context=req.context,
+                format_type=req.format_type,
             )
             for idx in non_empty_indices
         ]

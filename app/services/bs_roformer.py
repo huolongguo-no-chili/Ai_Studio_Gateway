@@ -41,6 +41,7 @@ class BSRoFormerService:
                 details=disk,
             )
 
+        import torch
         from audio_separator.separator import Separator
 
         if self._separator is not None and self._config_sig == sig:
@@ -52,6 +53,7 @@ class BSRoFormerService:
 
         self.unload()
         free_cuda_memory()
+        has_cuda = bool(torch.cuda.is_available())
 
         if req is None:
             raw_kwargs: Dict[str, Any] = {
@@ -62,6 +64,8 @@ class BSRoFormerService:
                 "normalization_threshold": 0.9,
                 "amplification_threshold": 0.0,
                 "invert_using_spec": False,
+                "use_autocast": has_cuda,
+                "use_soundfile": False,
                 "mdxc_params": {
                     "segment_size": 256,
                     "override_model_segment_size": False,
@@ -82,6 +86,8 @@ class BSRoFormerService:
                 "normalization_threshold": req.normalization_threshold,
                 "amplification_threshold": req.amplification_threshold,
                 "invert_using_spec": req.invert_using_spec,
+                "use_autocast": bool(req.use_autocast and has_cuda),
+                "use_soundfile": bool(req.use_soundfile),
                 "mdxc_params": req.mdxc_params.model_dump(),
             }
 
@@ -100,7 +106,7 @@ class BSRoFormerService:
 
     def preload(self) -> None:
         settings.ensure_runtime_dirs()
-        default_sig = ("wav", None, 44100, None, 0.9, 0.0, False, 256, False, 8, 1, 0)
+        default_sig = ("wav", None, 44100, None, 0.9, 0.0, False, True, False, 256, False, 8, 1, 0)
         self._build_separator(default_sig, str(settings.output_dir), None)
         logger.info("BS-RoFormer Viperx-1297 预热加载完成")
 
@@ -153,6 +159,8 @@ class BSRoFormerService:
                 req.normalization_threshold,
                 req.amplification_threshold,
                 req.invert_using_spec,
+                req.use_autocast,
+                req.use_soundfile,
                 req.mdxc_params.segment_size,
                 req.mdxc_params.override_model_segment_size,
                 req.mdxc_params.overlap,

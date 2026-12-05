@@ -4,21 +4,40 @@
   const {
     MODELS,
     MODEL_ORDER,
+    MINIMAX_ASPECT_RATIOS,
+    MINIMAX_RESOLUTIONS,
+    FLUX3_ASPECT_RATIOS,
+    FLUX3_RESOLUTIONS,
     MINIMAX_SAMPLERS,
     MINIMAX_SCHEDULERS,
+    HY_MT3_LANGS,
+    HY_MT3_FORMATS,
     QWEN3_ASR_CORE_LANGS,
     QWEN3_ASR_DIALECTS,
     QWEN3_ALIGNER_LANGS,
-    HY_MT3_LANGS,
+    resolveMiniMaxSize,
+    resolveFlux3Size,
     generateSnippet,
   } = window.GATEWAY_SPECS;
 
   const STORAGE_KEY = "aistudio_gateway_api_key";
 
+  const RATIO_BOX_STYLE = {
+    "16:9": "width:22px;height:13px",
+    "9:16": "width:13px;height:22px",
+    "1:1": "width:17px;height:17px",
+    "4:3": "width:20px;height:15px",
+    "3:4": "width:15px;height:20px",
+    "21:9": "width:24px;height:11px",
+  };
+
   function defaultFormState() {
     return {
       minimax_h3: {
         prompt: "",
+        aspect_ratio: "16:9",
+        resolution: "480p",
+        customSize: false,
         width: 864,
         height: 480,
         lengthMode: "duration",
@@ -39,9 +58,13 @@
       },
       flux3_klein: {
         prompt: "",
+        aspect_ratio: "1:1",
+        resolution: "1K",
+        customSize: false,
         width: 1024,
         height: 1024,
         num_inference_steps: 16,
+        max_sequence_length: 512,
         num_images: 1,
         seed: "",
         output_format: "png",
@@ -56,6 +79,7 @@
         textsRaw: "Scene 1: Rain falls over the quiet harbor.\nScene 2: The lighthouse beam sweeps across the waves.",
         source_lang: "",
         target_lang: "Chinese",
+        format_type: "plain",
         context: "",
         glossary: [],
         temperature: 0.2,
@@ -66,8 +90,9 @@
         sync: true,
       },
       qwen3_asr: {
-        audio: { mode: "file", url: "", base64: "", file: null },
+        audio: { mode: "file", url: "", base64: "", file: null, previewUrl: "" },
         language: "auto",
+        context: "",
         with_timestamps: true,
         max_new_tokens: 1024,
         max_inference_batch_size: 32,
@@ -75,7 +100,7 @@
         sync: true,
       },
       qwen3_aligner: {
-        audio: { mode: "file", url: "", base64: "", file: null },
+        audio: { mode: "file", url: "", base64: "", file: null, previewUrl: "" },
         text: "",
         language: "Chinese",
         granularity: "word",
@@ -83,7 +108,7 @@
         sync: true,
       },
       bs_roformer: {
-        audio: { mode: "file", url: "", base64: "", file: null },
+        audio: { mode: "file", url: "", base64: "", file: null, previewUrl: "" },
         output_format: "wav",
         bitrate: "320k",
         sample_rate: 44100,
@@ -91,6 +116,8 @@
         normalization_threshold: 0.9,
         amplification_threshold: 0.0,
         invert_using_spec: false,
+        use_autocast: true,
+        use_soundfile: false,
         segment_size: 256,
         override_model_segment_size: false,
         overlap: 8,
@@ -141,9 +168,15 @@
       obj.previewUrl = "";
     }
     obj.file = file || null;
-    if (file && file.type && file.type.startsWith("image/")) {
+    if (file && file.type && (file.type.startsWith("image/") || file.type.startsWith("audio/"))) {
       try { obj.previewUrl = URL.createObjectURL(file); } catch {}
     }
+  }
+
+  function clearMediaAll(obj) {
+    setMediaFile(obj, null);
+    obj.url = "";
+    obj.base64 = "";
   }
 
   function toast(msg, kind = "") {
@@ -222,8 +255,9 @@
     return `<span class="adv-toggle-hint"></span>`;
   }
 
-  function uploadIconSvg(size = 20) {
-    return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>`;
+  /* 简洁无箭头加号文件图标 */
+  function fileAddIconSvg(size = 20) {
+    return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><line x1="9" y1="15" x2="15" y2="15"/></svg>`;
   }
 
   function audioIconSvg() {
@@ -252,6 +286,67 @@
           <span class="m3-track"></span>
         </span>
       </label>
+    `;
+  }
+
+  function renderSliderField(label, bindKey, val, min, max, step, type, hint = "", disabled = false) {
+    return `
+      <div class="field">
+        <div class="field-head">
+          <span class="field-label">${esc(label)}</span>
+          <span class="field-val" data-slider-val="${bindKey}">${val}</span>
+        </div>
+        <div class="slider-row">
+          <input type="range" min="${min}" max="${max}" step="${step}" value="${val}" data-bind="${bindKey}" data-type="${type}" ${disabled ? "disabled" : ""} />
+          <input class="input mono num-compact" type="number" min="${min}" max="${max}" step="${step}" value="${val}" data-bind="${bindKey}" data-type="${type}" ${disabled ? "disabled" : ""} />
+        </div>
+        ${hint ? `<div class="field-hint">${esc(hint)}</div>` : ""}
+      </div>
+    `;
+  }
+
+  /* 独立清晰度 + 独立画面比例双字段控件 */
+  function renderResolutionAndRatioFields(modelId, f, resolutions, ratios, resolvedW, resolvedH, alignStep) {
+    const resSubMap = {
+      "480p": "极速预览 · 省显存",
+      "768p": "官方原生高清",
+      "1K": "标准高速出图",
+      "2K": "2048px 超清细节",
+    };
+    const sizeUnitId = modelId === "minimax_h3" ? "h3SizeUnit" : "fluxSizeUnit";
+    const sizeTagText = f.customSize ? `自定义 · ${resolvedW} × ${resolvedH}` : `${resolvedW} × ${resolvedH}`;
+
+    return `
+      <div class="field">
+        <div class="field-head">
+          <span class="field-label">清晰度</span>
+          <span class="field-val" id="resTierBadge">${f.customSize ? "自定义像素" : esc(f.resolution.toUpperCase())}</span>
+        </div>
+        <div class="res-tier-grid">
+          ${resolutions.map(([code, title]) => `
+            <button type="button" class="res-tier-btn ${!f.customSize && f.resolution === code ? "active" : ""}" data-res-pick="${code}">
+              <span class="res-tier-title">${esc(title)}</span>
+              <span class="res-tier-sub">${esc(resSubMap[code] || "")}</span>
+            </button>
+          `).join("")}
+        </div>
+      </div>
+
+      <div class="field">
+        <div class="field-head">
+          <span class="field-label">画面比例</span>
+          <span class="field-val" id="${sizeUnitId}">${esc(sizeTagText)}</span>
+        </div>
+        <div class="ratio-grid">
+          ${ratios.map((ar) => `
+            <button type="button" class="ratio-btn ${!f.customSize && f.aspect_ratio === ar ? "active" : ""}" data-ratio-pick="${ar}">
+              <span class="ratio-frame" style="${RATIO_BOX_STYLE[ar] || "width:18px;height:14px"}"></span>
+              <span class="ratio-label">${esc(ar)}</span>
+            </button>
+          `).join("")}
+        </div>
+        <div class="field-hint">清晰度与比例独立组合，自动按 ${alignStep} 倍数映射精确像素。</div>
+      </div>
     `;
   }
 
@@ -299,7 +394,7 @@
     });
   }
 
-  function navigate(route) {
+  function navigate(route, forceWorkspaceTab = false) {
     appState.route = route;
     document.querySelectorAll(".sidebar .nav-item[data-route]").forEach((el) => {
       el.classList.toggle("active", el.dataset.route === route);
@@ -310,7 +405,10 @@
 
     if (route === "overview") refreshAllStatus();
     else if (route === "tasks") refreshTasks();
-    else if (MODELS[route]) renderModelWorkspace(route);
+    else if (MODELS[route]) {
+      if (forceWorkspaceTab) setOutputTab("result");
+      renderModelWorkspace(route);
+    }
   }
 
   /* ================= 健康与模型状态 ================= */
@@ -430,7 +528,7 @@
     }).join("");
 
     grid.querySelectorAll("[data-open-model]").forEach((btn) => {
-      btn.addEventListener("click", () => navigate(btn.dataset.openModel));
+      btn.addEventListener("click", () => navigate(btn.dataset.openModel, true));
     });
     grid.querySelectorAll("[data-preload-model]").forEach((btn) => {
       btn.addEventListener("click", () => preloadModel(btn.dataset.preloadModel, btn));
@@ -474,49 +572,47 @@
     }
   }
 
-  /* ================= 精美附件芯片与现代拖拽上传组件（零原生 file 丑按钮） ================= */
+  /* ================= 附件芯片与现代上传组件（完整覆盖 File / URL / Base64） ================= */
+  function pushMediaChip(chips, mediaObj, label, clearAttr) {
+    if (mediaObj.mode === "file" && mediaObj.file) {
+      chips.push({
+        label,
+        name: mediaObj.file.name,
+        size: fmtSize(mediaObj.file.size),
+        thumb: mediaObj.previewUrl,
+        clearAttr,
+      });
+    } else if (mediaObj.mode === "url" && mediaObj.url.trim()) {
+      const u = mediaObj.url.trim();
+      chips.push({
+        label,
+        name: u,
+        size: "URL",
+        thumb: u,
+        clearAttr,
+      });
+    } else if (mediaObj.mode === "base64" && mediaObj.base64.trim()) {
+      const b = mediaObj.base64.trim();
+      chips.push({
+        label,
+        name: "Base64 图像数据",
+        size: `${Math.round(b.length / 1024)} KB`,
+        thumb: b.startsWith("data:image/") ? b : "",
+        clearAttr,
+      });
+    }
+  }
+
   function renderComposerAttachChips(modelId) {
     const f = appState.forms[modelId];
     const chips = [];
 
     if (modelId === "minimax_h3") {
-      if (f.first_frame.mode === "file" && f.first_frame.file) {
-        chips.push({
-          label: "首帧",
-          name: f.first_frame.file.name,
-          size: fmtSize(f.first_frame.file.size),
-          thumb: f.first_frame.previewUrl,
-          clearAttr: `data-clear-media="first_frame"`,
-        });
-      }
-      if (f.last_frame.mode === "file" && f.last_frame.file) {
-        chips.push({
-          label: "尾帧",
-          name: f.last_frame.file.name,
-          size: fmtSize(f.last_frame.file.size),
-          thumb: f.last_frame.previewUrl,
-          clearAttr: `data-clear-media="last_frame"`,
-        });
-      }
+      pushMediaChip(chips, f.first_frame, "首帧", `data-clear-media="first_frame"`);
+      pushMediaChip(chips, f.last_frame, "尾帧", `data-clear-media="last_frame"`);
     } else if (modelId === "flux3_klein") {
       f.refs.forEach((ref, idx) => {
-        if (ref.mode === "file" && ref.file) {
-          chips.push({
-            label: `<ref_image_${idx}>`,
-            name: ref.file.name,
-            size: fmtSize(ref.file.size),
-            thumb: ref.previewUrl,
-            clearAttr: `data-ref-del="${idx}"`,
-          });
-        } else if (ref.mode === "url" && ref.url.trim()) {
-          chips.push({
-            label: `<ref_image_${idx}>`,
-            name: ref.url.trim(),
-            size: "URL",
-            thumb: ref.url.trim(),
-            clearAttr: `data-ref-del="${idx}"`,
-          });
-        }
+        pushMediaChip(chips, ref, `<ref_image_${idx}>`, `data-ref-del="${idx}"`);
       });
     }
 
@@ -525,7 +621,7 @@
       <div class="attach-chips-row">
         ${chips.map((c) => `
           <div class="attach-chip">
-            ${c.thumb ? `<img class="attach-thumb" src="${esc(c.thumb)}" alt="" />` : `<span class="attach-file-icon">${uploadIconSvg(18)}</span>`}
+            ${c.thumb ? `<img class="attach-thumb" src="${esc(c.thumb)}" alt="" onerror="this.style.display='none'" />` : `<span class="attach-file-icon">${fileAddIconSvg(18)}</span>`}
             <div class="attach-meta">
               <span class="attach-name">${esc(c.name)}</span>
               <span class="attach-sub">${esc(c.label)} · ${esc(c.size)}</span>
@@ -546,27 +642,33 @@
     let body = "";
     if (mediaObj.mode === "file") {
       if (mediaObj.file) {
+        const audioPreview = mediaObj.previewUrl && mediaObj.file.type && mediaObj.file.type.startsWith("audio/")
+          ? `<audio controls src="${esc(mediaObj.previewUrl)}" style="width:100%;height:36px;margin-top:8px"></audio>`
+          : "";
         body = `
-          <div class="attach-chips-row" style="margin-bottom:0">
-            <div class="attach-chip" style="max-width:100%;flex:1">
-              <span class="attach-file-icon">${audioIconSvg()}</span>
-              <div class="attach-meta" style="flex:1">
-                <span class="attach-name">${esc(mediaObj.file.name)}</span>
-                <span class="attach-sub">${esc(fmtSize(mediaObj.file.size))} · 已就绪</span>
+          <div>
+            <div class="attach-chips-row" style="margin-bottom:0">
+              <div class="attach-chip" style="max-width:100%;flex:1">
+                <span class="attach-file-icon">${audioIconSvg()}</span>
+                <div class="attach-meta" style="flex:1">
+                  <span class="attach-name">${esc(mediaObj.file.name)}</span>
+                  <span class="attach-sub">${esc(fmtSize(mediaObj.file.size))} · 已就绪</span>
+                </div>
+                <label class="btn sm ghost" style="cursor:pointer">
+                  更换
+                  <input class="sr-file-input" type="file" accept="audio/*,video/*" data-media-file="${prefix}" />
+                </label>
+                <button type="button" class="attach-remove" data-clear-media="${prefix}" title="移除">×</button>
               </div>
-              <label class="btn sm ghost" style="cursor:pointer">
-                更换
-                <input class="sr-file-input" type="file" accept="audio/*,video/*" data-media-file="${prefix}" />
-              </label>
-              <button type="button" class="attach-remove" data-clear-media="${prefix}" title="移除">×</button>
             </div>
+            ${audioPreview}
           </div>
         `;
       } else {
         body = `
           <label class="upload-dropcard" data-drop-target="${prefix}">
             <input class="sr-file-input" type="file" accept="audio/*,video/*" data-media-file="${prefix}" />
-            <span class="upload-icon-circle">${uploadIconSvg(20)}</span>
+            <span class="upload-icon-circle">${fileAddIconSvg(20)}</span>
             <div class="upload-copy">
               <div class="upload-title">点击选择音频 / 视频文件，或直接拖拽到此处</div>
               <div class="upload-sub">支持 WAV · MP3 · FLAC · M4A · MP4 · MOV（视频自动提取 16kHz 音轨）</div>
@@ -600,7 +702,7 @@
       if (mediaObj.file) {
         body = `
           <div class="attach-chip" style="max-width:100%">
-            ${mediaObj.previewUrl ? `<img class="attach-thumb" src="${esc(mediaObj.previewUrl)}" alt="" />` : `<span class="attach-file-icon">${uploadIconSvg(16)}</span>`}
+            ${mediaObj.previewUrl ? `<img class="attach-thumb" src="${esc(mediaObj.previewUrl)}" alt="" />` : `<span class="attach-file-icon">${fileAddIconSvg(16)}</span>`}
             <div class="attach-meta" style="flex:1">
               <span class="attach-name">${esc(mediaObj.file.name)}</span>
               <span class="attach-sub">${esc(fmtSize(mediaObj.file.size))}</span>
@@ -612,7 +714,7 @@
         body = `
           <label class="upload-dropcard compact" data-drop-target="${prefix}">
             <input class="sr-file-input" type="file" accept="image/*" data-media-file="${prefix}" />
-            <span class="upload-icon-circle">${uploadIconSvg(16)}</span>
+            <span class="upload-icon-circle">${fileAddIconSvg(16)}</span>
             <div class="upload-copy">
               <div class="upload-title" style="font-size:12.5px">点击或拖入图片</div>
               <div class="upload-sub" style="font-size:11px">PNG / JPG / WEBP</div>
@@ -638,8 +740,8 @@
     `;
   }
 
-  /* ================= 左侧底部：Gemini 风格悬浮创作栏（无按钮箭头） ================= */
-  function buildComposerHtml(modelId) {
+  /* ================= 视觉创作类底部悬浮创作栏（仅 minimax_h3 / flux3_klein 使用） ================= */
+  function buildCreativeComposerHtml(modelId) {
     const f = appState.forms[modelId];
     const spec = MODELS[modelId];
 
@@ -663,71 +765,17 @@
       `;
     }
 
-    if (modelId === "flux3_klein") {
-      return `
-        ${renderComposerAttachChips(modelId)}
-        <textarea class="composer-textarea" rows="3" placeholder="描述你想生成的图像，或结合 <ref_image_0> 输入多图编辑指令..." data-bind="prompt">${esc(f.prompt)}</textarea>
-        <div class="composer-bar">
-          <div class="composer-tools">
-            <label class="tool-pill" title="上传最多 10 张本地参考图，顺序映射 <ref_image_0>..<ref_image_9>">
-              <input class="sr-file-input" type="file" accept="image/*" multiple data-quick-flux-refs="1" />
-              <span>+ 上传参考图 (${f.refs.length}/10)</span>
-            </label>
-          </div>
-          <button type="button" class="btn primary" id="btnRunModel">${esc(spec.actionLabel)}</button>
-        </div>
-      `;
-    }
-
-    if (modelId === "hy_mt3") {
-      return `
-        <div class="media-stage-head" style="margin-bottom:8px">
-          <span class="field-label">${f.batchMode ? "批量字幕（每行一条，空行原样保留）" : "待翻译文本"}</span>
-          <div class="segmented">
-            <button type="button" class="seg-btn ${!f.batchMode ? "active" : ""}" data-action="mt-mode" data-val="single">单条文本</button>
-            <button type="button" class="seg-btn ${f.batchMode ? "active" : ""}" data-action="mt-mode" data-val="batch">批量字幕</button>
-          </div>
-        </div>
-        ${
-          !f.batchMode
-            ? `<textarea class="composer-textarea" rows="4" placeholder="粘贴或输入待翻译内容..." data-bind="text">${esc(f.text)}</textarea>`
-            : `<textarea class="composer-textarea" rows="4" placeholder="每行一条文本，批量并行翻译..." data-bind="textsRaw">${esc(f.textsRaw)}</textarea>`
-        }
-        <div class="composer-bar">
-          <span class="field-hint">目标语言：${esc(f.target_lang)} · 术语表 ${f.glossary.filter((g) => g.k && g.v).length} 条</span>
-          <button type="button" class="btn primary" id="btnRunModel">${esc(spec.actionLabel)}</button>
-        </div>
-      `;
-    }
-
-    const extraText = modelId === "qwen3_aligner"
-      ? `<textarea class="composer-textarea" rows="3" style="margin-top:8px;padding-top:10px;border-top:1px solid rgba(0,0,0,0.06)" placeholder="粘贴已知台词或歌词原文（严格保持原词进行毫秒级时间轴对齐）..." data-bind="text">${esc(f.text)}</textarea>`
-      : "";
-
     return `
-      <div class="media-stage-box">
-        ${renderStageAudioUploader(f.audio, "audio")}
-        ${extraText}
-      </div>
+      ${renderComposerAttachChips(modelId)}
+      <textarea class="composer-textarea" rows="3" placeholder="描述你想生成的图像，或结合 <ref_image_0> 输入多图编辑指令..." data-bind="prompt">${esc(f.prompt)}</textarea>
       <div class="composer-bar">
-        <span class="field-hint">${modelId === "bs_roformer" ? "分离后自动生成纯人声与纯伴奏试听播放器" : "支持导出 JSON / SRT / VTT 标准字幕"}</span>
+        <div class="composer-tools">
+          <label class="tool-pill" title="上传最多 10 张本地参考图，顺序映射 <ref_image_0>..<ref_image_9>">
+            <input class="sr-file-input" type="file" accept="image/*" multiple data-quick-flux-refs="1" />
+            <span>+ 上传参考图 (${f.refs.length}/10)</span>
+          </label>
+        </div>
         <button type="button" class="btn primary" id="btnRunModel">${esc(spec.actionLabel)}</button>
-      </div>
-    `;
-  }
-
-  function renderSliderField(label, bindKey, val, min, max, step, type, hint = "", disabled = false) {
-    return `
-      <div class="field">
-        <div class="field-head">
-          <span class="field-label">${esc(label)}</span>
-          <span class="field-val" data-slider-val="${bindKey}">${val}</span>
-        </div>
-        <div class="slider-row">
-          <input type="range" min="${min}" max="${max}" step="${step}" value="${val}" data-bind="${bindKey}" data-type="${type}" ${disabled ? "disabled" : ""} />
-          <input class="input mono num-compact" type="number" min="${min}" max="${max}" step="${step}" value="${val}" data-bind="${bindKey}" data-type="${type}" ${disabled ? "disabled" : ""} />
-        </div>
-        ${hint ? `<div class="field-hint">${esc(hint)}</div>` : ""}
       </div>
     `;
   }
@@ -737,47 +785,31 @@
     const f = appState.forms[modelId];
 
     if (modelId === "minimax_h3") {
+      const [rw, rh] = resolveMiniMaxSize(f.aspect_ratio, f.resolution, f.customSize, f.width, f.height);
+      const fpsVal = Number(f.fps || 24);
       const effFrames = f.lengthMode === "frames"
         ? align17k5(f.frame_length)
-        : align17k5(Number(f.duration_sec || 5) * Number(f.fps || 24));
-      const presets = [
-        ["16:9 标清", 864, 480],
-        ["9:16 竖屏", 480, 864],
-        ["1:1 方形", 640, 640],
-        ["4:3 复古", 736, 544],
-        ["16:9 高清", 1344, 768],
-        ["9:16 高清", 768, 1344],
-      ];
+        : align17k5(Number(f.duration_sec || 5) * fpsVal);
+      const effSec = f.lengthMode === "frames"
+        ? (effFrames / fpsVal).toFixed(1)
+        : String(f.duration_sec);
       const durPresets = [3, 5, 8, 10];
 
       return `
         <div class="param-group">
           <div class="group-title">主要参数</div>
 
-          <div class="field">
-            <div class="field-head">
-              <span class="field-label">视频尺寸（预设）</span>
-              <span class="field-val" id="h3SizeUnit">${align32(f.width)} × ${align32(f.height)}</span>
-            </div>
-            <div class="size-preset-grid">
-              ${presets.map(([lbl, w, h]) => `
-                <button type="button" class="size-card-btn ${f.width === w && f.height === h ? "active" : ""}" data-size-preset="minimax_h3:${w}:${h}">
-                  <span class="size-card-title">${lbl}</span>
-                  <span class="size-card-dim">${w} × ${h}</span>
-                </button>
-              `).join("")}
-            </div>
-          </div>
+          ${renderResolutionAndRatioFields(modelId, f, MINIMAX_RESOLUTIONS, MINIMAX_ASPECT_RATIOS, rw, rh, 32)}
 
           <div class="field">
             <div class="field-head">
               <span class="field-label">视频时长</span>
-              <span class="field-val" id="h3FramePreview">${f.duration_sec}s · ${effFrames} 帧</span>
+              <span class="field-val" id="h3FramePreview">${esc(effSec)}s · ${effFrames} 帧</span>
             </div>
             <div class="chip-group">
               ${durPresets.map((sec) => `<button type="button" class="chip-btn mono ${f.lengthMode === "duration" && Number(f.duration_sec) === sec ? "active" : ""}" data-action="h3-dur-preset" data-val="${sec}">${sec} 秒</button>`).join("")}
             </div>
-            <div class="field-hint">自动按 24 fps 对齐至 17k+5 网格。</div>
+            <div class="field-hint">自动按 ${fpsVal} fps 对齐至 17k+5 网格。</div>
           </div>
 
           ${renderM3Switch("4 步极速 Turbo LoRA", "推荐开启（4 步生成）；关闭为 20 步标准模式", "use_turbo_lora", f.use_turbo_lora)}
@@ -794,11 +826,15 @@
               </div>
             </div>
             <div class="field">
-              <span class="field-label">自定义宽高（32 倍数）</span>
-              <div class="grid-2">
-                <input class="input mono" type="number" min="256" max="1920" step="32" value="${f.width}" data-bind="width" data-type="int" />
-                <input class="input mono" type="number" min="256" max="1920" step="32" value="${f.height}" data-bind="height" data-type="int" />
+              <div class="field-head">
+                <span class="field-label">自定义宽高（32 倍数）</span>
+                <button type="button" class="btn sm ghost ${f.customSize ? "" : "hidden"}" data-action="reset-preset-size">恢复标准</button>
               </div>
+              <div class="grid-2">
+                <input class="input mono" type="number" min="256" max="1920" step="32" value="${rw}" data-custom-dim="width" />
+                <input class="input mono" type="number" min="256" max="1920" step="32" value="${rh}" data-custom-dim="height" />
+              </div>
+              <div class="field-hint">手动修改后将覆盖清晰度与比例映射（256..1920 px）。</div>
             </div>
             <div class="field">
               <div class="field-head">
@@ -846,13 +882,7 @@
     }
 
     if (modelId === "flux3_klein") {
-      const presets = [
-        ["1:1 方形", 1024, 1024],
-        ["16:9 横屏", 1360, 768],
-        ["9:16 竖屏", 768, 1360],
-        ["4:3 横图", 1152, 864],
-        ["3:4 竖图", 864, 1152],
-      ];
+      const [rw, rh] = resolveFlux3Size(f.aspect_ratio, f.resolution, f.customSize, f.width, f.height);
       const refsHtml = f.refs.map((ref, idx) => `
         <div class="sub-card">
           <div class="field-head">
@@ -870,7 +900,7 @@
             ref.mode === "file"
               ? ref.file
                 ? `<div class="attach-chip" style="max-width:100%">
-                     ${ref.previewUrl ? `<img class="attach-thumb" src="${esc(ref.previewUrl)}" alt="" />` : `<span class="attach-file-icon">${uploadIconSvg(16)}</span>`}
+                     ${ref.previewUrl ? `<img class="attach-thumb" src="${esc(ref.previewUrl)}" alt="" />` : `<span class="attach-file-icon">${fileAddIconSvg(16)}</span>`}
                      <div class="attach-meta" style="flex:1">
                        <span class="attach-name">${esc(ref.file.name)}</span>
                        <span class="attach-sub">${esc(fmtSize(ref.file.size))}</span>
@@ -878,7 +908,7 @@
                    </div>`
                 : `<label class="upload-dropcard compact">
                      <input class="sr-file-input" type="file" accept="image/*" data-ref-file="${idx}" />
-                     <span class="upload-icon-circle">${uploadIconSvg(15)}</span>
+                     <span class="upload-icon-circle">${fileAddIconSvg(15)}</span>
                      <div class="upload-copy"><div class="upload-title" style="font-size:12.5px">选择参考图</div></div>
                    </label>`
               : ref.mode === "url"
@@ -901,20 +931,7 @@
         <div class="param-group">
           <div class="group-title">主要参数</div>
 
-          <div class="field">
-            <div class="field-head">
-              <span class="field-label">图像尺寸（预设）</span>
-              <span class="field-val" id="fluxSizeUnit">${align16(f.width)} × ${align16(f.height)}</span>
-            </div>
-            <div class="size-preset-grid">
-              ${presets.map(([lbl, w, h]) => `
-                <button type="button" class="size-card-btn ${f.width === w && f.height === h ? "active" : ""}" data-size-preset="flux3_klein:${w}:${h}">
-                  <span class="size-card-title">${lbl}</span>
-                  <span class="size-card-dim">${w} × ${h}</span>
-                </button>
-              `).join("")}
-            </div>
-          </div>
+          ${renderResolutionAndRatioFields(modelId, f, FLUX3_RESOLUTIONS, FLUX3_ASPECT_RATIOS, rw, rh, 16)}
 
           <div class="field">
             <span class="field-label">生成张数</span>
@@ -935,13 +952,17 @@
           <summary><span>次要参数（已设推荐默认值）</span>${advToggleLabel()}</summary>
           <div class="adv-body">
             <div class="field">
-              <span class="field-label">自定义宽高（16 倍数）</span>
+              <div class="field-head">
+                <span class="field-label">自定义宽高（16 倍数，最高 4096）</span>
+                <button type="button" class="btn sm ghost ${f.customSize ? "" : "hidden"}" data-action="reset-preset-size">恢复标准</button>
+              </div>
               <div class="grid-2">
-                <input class="input mono" type="number" min="256" max="2048" step="16" value="${f.width}" data-bind="width" data-type="int" />
-                <input class="input mono" type="number" min="256" max="2048" step="16" value="${f.height}" data-bind="height" data-type="int" />
+                <input class="input mono" type="number" min="256" max="4096" step="16" value="${rw}" data-custom-dim="width" />
+                <input class="input mono" type="number" min="256" max="4096" step="16" value="${rh}" data-custom-dim="height" />
               </div>
             </div>
             ${renderSliderField("采样步数（默认 16）", "num_inference_steps", f.num_inference_steps, 1, 50, 1, "int")}
+            ${renderSliderField("文本编码长度 max_sequence_length", "max_sequence_length", f.max_sequence_length, 128, 1024, 64, "int", "Qwen3-VL 文本编码最大 Token 长度（默认 512）。")}
             ${renderSliderField("编码质量 quality", "output_quality", f.output_quality, 1, 100, 1, "int")}
             <div class="field">
               <span class="field-label">随机种子 seed</span>
@@ -977,26 +998,24 @@
         </div>
       `).join("");
 
+      const activeFmtInfo = HY_MT3_FORMATS.find(([k]) => k === f.format_type) || HY_MT3_FORMATS[0];
+
       return `
         <div class="param-group">
           <div class="group-title">主要参数</div>
           <div class="field">
-            <span class="field-label">源语言</span>
-            <select class="select" data-bind="source_lang">
-              <option value="" ${f.source_lang === "" ? "selected" : ""}>自动检测</option>
-              ${renderSelectOptions(HY_MT3_LANGS, f.source_lang)}
-            </select>
-          </div>
-          <div class="field">
-            <span class="field-label">目标语言</span>
-            <select class="select" data-bind="target_lang">${renderSelectOptions(HY_MT3_LANGS, f.target_lang)}</select>
+            <span class="field-label">结构锁定格式 format_type</span>
+            <div class="chip-group">
+              ${HY_MT3_FORMATS.map(([code, lbl]) => `<button type="button" class="chip-btn ${f.format_type === code ? "active" : ""}" data-chip-bind="format_type:${code}">${esc(lbl)}</button>`).join("")}
+            </div>
+            <div class="field-hint">${esc(activeFmtInfo[2])}。</div>
           </div>
           <div class="field">
             <div class="field-head">
               <span class="field-label">术语表锁定（选填）</span>
               <button type="button" class="btn sm tonal" data-action="mt-add-gloss">+ 词条</button>
             </div>
-            <div class="list-stack">${glossaryHtml || `<div class="field-hint">可固定专有名词的指定译法。</div>`}</div>
+            <div class="list-stack">${glossaryHtml || `<div class="field-hint">固定专有名词译法，避免长文前后不一致。</div>`}</div>
           </div>
         </div>
 
@@ -1005,7 +1024,7 @@
           <div class="adv-body">
             <div class="field">
               <span class="field-label">背景上下文 context</span>
-              <textarea class="textarea" rows="2" placeholder="可选背景设定或前文参考" data-bind="context">${esc(f.context)}</textarea>
+              <textarea class="textarea" rows="2" placeholder="可选背景设定、人物关系或前文语境" data-bind="context">${esc(f.context)}</textarea>
             </div>
             ${renderSliderField("Temperature（默认 0.2）", "temperature", f.temperature, 0, 2, 0.05, "float", "设为 0 启用确定性贪婪解码。")}
             ${renderSliderField("Top P（默认 0.6）", "top_p", f.top_p, 0.05, 1, 0.05, "float")}
@@ -1020,7 +1039,7 @@
                 <input class="input mono" type="number" min="16" max="8192" step="64" value="${f.max_new_tokens}" data-bind="max_new_tokens" data-type="int" />
               </div>
             </div>
-            ${renderM3Switch("同步返回 sync", "默认开启，大批量翻译可关闭走异步", "sync", f.sync)}
+            ${renderM3Switch("同步返回 sync", "默认开启，大批量字幕可关闭走异步", "sync", f.sync)}
           </div>
         </details>
       `;
@@ -1044,12 +1063,16 @@
               ${["json", "text", "srt", "vtt"].map((fmt) => `<button type="button" class="chip-btn mono ${f.response_format === fmt ? "active" : ""}" data-chip-bind="response_format:${fmt}">${fmt.toUpperCase()}</button>`).join("")}
             </div>
           </div>
-          ${renderM3Switch("输出逐词时间戳", "选择 SRT / VTT 时自动开启对齐", "with_timestamps", f.with_timestamps)}
+          ${renderM3Switch("输出逐词时间戳", "选择 SRT / VTT 时自动开启 ForcedAligner 对齐", "with_timestamps", f.with_timestamps)}
         </div>
 
         <details class="adv-group">
           <summary><span>次要参数（已设推荐默认值）</span>${advToggleLabel()}</summary>
           <div class="adv-body">
+            <div class="field">
+              <span class="field-label">领域热词 / 上下文 context</span>
+              <textarea class="textarea" rows="2" placeholder="可选填入专业术语、人名、产品名以提升识别准确率" data-bind="context">${esc(f.context)}</textarea>
+            </div>
             <div class="field">
               <span class="field-label">最大解码 Token（默认 1024）</span>
               <input class="input mono" type="number" min="64" max="8192" step="64" value="${f.max_new_tokens}" data-bind="max_new_tokens" data-type="int" />
@@ -1058,7 +1081,7 @@
               <span class="field-label">推理微批大小（默认 32）</span>
               <input class="input mono" type="number" min="1" max="128" value="${f.max_inference_batch_size}" data-bind="max_inference_batch_size" data-type="int" />
             </div>
-            ${renderM3Switch("同步返回 sync", "默认开启，长音频可关闭走异步", "sync", f.sync)}
+            ${renderM3Switch("同步返回 sync", "默认开启，长音视频可关闭走异步", "sync", f.sync)}
           </div>
         </details>
       `;
@@ -1130,6 +1153,8 @@
             </div>
           </div>
           ${renderM3Switch("同步返回 sync", "默认关闭走异步队列防超时", "sync", f.sync)}
+          ${renderM3Switch("GPU 混合精度加速 use_autocast", "L4/A100 推理提速，无 CUDA 自动降级关闭", "use_autocast", f.use_autocast)}
+          ${renderM3Switch("长音频流式写盘 use_soundfile", "处理 10 分钟以上整轨时防止内存溢出 OOM", "use_soundfile", f.use_soundfile)}
           ${renderSliderField("峰值归一化（默认 0.9）", "normalization_threshold", f.normalization_threshold, 0.1, 1, 0.05, "float")}
           ${renderSliderField("低音量放大（默认 0）", "amplification_threshold", f.amplification_threshold, 0, 1, 0.05, "float")}
           ${renderSliderField("切片重叠 overlap（默认 8）", "overlap", f.overlap, 2, 50, 1, "int", "越大分离越细腻，耗时同步增加。")}
@@ -1151,7 +1176,7 @@
     `;
   }
 
-  /* ================= 载荷构建 ================= */
+  /* ================= 载荷构建（与后端 Schema 100% 严丝合缝） ================= */
   function buildRequestBundle(modelId, forCode = false) {
     const f = appState.forms[modelId];
     const payload = {};
@@ -1161,8 +1186,13 @@
     if (modelId === "minimax_h3") {
       isAsync = true;
       payload.prompt = f.prompt.trim() || (forCode ? "A cinematic tracking shot of a sports car at night." : "");
-      payload.width = align32(f.width);
-      payload.height = align32(f.height);
+      if (f.customSize) {
+        payload.width = align32(f.width);
+        payload.height = align32(f.height);
+      } else {
+        payload.aspect_ratio = f.aspect_ratio;
+        payload.resolution = f.resolution;
+      }
       if (f.lengthMode === "frames") payload.frame_length = align17k5(f.frame_length);
       else payload.duration_sec = Number(f.duration_sec);
       payload.fps = Number(f.fps);
@@ -1194,9 +1224,15 @@
     } else if (modelId === "flux3_klein") {
       isAsync = !f.sync;
       payload.prompt = f.prompt.trim() || (forCode ? "Editorial portrait under neon rain, 85mm lens." : "");
-      payload.width = align16(f.width);
-      payload.height = align16(f.height);
+      if (f.customSize) {
+        payload.width = align16(f.width);
+        payload.height = align16(f.height);
+      } else {
+        payload.aspect_ratio = f.aspect_ratio;
+        payload.resolution = f.resolution;
+      }
       payload.num_inference_steps = Number(f.num_inference_steps);
+      payload.max_sequence_length = Number(f.max_sequence_length);
       payload.num_images = Number(f.num_images);
       if (f.seed !== "" && f.seed !== null) payload.seed = Number(f.seed);
       payload.output_format = f.output_format;
@@ -1228,6 +1264,7 @@
       else payload.text = f.text || (forCode ? "Hello world." : "");
       if (f.source_lang) payload.source_lang = f.source_lang;
       payload.target_lang = f.target_lang;
+      payload.format_type = f.format_type;
       const gloss = {};
       f.glossary.forEach((g) => { if (g.k.trim() && g.v.trim()) gloss[g.k.trim()] = g.v.trim(); });
       if (Object.keys(gloss).length > 0) payload.glossary = gloss;
@@ -1242,6 +1279,7 @@
       isAsync = !f.sync;
       attachAudioInput(f.audio, payload, files, forCode);
       payload.language = f.language;
+      if (f.context.trim()) payload.context = f.context.trim();
       payload.with_timestamps = Boolean(f.with_timestamps);
       payload.max_new_tokens = Number(f.max_new_tokens);
       payload.max_inference_batch_size = Number(f.max_inference_batch_size);
@@ -1265,6 +1303,8 @@
       payload.normalization_threshold = Number(f.normalization_threshold);
       payload.amplification_threshold = Number(f.amplification_threshold);
       payload.invert_using_spec = Boolean(f.invert_using_spec);
+      payload.use_autocast = Boolean(f.use_autocast);
+      payload.use_soundfile = Boolean(f.use_soundfile);
       payload.mdxc_params = {
         segment_size: Number(f.segment_size),
         override_model_segment_size: Boolean(f.override_model_segment_size),
@@ -1292,7 +1332,107 @@
     }
   }
 
-  /* ================= 工作台渲染与绑定 ================= */
+  /* ================= 工作台结构渲染：三类常规产品模式 ================= */
+  function buildTranslateStageHtml() {
+    const f = appState.forms.hy_mt3;
+    const spec = MODELS.hy_mt3;
+    const fmtMeta = HY_MT3_FORMATS.find(([k]) => k === f.format_type) || HY_MT3_FORMATS[0];
+    const srcText = f.batchMode ? f.textsRaw : f.text;
+    const statLabel = f.batchMode
+      ? `${srcText ? srcText.split("\n").length : 0} 行`
+      : `${srcText.length} 字符`;
+
+    return `
+      <div class="translate-shell">
+        <div class="translate-bar">
+          <div class="translate-lang-pair">
+            <select class="select" data-bind="source_lang" title="源语言">
+              <option value="" ${f.source_lang === "" ? "selected" : ""}>自动检测源语言</option>
+              ${renderSelectOptions(HY_MT3_LANGS, f.source_lang)}
+            </select>
+            <button type="button" class="btn sm tonal" data-action="mt-swap" ${f.source_lang ? "" : "disabled"} title="互换源语言与目标语言">互换</button>
+            <select class="select" data-bind="target_lang" title="目标语言">
+              ${renderSelectOptions(HY_MT3_LANGS, f.target_lang)}
+            </select>
+          </div>
+          <div class="row-inline">
+            <div class="segmented">
+              <button type="button" class="seg-btn ${!f.batchMode ? "active" : ""}" data-action="mt-mode" data-val="single">单条文本</button>
+              <button type="button" class="seg-btn ${f.batchMode ? "active" : ""}" data-action="mt-mode" data-val="batch">批量字幕</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="translate-grid">
+          <div class="translate-pane source">
+            <div class="translate-pane-head">
+              <div class="row-inline">
+                <span class="field-label">${f.batchMode ? "批量原文（每行一条）" : "源文本"}</span>
+                ${f.format_type !== "plain" ? `<span class="badge accent">${esc(fmtMeta[1])} 锁定</span>` : ""}
+              </div>
+              <button type="button" class="btn sm ghost" data-action="mt-clear">清空</button>
+            </div>
+            ${
+              !f.batchMode
+                ? `<textarea class="translate-textarea" placeholder="在此输入或粘贴待翻译内容..." data-bind="text">${esc(f.text)}</textarea>`
+                : `<textarea class="translate-textarea" placeholder="每行一条字幕或段落，空行自动原样保留..." data-bind="textsRaw">${esc(f.textsRaw)}</textarea>`
+            }
+            <div class="translate-pane-foot">
+              <div class="row-inline">
+                <span class="field-hint mono" id="mtCharStat">${esc(statLabel)}</span>
+                ${spec.starters.map(([lbl], idx) => `<button type="button" class="chip-btn" data-mt-starter="${idx}">${esc(lbl)}</button>`).join("")}
+              </div>
+              <button type="button" class="btn primary" id="btnRunModel">${esc(spec.actionLabel)}</button>
+            </div>
+          </div>
+
+          <div class="translate-pane target">
+            <div class="translate-pane-head">
+              <div class="row-inline" id="mtOutputHeadMeta">
+                <span class="field-label">译文</span>
+              </div>
+              <button type="button" class="btn sm ghost" id="btnMtCopyTop">复制译文</button>
+            </div>
+            <div class="translate-output-body" id="mtOutputBody"></div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function buildAudioFlowStageHtml(modelId) {
+    const f = appState.forms[modelId];
+    const spec = MODELS[modelId];
+    const alignerInput = modelId === "qwen3_aligner"
+      ? `
+        <div class="audio-aligner-box">
+          <span class="field-label">待对齐台词 / 歌词原文（必填）</span>
+          <textarea placeholder="粘贴与上方音视频对应的已知文本，模型将严格保持原词输出毫秒级时间轴..." data-bind="text">${esc(f.text)}</textarea>
+        </div>
+      `
+      : "";
+
+    const footHint = modelId === "bs_roformer"
+      ? "分离完成后自动展示纯人声与纯伴奏在线播放器"
+      : modelId === "qwen3_asr"
+      ? `当前语种：${f.language === "auto" ? "自动检测" : f.language} · 返回格式：${f.response_format.toUpperCase()}`
+      : `当前语言：${f.language} · 粒度：${f.granularity === "char" ? "字级细分" : "词级"}`;
+
+    return `
+      <div class="audio-flow-shell">
+        <div class="audio-input-card" id="audioInputCard">
+          ${renderStageAudioUploader(f.audio, "audio")}
+          ${alignerInput}
+          <div class="composer-bar" style="margin-top:2px">
+            <span class="field-hint">${esc(footHint)}</span>
+            <button type="button" class="btn primary" id="btnRunModel">${esc(spec.actionLabel)}</button>
+          </div>
+        </div>
+        <div id="audioOutputRoot"></div>
+      </div>
+    `;
+  }
+
   function updateWorkspaceStatusBadge(modelId) {
     const meta = appState.modelsMeta[modelId];
     const badge = $("wsStatusBadge");
@@ -1311,13 +1451,33 @@
     $("wsEndpointFull").textContent = `${appState.origin}${spec.endpoint}`;
     $("wsContentTypeHint").textContent = spec.contentTypeHint;
     $("wsRespModeHint").textContent = spec.respModeHint;
+    $("wsRepoHint").textContent = spec.repo;
+    $("wsArchNote").textContent = spec.archNote || "";
     updateWorkspaceStatusBadge(modelId);
 
     $("wsSettingsCol").classList.toggle("collapsed", !appState.settingsOpen);
     $("btnToggleSettings").classList.toggle("active", appState.settingsOpen);
 
     const prevOpen = $("wsSettingsRoot").querySelector("details.adv-group")?.open || false;
-    $("wsComposerRoot").innerHTML = buildComposerHtml(modelId);
+    const stageCol = $("wsStageCol");
+    const dock = $("wsComposerDock");
+    stageCol.classList.remove("mode-wide", "mode-flow");
+
+    if (spec.workspaceMode === "creative") {
+      dock.classList.remove("hidden");
+      $("wsComposerRoot").innerHTML = buildCreativeComposerHtml(modelId);
+    } else if (spec.workspaceMode === "translate") {
+      stageCol.classList.add("mode-wide");
+      dock.classList.add("hidden");
+      $("wsComposerRoot").innerHTML = "";
+      $("wsResultRoot").innerHTML = buildTranslateStageHtml();
+    } else {
+      stageCol.classList.add("mode-flow");
+      dock.classList.add("hidden");
+      $("wsComposerRoot").innerHTML = "";
+      $("wsResultRoot").innerHTML = buildAudioFlowStageHtml(modelId);
+    }
+
     $("wsSettingsRoot").innerHTML = buildSettingsHtml(modelId);
     const det = $("wsSettingsRoot").querySelector("details.adv-group");
     if (det && prevOpen) det.open = true;
@@ -1353,32 +1513,37 @@
   function bindWorkspaceEvents(modelId) {
     const scope = $("pane-result");
     const f = appState.forms[modelId];
+    const spec = MODELS[modelId];
 
     const runBtn = $("btnRunModel");
     if (runBtn) runBtn.addEventListener("click", runCurrentModel);
 
-    // 整个悬浮创作框支持拖放文件
-    bindDropZone($("wsComposerRoot"), (dropped) => {
-      if (modelId === "minimax_h3") {
-        f.first_frame.mode = "file";
-        setMediaFile(f.first_frame, dropped[0]);
-        renderModelWorkspace(modelId);
-        toast(`已添加首帧：${dropped[0].name}`, "ok");
-      } else if (modelId === "flux3_klein") {
-        dropped.slice(0, Math.max(0, 10 - f.refs.length)).forEach((file) => {
-          const item = { mode: "file", url: "", base64: "", file: null, previewUrl: "" };
-          setMediaFile(item, file);
-          f.refs.push(item);
-        });
-        renderModelWorkspace(modelId);
-      } else if (["qwen3_asr", "qwen3_aligner", "bs_roformer"].includes(modelId)) {
+    // 拖拽支持（视觉创作栏或音频流式输入卡）
+    if (spec.workspaceMode === "creative") {
+      bindDropZone($("wsComposerRoot"), (dropped) => {
+        if (modelId === "minimax_h3") {
+          f.first_frame.mode = "file";
+          setMediaFile(f.first_frame, dropped[0]);
+          renderModelWorkspace(modelId);
+          toast(`已添加首帧：${dropped[0].name}`, "ok");
+        } else if (modelId === "flux3_klein") {
+          dropped.slice(0, Math.max(0, 10 - f.refs.length)).forEach((file) => {
+            const item = { mode: "file", url: "", base64: "", file: null, previewUrl: "" };
+            setMediaFile(item, file);
+            f.refs.push(item);
+          });
+          renderModelWorkspace(modelId);
+        }
+      });
+    } else if (spec.workspaceMode === "audio") {
+      bindDropZone($("audioInputCard"), (dropped) => {
         f.audio.mode = "file";
         setMediaFile(f.audio, dropped[0]);
         renderModelWorkspace(modelId);
-      }
-    });
+        toast(`已加载文件：${dropped[0].name}`, "ok");
+      });
+    }
 
-    // 独立拖放区
     scope.querySelectorAll("[data-drop-target]").forEach((el) => {
       const prefix = el.dataset.dropTarget;
       bindDropZone(el, (dropped) => {
@@ -1388,7 +1553,6 @@
       });
     });
 
-    // 底部快捷上传首/尾帧
     scope.querySelectorAll("[data-quick-media]").forEach((inp) => {
       inp.addEventListener("change", () => {
         const prefix = inp.dataset.quickMedia;
@@ -1400,7 +1564,6 @@
       });
     });
 
-    // FLUX.3 底部快捷批量选本地参考图
     scope.querySelectorAll("[data-quick-flux-refs]").forEach((inp) => {
       inp.addEventListener("change", () => {
         const list = inp.files ? Array.from(inp.files) : [];
@@ -1413,20 +1576,55 @@
       });
     });
 
-    // 清除单媒体附件
+    // 清除单媒体附件（同时清 file / url / base64）
     scope.querySelectorAll("[data-clear-media]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        setMediaFile(f[btn.dataset.clearMedia], null);
+        clearMediaAll(f[btn.dataset.clearMedia]);
         renderModelWorkspace(modelId);
       });
     });
 
-    scope.querySelectorAll("[data-size-preset]").forEach((btn) => {
+    // 独立清晰度按钮
+    scope.querySelectorAll("[data-res-pick]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const [, w, h] = btn.dataset.sizePreset.split(":");
-        f.width = parseInt(w, 10);
-        f.height = parseInt(h, 10);
+        f.resolution = btn.dataset.resPick;
+        f.customSize = false;
+        const [w, h] = modelId === "minimax_h3"
+          ? resolveMiniMaxSize(f.aspect_ratio, f.resolution, false)
+          : resolveFlux3Size(f.aspect_ratio, f.resolution, false);
+        f.width = w;
+        f.height = h;
         renderModelWorkspace(modelId);
+      });
+    });
+
+    // 独立画面比例按钮
+    scope.querySelectorAll("[data-ratio-pick]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        f.aspect_ratio = btn.dataset.ratioPick;
+        f.customSize = false;
+        const [w, h] = modelId === "minimax_h3"
+          ? resolveMiniMaxSize(f.aspect_ratio, f.resolution, false)
+          : resolveFlux3Size(f.aspect_ratio, f.resolution, false);
+        f.width = w;
+        f.height = h;
+        renderModelWorkspace(modelId);
+      });
+    });
+
+    // 次要参数自定义宽高（自动切换 customSize=true，不失焦且实时显现恢复标准按钮）
+    scope.querySelectorAll("[data-custom-dim]").forEach((inp) => {
+      inp.addEventListener("input", () => {
+        const key = inp.dataset.customDim;
+        f[key] = parseInt(inp.value, 10) || 256;
+        f.customSize = true;
+        scope.querySelectorAll(".res-tier-btn, .ratio-btn").forEach((b) => b.classList.remove("active"));
+        const resetBtn = scope.querySelector('[data-action="reset-preset-size"]');
+        if (resetBtn) resetBtn.classList.remove("hidden");
+        const tierBadge = $("resTierBadge");
+        if (tierBadge) tierBadge.textContent = "自定义像素";
+        updateDynamicUnits(modelId);
+        renderCodeSnippet(modelId);
       });
     });
 
@@ -1436,6 +1634,10 @@
         const key = btn.dataset.chipBind.slice(0, idx);
         const rawVal = btn.dataset.chipBind.slice(idx + 1);
         f[key] = btn.dataset.chipType === "int" ? parseInt(rawVal, 10) : rawVal;
+        // ASR 选择 SRT/VTT 时同步开启时间戳开关，与后端行为一致
+        if (modelId === "qwen3_asr" && key === "response_format" && (rawVal === "srt" || rawVal === "vtt")) {
+          f.with_timestamps = true;
+        }
         renderModelWorkspace(modelId);
       });
     });
@@ -1461,11 +1663,24 @@
           renderModelWorkspace(modelId);
           return;
         }
-        if (
-          (modelId === "minimax_h3" && ["width", "height", "duration_sec", "frame_length", "fps"].includes(key)) ||
-          (modelId === "flux3_klein" && ["width", "height"].includes(key))
-        ) {
+        if (modelId === "hy_mt3" && (key === "source_lang" || key === "target_lang")) {
+          renderModelWorkspace(modelId);
+          return;
+        }
+        if (modelId === "hy_mt3" && (key === "text" || key === "textsRaw")) {
+          const stat = $("mtCharStat");
+          if (stat) {
+            stat.textContent = f.batchMode
+              ? `${f.textsRaw ? f.textsRaw.split("\n").length : 0} 行`
+              : `${f.text.length} 字符`;
+          }
+        }
+        if (modelId === "minimax_h3" && ["duration_sec", "frame_length", "fps"].includes(key)) {
           updateDynamicUnits(modelId);
+        }
+        if ((modelId === "qwen3_asr" || modelId === "qwen3_aligner") && key === "language") {
+          renderModelWorkspace(modelId);
+          return;
         }
         renderCodeSnippet(modelId);
       });
@@ -1485,26 +1700,87 @@
       });
     });
     scope.querySelectorAll("[data-media-url]").forEach((inp) => {
-      inp.addEventListener("input", () => { f[inp.dataset.mediaUrl].url = inp.value; renderCodeSnippet(modelId); });
+      inp.addEventListener("input", () => {
+        f[inp.dataset.mediaUrl].url = inp.value;
+        refreshCreativeAttachChips(modelId);
+        renderCodeSnippet(modelId);
+      });
     });
     scope.querySelectorAll("[data-media-b64]").forEach((inp) => {
-      inp.addEventListener("input", () => { f[inp.dataset.mediaB64].base64 = inp.value; renderCodeSnippet(modelId); });
+      inp.addEventListener("input", () => {
+        f[inp.dataset.mediaB64].base64 = inp.value;
+        refreshCreativeAttachChips(modelId);
+        renderCodeSnippet(modelId);
+      });
     });
 
     scope.querySelectorAll("[data-action]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const act = btn.dataset.action;
-        if (act === "h3-dur-preset") {
+        if (act === "reset-preset-size") {
+          f.customSize = false;
+          const [w, h] = modelId === "minimax_h3"
+            ? resolveMiniMaxSize(f.aspect_ratio, f.resolution, false)
+            : resolveFlux3Size(f.aspect_ratio, f.resolution, false);
+          f.width = w;
+          f.height = h;
+          renderModelWorkspace(modelId);
+        } else if (act === "h3-dur-preset") {
           f.lengthMode = "duration";
           f.duration_sec = parseFloat(btn.dataset.val);
           renderModelWorkspace(modelId);
-        } else if (act === "h3-len-mode") { f.lengthMode = btn.dataset.val; renderModelWorkspace(modelId); }
-        else if (act === "flux-add-ref" && f.refs.length < 10) { f.refs.push({ mode: "url", url: "", base64: "", file: null, previewUrl: "" }); renderModelWorkspace(modelId); }
-        else if (act === "flux-add-box") { f.layout_boxes.push({ id: `obj_${f.layout_boxes.length + 1}`, bboxStr: "200,200,800,800", desc: "" }); renderModelWorkspace(modelId); }
-        else if (act === "mt-mode") { f.batchMode = btn.dataset.val === "batch"; renderModelWorkspace(modelId); }
-        else if (act === "mt-add-gloss") { f.glossary.push({ k: "", v: "" }); renderModelWorkspace(modelId); }
+        } else if (act === "h3-len-mode") {
+          f.lengthMode = btn.dataset.val;
+          renderModelWorkspace(modelId);
+        } else if (act === "flux-add-ref" && f.refs.length < 10) {
+          f.refs.push({ mode: "url", url: "", base64: "", file: null, previewUrl: "" });
+          renderModelWorkspace(modelId);
+        } else if (act === "flux-add-box") {
+          f.layout_boxes.push({ id: `obj_${f.layout_boxes.length + 1}`, bboxStr: "200,200,800,800", desc: "" });
+          renderModelWorkspace(modelId);
+        } else if (act === "mt-mode") {
+          f.batchMode = btn.dataset.val === "batch";
+          renderModelWorkspace(modelId);
+        } else if (act === "mt-swap" && f.source_lang) {
+          const prevSrc = f.source_lang;
+          f.source_lang = f.target_lang;
+          f.target_lang = prevSrc;
+          renderModelWorkspace(modelId);
+        } else if (act === "mt-clear") {
+          if (f.batchMode) f.textsRaw = "";
+          else f.text = "";
+          renderModelWorkspace(modelId);
+        } else if (act === "mt-add-gloss") {
+          f.glossary.push({ k: "", v: "" });
+          renderModelWorkspace(modelId);
+        }
       });
     });
+
+    // Hy-MT3 快捷示例按钮
+    scope.querySelectorAll("[data-mt-starter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.mtStarter);
+        const [lbl, content] = MODELS.hy_mt3.starters[idx];
+        f.batchMode = false;
+        f.text = content;
+        if (lbl.includes("SRT")) f.format_type = "srt";
+        else if (f.format_type === "srt") f.format_type = "plain";
+        renderModelWorkspace("hy_mt3");
+      });
+    });
+
+    const mtCopyTop = $("btnMtCopyTop");
+    if (mtCopyTop) {
+      mtCopyTop.addEventListener("click", () => {
+        const run = appState.runs.hy_mt3;
+        if (run && run.status === "succeeded" && run.data) {
+          copyText((run.data.translations || []).join("\n"));
+        } else {
+          toast("暂无译文可复制");
+        }
+      });
+    }
 
     scope.querySelectorAll("[data-ref-mode]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1516,7 +1792,7 @@
     scope.querySelectorAll("[data-ref-del]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const idx = Number(btn.dataset.refDel);
-        if (f.refs[idx]) setMediaFile(f.refs[idx], null);
+        if (f.refs[idx]) clearMediaAll(f.refs[idx]);
         f.refs.splice(idx, 1);
         renderModelWorkspace(modelId);
       });
@@ -1528,10 +1804,18 @@
       });
     });
     scope.querySelectorAll("[data-ref-url]").forEach((inp) => {
-      inp.addEventListener("input", () => { f.refs[Number(inp.dataset.refUrl)].url = inp.value; renderCodeSnippet(modelId); });
+      inp.addEventListener("input", () => {
+        f.refs[Number(inp.dataset.refUrl)].url = inp.value;
+        refreshCreativeAttachChips(modelId);
+        renderCodeSnippet(modelId);
+      });
     });
     scope.querySelectorAll("[data-ref-b64]").forEach((inp) => {
-      inp.addEventListener("input", () => { f.refs[Number(inp.dataset.refB64)].base64 = inp.value; renderCodeSnippet(modelId); });
+      inp.addEventListener("input", () => {
+        f.refs[Number(inp.dataset.refB64)].base64 = inp.value;
+        refreshCreativeAttachChips(modelId);
+        renderCodeSnippet(modelId);
+      });
     });
     scope.querySelectorAll("[data-box-id]").forEach((inp) => {
       inp.addEventListener("input", () => { f.layout_boxes[Number(inp.dataset.boxId)].id = inp.value; renderCodeSnippet(modelId); });
@@ -1557,31 +1841,100 @@
     });
   }
 
-  function updateDynamicUnits(modelId) {
-    const f = appState.forms[modelId];
-    if (modelId === "minimax_h3") {
-      const sz = $("h3SizeUnit");
-      if (sz) sz.textContent = `${align32(f.width)} × ${align32(f.height)}`;
-      const effFrames = f.lengthMode === "frames"
-        ? align17k5(f.frame_length)
-        : align17k5(Number(f.duration_sec || 5) * Number(f.fps || 24));
-      const fp = $("h3FramePreview");
-      if (fp) fp.textContent = `${f.duration_sec}s · ${effFrames} 帧`;
-    } else if (modelId === "flux3_klein") {
-      const sz = $("fluxSizeUnit");
-      if (sz) sz.textContent = `${align16(f.width)} × ${align16(f.height)}`;
+  /* 在右侧输入框粘贴 URL / Base64 时局部刷新底部附件芯片条，不丢失输入焦点 */
+  function refreshCreativeAttachChips(modelId) {
+    if (MODELS[modelId].workspaceMode !== "creative") return;
+    const composer = $("wsComposerRoot");
+    if (!composer) return;
+    const existing = composer.querySelector(".attach-chips-row");
+    const freshHtml = renderComposerAttachChips(modelId);
+    if (existing) existing.remove();
+    if (freshHtml) {
+      composer.insertAdjacentHTML("afterbegin", freshHtml);
+      composer.querySelectorAll("[data-clear-media]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          clearMediaAll(appState.forms[modelId][btn.dataset.clearMedia]);
+          renderModelWorkspace(modelId);
+        });
+      });
+      composer.querySelectorAll("[data-ref-del]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.dataset.refDel);
+          const list = appState.forms[modelId].refs;
+          if (list[idx]) clearMediaAll(list[idx]);
+          list.splice(idx, 1);
+          renderModelWorkspace(modelId);
+        });
+      });
     }
   }
 
-  /* ================= API 文档与代码生成 ================= */
+  function updateDynamicUnits(modelId) {
+    const f = appState.forms[modelId];
+    if (modelId === "minimax_h3") {
+      const [rw, rh] = resolveMiniMaxSize(f.aspect_ratio, f.resolution, f.customSize, f.width, f.height);
+      const sz = $("h3SizeUnit");
+      if (sz) sz.textContent = f.customSize ? `自定义 · ${rw} × ${rh}` : `${rw} × ${rh}`;
+      const fpsVal = Number(f.fps || 24);
+      const effFrames = f.lengthMode === "frames"
+        ? align17k5(f.frame_length)
+        : align17k5(Number(f.duration_sec || 5) * fpsVal);
+      const effSec = f.lengthMode === "frames"
+        ? (effFrames / fpsVal).toFixed(1)
+        : String(f.duration_sec);
+      const fp = $("h3FramePreview");
+      if (fp) fp.textContent = `${effSec}s · ${effFrames} 帧`;
+    } else if (modelId === "flux3_klein") {
+      const [rw, rh] = resolveFlux3Size(f.aspect_ratio, f.resolution, f.customSize, f.width, f.height);
+      const sz = $("fluxSizeUnit");
+      if (sz) sz.textContent = f.customSize ? `自定义 · ${rw} × ${rh}` : `${rw} × ${rh}`;
+    }
+  }
+
+  /* ================= 全能力 API 文档渲染 ================= */
   function renderApiDocs(modelId) {
     const spec = MODELS[modelId];
     $("wsReqTableBody").innerHTML = spec.reqParams
-      .map(([k, t, d, c]) => `<tr><td class="mono">${esc(k)}</td><td class="mono" style="color:var(--text-muted)">${esc(t)}</td><td class="mono">${esc(d)}</td><td>${esc(c)}</td></tr>`)
+      .map(([k, tier, t, d, c]) => {
+        const tierCls = tier === "主要" ? "primary" : "secondary";
+        return `<tr>
+          <td class="mono">${esc(k)}</td>
+          <td><span class="tier-pill ${tierCls}">${esc(tier)}</span></td>
+          <td class="mono" style="color:var(--text-muted)">${esc(t)}</td>
+          <td class="mono">${esc(d)}</td>
+          <td>${esc(c)}</td>
+        </tr>`;
+      })
       .join("");
+
     $("wsRespTableBody").innerHTML = spec.respParams
       .map(([k, t, desc]) => `<tr><td class="mono">${esc(k)}</td><td class="mono" style="color:var(--text-muted)">${esc(t)}</td><td>${esc(desc)}</td></tr>`)
       .join("");
+
+    // 模型完整能力与支持枚举区块
+    const capBlocks = (spec.capabilities || []).map((cap) => {
+      let inner = "";
+      if (cap.type === "matrix") {
+        inner = `
+          <div class="doc-card">
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead><tr>${cap.columns.map((col) => `<th>${esc(col)}</th>`).join("")}</tr></thead>
+                <tbody>${cap.rows.map((row) => `<tr>${row.map((cell, i) => `<td class="${i < 2 ? "mono" : ""}">${esc(cell)}</td>`).join("")}</tr>`).join("")}</tbody>
+              </table>
+            </div>
+          </div>
+        `;
+      } else if (cap.type === "tags") {
+        inner = `<div class="enum-tags">${cap.items.map((it) => `<span class="enum-tag">${esc(it)}</span>`).join("")}</div>`;
+      } else if (cap.type === "notes") {
+        inner = `<ul class="cap-notes">${cap.items.map((it) => `<li>${esc(it)}</li>`).join("")}</ul>`;
+      }
+      return `<div class="cap-block"><div class="cap-block-title">${esc(cap.title)}</div>${inner}</div>`;
+    });
+    $("wsCapRoot").innerHTML = capBlocks.join("");
+    $("wsSampleResp").textContent = JSON.stringify(spec.sampleResponse || {}, null, 2);
+
     renderCodeSnippet(modelId);
   }
 
@@ -1752,13 +2105,82 @@
     }, 2000);
   }
 
-  /* ================= 主舞台结果渲染 ================= */
+  /* ================= 主舞台结果渲染（按三种模式精准局部更新） ================= */
   function renderResultPanel(modelId) {
-    const root = $("wsResultRoot");
     const spec = MODELS[modelId];
     const run = appState.runs[modelId];
 
+    // 1. 翻译双栏模式：仅更新右侧译文面板
+    if (spec.workspaceMode === "translate") {
+      const body = $("mtOutputBody");
+      const metaHead = $("mtOutputHeadMeta");
+      if (!body || !metaHead) return;
+
+      if (!run) {
+        metaHead.innerHTML = `<span class="field-label">译文</span>`;
+        body.innerHTML = `<div class="translate-output-empty"><img class="vendor-logo lg" src="${esc(spec.logo)}" alt="" style="opacity:0.75" /><div>在左侧输入待译内容并点击“开始翻译”</div></div>`;
+        return;
+      }
+
+      if (run.status === "submitting" || run.status === "queued" || run.status === "running") {
+        metaHead.innerHTML = `<span class="field-label">译文</span><span class="badge warn" data-live-status>${esc(run.status)}</span>`;
+        body.innerHTML = `
+          <div class="translate-output-empty">
+            <div class="gemini-loader-bar"></div>
+            <div class="timer-mono">${fmtDuration((Date.now() - run.startedAt) / 1000)}</div>
+            <div>正在云端翻译中...</div>
+          </div>
+        `;
+        return;
+      }
+
+      if (run.status === "failed") {
+        metaHead.innerHTML = `<span class="field-label">译文</span><span class="badge err">翻译失败</span>`;
+        body.innerHTML = `<div class="err-banner">${esc(run.error)}</div>`;
+        return;
+      }
+
+      const d = run.data || {};
+      const list = d.translations || [];
+      metaHead.innerHTML = `
+        <span class="field-label">译文</span>
+        <span class="badge ok">已完成</span>
+        <span class="meta-chip">${esc(d.target_lang || "")}</span>
+        <span class="meta-chip">${d.count || list.length} 条 · ${d.elapsed_sec ?? "--"}s</span>
+      `;
+      if (list.length <= 1) {
+        body.innerHTML = `<div>${esc(d.translated_text ?? list[0] ?? "")}</div>`;
+      } else {
+        body.innerHTML = `
+          <div class="doc-card">
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead><tr><th style="width:48px">#</th><th>译文</th></tr></thead>
+                <tbody>${list.map((t, i) => `<tr><td class="mono">${i + 1}</td><td>${esc(t)}</td></tr>`).join("")}</tbody>
+              </table>
+            </div>
+          </div>
+        `;
+      }
+      return;
+    }
+
+    // 2. 音视频流式模式：仅更新下方 #audioOutputRoot；3. 视觉创作模式：更新 #wsResultRoot
+    const root = spec.workspaceMode === "audio" ? $("audioOutputRoot") : $("wsResultRoot");
+    if (!root) return;
+
     if (!run) {
+      if (spec.workspaceMode === "audio") {
+        root.innerHTML = `
+          <div class="flow-hint-card">
+            <img class="vendor-logo lg" src="${esc(spec.logo)}" alt="${esc(spec.shortName)}" />
+            <div style="font-size:15px;font-weight:500;color:var(--text-primary)">准备就绪</div>
+            <div class="empty-desc">${esc(spec.emptyHint)}</div>
+          </div>
+        `;
+        return;
+      }
+
       const starters = (spec.starters || []).length
         ? `<div class="starter-grid">${spec.starters
             .map(([lbl], idx) => `<button type="button" class="starter-chip" data-starter-idx="${idx}">${esc(lbl)}</button>`)
@@ -1777,13 +2199,7 @@
       root.querySelectorAll("[data-starter-idx]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const idx = Number(btn.dataset.starterIdx);
-          const content = spec.starters[idx][1];
-          if (modelId === "hy_mt3") {
-            appState.forms.hy_mt3.batchMode = false;
-            appState.forms.hy_mt3.text = content;
-          } else {
-            appState.forms[modelId].prompt = content;
-          }
+          appState.forms[modelId].prompt = spec.starters[idx][1];
           renderModelWorkspace(modelId);
         });
       });
@@ -1792,7 +2208,7 @@
 
     if (run.status === "submitting" || run.status === "queued" || run.status === "running") {
       root.innerHTML = `
-        <div class="empty-stage">
+        <div class="empty-stage" style="min-height:240px">
           <div class="empty-logo-ring">
             <img class="vendor-logo xl" src="${esc(spec.logo)}" alt="" />
           </div>
@@ -1885,23 +2301,6 @@
           `).join("")}
         </div>
       `;
-    } else if (modelId === "hy_mt3") {
-      const list = d.translations || [];
-      const body = list.length <= 1
-        ? `<div class="text-result-box">${esc(d.translated_text ?? list[0] ?? "")}</div>`
-        : `<div class="doc-card"><div class="table-scroll"><table class="data-table"><thead><tr><th style="width:56px">#</th><th>译文</th></tr></thead><tbody>${list.map((t, i) => `<tr><td class="mono">${i + 1}</td><td>${esc(t)}</td></tr>`).join("")}</tbody></table></div></div>`;
-      html = `
-        <div class="result-bar">
-          <div class="row-inline">
-            <span class="badge ok">已完成</span>
-            <span class="meta-chip">${esc(d.target_lang)}</span>
-            <span class="meta-chip">${d.count} 条</span>
-            <span class="meta-chip">${d.elapsed_sec}s</span>
-          </div>
-          <button type="button" class="btn sm primary" id="btnCopyMt">复制译文</button>
-        </div>
-        ${body}
-      `;
     } else if (modelId === "qwen3_asr") {
       const ts = d.timestamps || [];
       html = `
@@ -1969,14 +2368,13 @@
     root.querySelectorAll("[data-pipe-h3]").forEach((btn) => {
       btn.addEventListener("click", () => {
         appState.forms.minimax_h3.first_frame = { mode: "url", url: btn.dataset.pipeH3, base64: "", file: null, previewUrl: "" };
-        navigate("minimax_h3");
+        navigate("minimax_h3", true);
         toast("已填入 MiniMax-H3 首帧", "ok");
       });
     });
-    if ($("btnCopyMt")) $("btnCopyMt").addEventListener("click", () => copyText((d.translations || []).join("\n")));
     if ($("btnCopyAsr")) $("btnCopyAsr").addEventListener("click", () => copyText(d.text || ""));
-    if ($("btnAsrToMt")) $("btnAsrToMt").addEventListener("click", () => { appState.forms.hy_mt3.batchMode = false; appState.forms.hy_mt3.text = d.text || ""; navigate("hy_mt3"); });
-    if ($("btnAsrToAlign")) $("btnAsrToAlign").addEventListener("click", () => { appState.forms.qwen3_aligner.text = d.text || ""; navigate("qwen3_aligner"); });
+    if ($("btnAsrToMt")) $("btnAsrToMt").addEventListener("click", () => { appState.forms.hy_mt3.batchMode = false; appState.forms.hy_mt3.text = d.text || ""; navigate("hy_mt3", true); });
+    if ($("btnAsrToAlign")) $("btnAsrToAlign").addEventListener("click", () => { appState.forms.qwen3_aligner.text = d.text || ""; navigate("qwen3_aligner", true); });
     if ($("btnDlSrt")) $("btnDlSrt").addEventListener("click", () => downloadTextFile("qwen3_asr.srt", d.srt));
     if ($("btnDlVtt")) $("btnDlVtt").addEventListener("click", () => downloadTextFile("qwen3_asr.vtt", d.vtt));
     if ($("btnAlSrt")) $("btnAlSrt").addEventListener("click", () => downloadTextFile("alignment.srt", d.srt || ""));
@@ -2037,8 +2435,7 @@
         const task = appState.tasksList.find((x) => x.task_id === btn.dataset.viewTask);
         if (!task || !MODELS[task.model]) return;
         appState.runs[task.model] = { status: "succeeded", startedAt: Date.now(), taskId: task.task_id, data: task.result, rawText: null, rawFormat: null, error: null };
-        setOutputTab("result");
-        navigate(task.model);
+        navigate(task.model, true);
       });
     });
 
@@ -2114,6 +2511,7 @@
     });
 
     $("btnCopyCode").addEventListener("click", () => copyText($("wsCodeSnippet").textContent || ""));
+    $("btnCopySampleResp").addEventListener("click", () => copyText($("wsSampleResp").textContent || ""));
 
     $("btnResetModel").addEventListener("click", () => {
       const id = appState.route;

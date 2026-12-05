@@ -280,11 +280,19 @@ def main() -> None:
                     max_inference_batch_size=int(req.get("max_inference_batch_size", 32)),
                 )
                 lang_param = _resolve_asr_language(model, req.get("language"))
-                results = model.transcribe(
-                    audio=[req["audio_path"]],
-                    language=lang_param,
-                    return_time_stamps=with_ts,
-                )
+                transcribe_kwargs: Dict[str, Any] = {
+                    "audio": [req["audio_path"]],
+                    "language": lang_param,
+                    "return_time_stamps": with_ts,
+                }
+                ctx = (req.get("context") or "").strip()
+                if ctx:
+                    transcribe_kwargs["context"] = ctx
+                try:
+                    results = model.transcribe(**transcribe_kwargs)
+                except TypeError:
+                    transcribe_kwargs.pop("context", None)
+                    results = model.transcribe(**transcribe_kwargs)
                 r = results[0]
                 ts_items = _normalize_timestamps(getattr(r, "time_stamps", None)) if with_ts else []
                 _send(
