@@ -1,0 +1,238 @@
+"""tencent/Hy-MT3-7B 多语种翻译服务（单条与批量推理、官方术语表与上下文模板）。"""
+
+from __future__ import annotations
+
+import logging
+import time
+from typing import Any, Dict, List, Optional
+
+from app.config import settings
+from app.core.vram_manager import vram_manager
+from app.errors import GatewayError
+from app.schemas.hy_mt3 import HyMT3Request
+
+logger = logging.getLogger("gateway.service.hy_mt3")
+
+CHINESE_LANG_TOKENS = {
+    "chinese",
+    "zh",
+    "zh-cn",
+    "zh-tw",
+    "zh-hans",
+    "zh-hant",
+    "中文",
+    "简体中文",
+    "繁体中文",
+    "汉语",
+}
+
+
+class HyMT3Service:
+    """Tencent Hy-MT3-7B 翻译推理与显存热驻留服务。"""
+
+    def __init__(self) -> None:
+        self._model: Any = None
+        self._tokenizer: Any = None
+        vram_manager.register_model(
+            model_id="hy_mt3",
+            loader=self.load,
+            unloader=self.unload,
+        )
+
+    def load(self) -> None:
+        if self._model is not None and self._tokenizer is not None:
+            return
+
+        disk = settings.check_model_disk_status("hy_mt3")
+        if not disk["disk_ready"]:
+            raise GatewayError(
+                code="model_not_ready",
+                message="Tencent Hy-MT3-7B 模型权重未就绪",
+                status_code=503,
+                details=disk,
+            )
+
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        mt_dir = str(settings.hy_mt3_dir)
+        tokenizer = AutoTokenizer.from_pretrained(mt_dir)
+        tokenizer.padding_side = "left"
+        if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
+            tokenizer.pad_token = tokenizer.eos_token
+
+        device_map = "cuda:0" if torch.cuda.is_available() else "cpu"
+        dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+        try:
+            model = AutoModelForCausalLM.from_pretrained(
+                mt_dir, dtype=dtype, device_map=device_map
+            )
+        except TypeError:
+            model = AutoModelForCausalLM.from_pretrained(
+                mt_dir, torch_dtype=dtype, device_map=device_map
+            )
+        model.eval()
+
+        self._tokenizer = tokenizer
+        self._model = model
+        logger.info("Tencent Hy-MT3-7B 加载完成")
+
+    def unload(self) -> None:
+        self._model = None
+        self._tokenizer = None
+
+    @staticmethod
+    def _is_chinese_involved(source_lang: Optional[str], target_lang: str) -> bool:
+        t = target_lang.strip().lower()
+        s = (source_lang or "").strip().lower()
+        return (t in CHINESE_LANG_TOKENS or "中文" in t) or (
+            s in CHINESE_LANG_TOKENS or "中文" in s
+        )
+
+    @classmethod
+    def build_prompt(
+        cls,
+        source_text: str,
+        target_lang: str,
+        source_lang: Optional[str] = None,
+        glossary: Optional[Dict[str, str]] = None,
+        context: Optional[str] = None,
+    ) -> str:
+        """按 Tencent Hy-MT3 官方文档构建中/英文指令、术语干预与背景上下文 Prompt。"""
+        use_zh = cls._is_chinese_involved(source_lang, target_lang)
+        parts: List[str] = []
+
+        if use_zh:
+            if context and context.strip():
+                parts.append(f"【背景信息】\n{context.strip()}")
+            if glossary:
+                lines = [f"{k} 翻译成 {v}" for k, v in glossary.items() if k and v]
+                if lines:
+                    parts.append("参考下面的翻译：\n" + "\n".join(lines))
+            src_prefix = f"{source_lang}" if source_lang else ""
+            if parts:
+                parts.append(
+                    f"请结合以上信息将以下{src_prefix}文本翻译为{target_lang}，注意只需要输出翻译后的结果，不要额外解释：\n{source_text}"
+                )
+            else:
+                parts.append(
+                    f"将以下{src_prefix}文本翻译为{target_lang}，不要额外解释。\n{source_text}"
+                )
+        else:
+            if context and context.strip():
+                parts.append(f"[Background Information]\n{context.strip()}")
+            if glossary:
+                lines = [f"{k} translates to {v}" for k, v in glossary.items() if k and v]
+                if lines:
+                    parts.append("Reference the following translations:\n" + "\n".join(lines))
+            src_clause = f" from {source_lang}" if source_lang else ""
+            if parts:
+                parts.append(
+                    f"Translate the following segment{src_clause} into {target_lang}, without additional explanation.\n{source_text}"
+                )
+            else:
+                parts.append(
+                    f"Translate the following segment{src_clause} into {target_lang}, without additional explanation.\n{source_text}"
+                )
+
+        return "\n\n".join(parts)
+
+    def translate(self, req: HyMT3Request) -> Dict[str, Any]:
+        """执行单条或批量（字幕场景）翻译。"""
+        import torch
+
+        t0 = time.perf_counter()
+        is_batch = req.texts is not None and len(req.texts) > 0
+        source_items: List[str] = list(req.texts) if is_batch else [req.text or ""]
+
+        prompts = [
+            self.build_prompt(
+                source_text=item,
+                target_lang=req.target_lang,
+                source_lang=req.source_lang,
+                glossary=req.glossary,
+                context=req.context,
+            )
+            for item in source_items
+        ]
+
+        translations: List[str] = []
+        batch_size = 8
+
+        with vram_manager.acquire("hy_mt3", auto_load=True):
+            tok = self._tokenizer
+            mdl = self._model
+
+            do_sample = req.temperature > 0.0
+            gen_kwargs: Dict[str, Any] = {
+                "max_new_tokens": req.max_new_tokens,
+                "repetition_penalty": req.repetition_penalty,
+                "do_sample": do_sample,
+                "pad_token_id": tok.pad_token_id
+                if tok.pad_token_id is not None
+                else tok.eos_token_id,
+            }
+            if do_sample:
+                gen_kwargs["temperature"] = req.temperature
+                gen_kwargs["top_p"] = req.top_p
+                if req.top_k > 0:
+                    gen_kwargs["top_k"] = req.top_k
+
+            for start in range(0, len(prompts), batch_size):
+                chunk = prompts[start : start + batch_size]
+                if len(chunk) == 1:
+                    enc = tok.apply_chat_template(
+                        [{"role": "user", "content": chunk[0]}],
+                        tokenize=True,
+                        add_generation_prompt=True,
+                        return_tensors="pt",
+                    )
+                    if isinstance(enc, torch.Tensor):
+                        input_ids = enc.to(mdl.device)
+                        model_inputs: Dict[str, Any] = {"input_ids": input_ids}
+                    else:
+                        enc = enc.to(mdl.device)
+                        input_ids = enc["input_ids"]
+                        model_inputs = dict(enc)
+
+                    with torch.inference_mode():
+                        out_ids = mdl.generate(**model_inputs, **gen_kwargs)
+                    decoded = tok.decode(
+                        out_ids[0, input_ids.shape[-1] :], skip_special_tokens=True
+                    ).strip()
+                    translations.append(decoded)
+                else:
+                    rendered = [
+                        tok.apply_chat_template(
+                            [{"role": "user", "content": p}],
+                            tokenize=False,
+                            add_generation_prompt=True,
+                        )
+                        for p in chunk
+                    ]
+                    enc = tok(
+                        rendered,
+                        return_tensors="pt",
+                        padding=True,
+                        truncation=False,
+                    ).to(mdl.device)
+                    input_len = enc["input_ids"].shape[-1]
+                    with torch.inference_mode():
+                        out_ids = mdl.generate(**enc, **gen_kwargs)
+                    for row in out_ids:
+                        decoded = tok.decode(row[input_len:], skip_special_tokens=True).strip()
+                        translations.append(decoded)
+
+        elapsed = round(time.perf_counter() - t0, 2)
+        return {
+            "model": "hy_mt3",
+            "source_lang": req.source_lang,
+            "target_lang": req.target_lang,
+            "translated_text": translations[0] if not is_batch else None,
+            "translations": translations,
+            "count": len(translations),
+            "elapsed_sec": elapsed,
+        }
+
+
+hy_mt3_service = HyMT3Service()

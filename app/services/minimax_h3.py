@@ -1,0 +1,431 @@
+"""Comfy-Org/MiniMax-H3 视频生成服务（通过本地无头 ComfyUI 127.0.0.1:8188 驱动）。"""
+
+from __future__ import annotations
+
+import glob
+import logging
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import requests
+from PIL import Image
+
+from app.auth import build_file_url
+from app.config import settings
+from app.core.media import cleanup_temp_files, resolve_media_source
+from app.core.vram_manager import vram_manager
+from app.errors import GatewayError
+from app.schemas.minimax_h3 import MiniMaxH3Request
+
+logger = logging.getLogger("gateway.service.minimax_h3")
+
+
+class MiniMaxH3Service:
+    """MiniMax-H3 无头 ComfyUI 工作流编排与生命周期管理。"""
+
+    def __init__(self) -> None:
+        self._comfy_proc: Optional[subprocess.Popen[Any]] = None
+        vram_manager.register_model(
+            model_id="minimax_h3",
+            loader=self.preload,
+            unloader=self.unload,
+        )
+
+    def _is_comfy_alive(self) -> bool:
+        try:
+            resp = requests.get(f"{settings.comfy_url}/system_stats", timeout=2)
+            return resp.status_code == 200
+        except requests.RequestException:
+            return False
+
+    def ensure_comfy_running(self) -> None:
+        """确保无头 ComfyUI 服务运行在 127.0.0.1:8188。"""
+        if self._is_comfy_alive():
+            return
+
+        if not settings.comfy_dir.exists():
+            raise GatewayError(
+                code="comfy_not_installed",
+                message=f"未检测到 ComfyUI 目录: {settings.comfy_dir}",
+                status_code=503,
+            )
+
+        if self._comfy_proc is None or self._comfy_proc.poll() is not None:
+            log_path = settings.comfy_log_path
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                log_f = open(log_path, "a", encoding="utf-8")
+            except OSError:
+                log_f = open("/tmp/comfyui.log", "a", encoding="utf-8")
+
+            self._comfy_proc = subprocess.Popen(
+                [
+                    "python3",
+                    "main.py",
+                    "--listen",
+                    "127.0.0.1",
+                    "--port",
+                    "8188",
+                    "--disable-auto-launch",
+                ],
+                cwd=str(settings.comfy_dir),
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+            )
+
+        for _ in range(60):
+            if self._is_comfy_alive():
+                return
+            time.sleep(2)
+
+        raise GatewayError(
+            code="comfy_start_timeout",
+            message="无头 ComfyUI 引擎启动超时，请检查日志",
+            status_code=503,
+        )
+
+    def preload(self) -> None:
+        """预热启动 ComfyUI 引擎并校验模型落盘。"""
+        disk = settings.check_model_disk_status("minimax_h3")
+        if not disk["disk_ready"]:
+            raise GatewayError(
+                code="model_not_ready",
+                message="MiniMax-H3 模型权重未就绪",
+                status_code=503,
+                details=disk,
+            )
+        self.ensure_comfy_running()
+
+    def unload(self) -> None:
+        """通知 ComfyUI 释放全部已加载模型与 GPU 缓存。"""
+        if not self._is_comfy_alive():
+            return
+        try:
+            requests.post(
+                f"{settings.comfy_url}/free",
+                json={"unload_models": True, "free_memory": True},
+                timeout=15,
+            )
+        except requests.RequestException as exc:
+            logger.warning("调用 ComfyUI /free 失败: %s", exc)
+
+    def _get_node_inputs(self, node_name: str) -> Dict[str, Any]:
+        """动态查询 ComfyUI 节点 Schema，兼容不同版本节点的可选输入。"""
+        try:
+            resp = requests.get(f"{settings.comfy_url}/object_info/{node_name}", timeout=10)
+            if resp.status_code != 200:
+                return {}
+            info = resp.json().get(node_name, {}).get("input", {})
+            return {**info.get("required", {}), **info.get("optional", {})}
+        except requests.RequestException:
+            return {}
+
+    def _stage_comfy_image(self, src_path: str, dst_name: str) -> str:
+        input_dir = settings.comfy_dir / "input"
+        input_dir.mkdir(parents=True, exist_ok=True)
+        dst_path = input_dir / dst_name
+        with Image.open(src_path) as img:
+            img.convert("RGB").save(dst_path, format="PNG")
+        return str(dst_path)
+
+    def _transcode_if_needed(
+        self, src_video: str, target_format: str, task_id: str, enable_audio: bool
+    ) -> str:
+        """确保最终输出视频严格匹配用户请求的 mp4 或 webm 格式。"""
+        settings.ensure_runtime_dirs()
+        src_ext = Path(src_video).suffix.lower().lstrip(".")
+        target_name = f"minimax_h3_{task_id}.{target_format}"
+        dst_path = settings.output_dir / target_name
+
+        if src_ext == target_format:
+            shutil.copy2(src_video, dst_path)
+            return target_name
+
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            fallback_name = f"minimax_h3_{task_id}.{src_ext or 'mp4'}"
+            shutil.copy2(src_video, settings.output_dir / fallback_name)
+            return fallback_name
+
+        if target_format == "webm":
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-i",
+                src_video,
+                "-c:v",
+                "libvpx-vp9",
+                "-crf",
+                "28",
+                "-b:v",
+                "0",
+            ]
+            if enable_audio:
+                cmd += ["-c:a", "libopus", "-b:a", "128k"]
+            else:
+                cmd += ["-an"]
+            cmd.append(str(dst_path))
+        else:
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-i",
+                src_video,
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+            ]
+            if enable_audio:
+                cmd += ["-c:a", "aac", "-b:a", "192k"]
+            else:
+                cmd += ["-an"]
+            cmd.append(str(dst_path))
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        if proc.returncode != 0 or not dst_path.exists():
+            raise GatewayError(
+                code="video_transcode_failed",
+                message=f"视频格式转码为 {target_format} 失败: {proc.stderr[-400:]}",
+                status_code=500,
+            )
+        return target_name
+
+    def generate(
+        self,
+        task_id: str,
+        req: MiniMaxH3Request,
+        base_url: str,
+        first_frame_file: Optional[str] = None,
+        last_frame_file: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """构建完整 MiniMax-H3 工作流并提交至本地无头 ComfyUI 执行。"""
+        t0 = time.perf_counter()
+        temp_files: List[Optional[str]] = [first_frame_file, last_frame_file]
+        staged_comfy_files: List[Optional[str]] = []
+
+        try:
+            first_src = first_frame_file
+            if first_src is None and req.first_frame:
+                first_src = resolve_media_source(req.first_frame, ".png")
+                temp_files.append(first_src)
+
+            last_src = last_frame_file
+            if last_src is None and req.last_frame:
+                last_src = resolve_media_source(req.last_frame, ".png")
+                temp_files.append(last_src)
+
+            width = req.resolved_width()
+            height = req.resolved_height()
+            frame_length = req.resolved_frame_length()
+            steps = req.resolved_steps()
+            seed = req.seed if req.seed is not None else int(time.time() * 1000) % (2**48)
+
+            with vram_manager.acquire("minimax_h3", auto_load=True):
+                h3_node_inputs = self._get_node_inputs("MiniMaxH3ImageToVideo")
+                cv_node_inputs = self._get_node_inputs("CreateVideo")
+                sv_node_inputs = self._get_node_inputs("SaveVideo")
+
+                wf: Dict[str, Any] = {
+                    "1": {
+                        "class_type": "UNETLoader",
+                        "inputs": {
+                            "unet_name": settings.minimax_unet_file,
+                            "weight_dtype": "default",
+                        },
+                    },
+                    "3": {
+                        "class_type": "CLIPLoader",
+                        "inputs": {
+                            "clip_name": settings.minimax_clip_file,
+                            "type": "minimax",
+                            "device": "default",
+                        },
+                    },
+                    "4": {
+                        "class_type": "VAELoader",
+                        "inputs": {"vae_name": settings.minimax_video_vae_file},
+                    },
+                }
+
+                model_ref: List[Any] = ["1", 0]
+                if req.use_turbo_lora and req.lora_strength > 0:
+                    wf["2"] = {
+                        "class_type": "LoraLoaderModelOnly",
+                        "inputs": {
+                            "model": ["1", 0],
+                            "lora_name": settings.minimax_turbo_lora_file,
+                            "strength_model": float(req.lora_strength),
+                        },
+                    }
+                    model_ref = ["2", 0]
+
+                h3_inputs: Dict[str, Any] = {
+                    "clip": ["3", 0],
+                    "vae": ["4", 0],
+                    "prompt": req.prompt,
+                    "width": width,
+                    "height": height,
+                    "length": frame_length,
+                }
+
+                if first_src:
+                    fname_first = f"h3_{task_id}_first.png"
+                    staged_comfy_files.append(self._stage_comfy_image(first_src, fname_first))
+                    wf["13"] = {"class_type": "LoadImage", "inputs": {"image": fname_first}}
+                    h3_inputs["first_frame"] = ["13", 0]
+
+                if last_src:
+                    if h3_node_inputs and "last_frame" not in h3_node_inputs:
+                        raise GatewayError(
+                            code="unsupported_node_input",
+                            message="当前 ComfyUI 版本的 MiniMaxH3ImageToVideo 节点不支持 last_frame 参数，请升级 ComfyUI",
+                            status_code=400,
+                        )
+                    fname_last = f"h3_{task_id}_last.png"
+                    staged_comfy_files.append(self._stage_comfy_image(last_src, fname_last))
+                    wf["17"] = {"class_type": "LoadImage", "inputs": {"image": fname_last}}
+                    h3_inputs["last_frame"] = ["17", 0]
+
+                wf["6"] = {"class_type": "MiniMaxH3ImageToVideo", "inputs": h3_inputs}
+                wf["7"] = {
+                    "class_type": "KSamplerSelect",
+                    "inputs": {"sampler_name": req.sampler_name},
+                }
+                wf["8"] = {
+                    "class_type": "BasicScheduler",
+                    "inputs": {
+                        "model": model_ref,
+                        "scheduler": req.scheduler,
+                        "steps": steps,
+                        "denoise": float(req.denoise),
+                    },
+                }
+                wf["9"] = {
+                    "class_type": "BasicGuider",
+                    "inputs": {"model": model_ref, "conditioning": ["6", 0]},
+                }
+                wf["10"] = {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}}
+                wf["11"] = {
+                    "class_type": "SamplerCustomAdvanced",
+                    "inputs": {
+                        "noise": ["10", 0],
+                        "guider": ["9", 0],
+                        "sampler": ["7", 0],
+                        "sigmas": ["8", 0],
+                        "latent_image": ["6", 1],
+                    },
+                }
+                wf["12"] = {
+                    "class_type": "VAEDecode",
+                    "inputs": {"samples": ["11", 0], "vae": ["4", 0]},
+                }
+
+                cv_inputs: Dict[str, Any] = {"images": ["12", 0], "fps": float(req.fps)}
+                if req.enable_audio:
+                    wf["5"] = {
+                        "class_type": "VAELoader",
+                        "inputs": {"vae_name": settings.minimax_audio_vae_file},
+                    }
+                    wf["14"] = {
+                        "class_type": "VAEDecodeAudio",
+                        "inputs": {"samples": ["11", 0], "vae": ["5", 0]},
+                    }
+                    if not cv_node_inputs or "audio" in cv_node_inputs:
+                        cv_inputs["audio"] = ["14", 0]
+
+                wf["15"] = {"class_type": "CreateVideo", "inputs": cv_inputs}
+
+                sv_inputs: Dict[str, Any] = {
+                    "video": ["15", 0],
+                    "filename_prefix": f"h3_{task_id}",
+                }
+                if "format" in sv_node_inputs:
+                    fmt_choices = sv_node_inputs["format"][0] if isinstance(sv_node_inputs["format"], list) else []
+                    if isinstance(fmt_choices, list) and req.output_format in fmt_choices:
+                        sv_inputs["format"] = req.output_format
+                    else:
+                        sv_inputs["format"] = "auto"
+                if "codec" in sv_node_inputs:
+                    sv_inputs["codec"] = "auto"
+
+                wf["16"] = {"class_type": "SaveVideo", "inputs": sv_inputs}
+
+                resp = requests.post(
+                    f"{settings.comfy_url}/prompt",
+                    json={"prompt": wf},
+                    timeout=30,
+                )
+                if resp.status_code != 200:
+                    raise GatewayError(
+                        code="comfy_submit_failed",
+                        message=f"ComfyUI 工作流提交失败: {resp.text[:500]}",
+                        status_code=500,
+                    )
+                prompt_id = resp.json()["prompt_id"]
+
+                while True:
+                    time.sleep(2)
+                    hist_resp = requests.get(
+                        f"{settings.comfy_url}/history/{prompt_id}", timeout=10
+                    )
+                    if hist_resp.status_code != 200:
+                        continue
+                    hist = hist_resp.json()
+                    if prompt_id in hist:
+                        status_info = hist[prompt_id].get("status", {})
+                        if status_info.get("status_str") == "error":
+                            raise GatewayError(
+                                code="comfy_execution_error",
+                                message="ComfyUI 视频渲染失败",
+                                status_code=500,
+                                details=status_info.get("messages"),
+                            )
+                        break
+
+                matches = sorted(glob.glob(f"{settings.comfy_dir}/output/h3_{task_id}*"))
+                if not matches:
+                    raise GatewayError(
+                        code="video_output_missing",
+                        message="ComfyUI 执行完成但未找到输出视频文件",
+                        status_code=500,
+                    )
+                src_video = matches[-1]
+                final_name = self._transcode_if_needed(
+                    src_video=src_video,
+                    target_format=req.output_format,
+                    task_id=task_id,
+                    enable_audio=req.enable_audio,
+                )
+
+            elapsed = round(time.perf_counter() - t0, 2)
+            return {
+                "model": "minimax_h3",
+                "filename": final_name,
+                "url": build_file_url(base_url, final_name),
+                "width": width,
+                "height": height,
+                "frame_length": frame_length,
+                "fps": float(req.fps),
+                "duration_sec": round(frame_length / float(req.fps), 2),
+                "steps": steps,
+                "sampler_name": req.sampler_name,
+                "scheduler": req.scheduler,
+                "seed": seed,
+                "use_turbo_lora": req.use_turbo_lora,
+                "enable_audio": req.enable_audio,
+                "output_format": Path(final_name).suffix.lstrip("."),
+                "elapsed_sec": elapsed,
+            }
+        finally:
+            cleanup_temp_files(temp_files)
+            cleanup_temp_files(staged_comfy_files)
+
+
+minimax_h3_service = MiniMaxH3Service()

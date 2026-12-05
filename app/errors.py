@@ -5,8 +5,19 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+
+
+def sanitize_details(details: Optional[Any]) -> Optional[Any]:
+    """确保异常详情（含 Pydantic v2 ctx 中的 ValueError）100% 可 JSON 序列化。"""
+    if details is None:
+        return None
+    return jsonable_encoder(
+        details,
+        custom_encoder={BaseException: lambda e: str(e)},
+    )
 
 
 class GatewayError(Exception):
@@ -34,7 +45,7 @@ def format_error_body(
         "error": {
             "code": code,
             "message": message,
-            "details": details,
+            "details": sanitize_details(details),
         }
     }
 

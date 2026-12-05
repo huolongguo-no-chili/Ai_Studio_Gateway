@@ -14,8 +14,9 @@ from typing import Any, Dict, List, Optional, Tuple, Type, TypeVar
 from urllib.parse import urlparse
 
 import requests
-from fastapi import Request, UploadFile
+from fastapi import Request
 from pydantic import BaseModel, ValidationError
+from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from app.config import settings
 from app.errors import GatewayError
@@ -81,7 +82,7 @@ def save_bytes_to_tmp(data: bytes, ext: str) -> str:
     return str(dst)
 
 
-async def save_upload_file(upload: UploadFile, default_ext: str) -> str:
+async def save_upload_file(upload: StarletteUploadFile, default_ext: str) -> str:
     """流式读取 UploadFile 并保存为临时文件。"""
     settings.ensure_runtime_dirs()
     ext = os.path.splitext(upload.filename or "")[1].lower()
@@ -238,7 +239,7 @@ async def parse_dual_request(
     if "multipart/form-data" in content_type:
         form = await request.form()
         # 可选支持把完整 JSON 放在 payload 字段中，再由独立字段覆盖
-        if "payload" in form and not isinstance(form["payload"], UploadFile):
+        if "payload" in form and not isinstance(form["payload"], StarletteUploadFile):
             payload_str = str(form["payload"]).strip()
             if payload_str:
                 try:
@@ -258,7 +259,7 @@ async def parse_dual_request(
         for key, value in form.multi_items():
             if key == "payload":
                 continue
-            if isinstance(value, UploadFile):
+            if isinstance(value, StarletteUploadFile):
                 if not value.filename and value.size == 0:
                     continue
                 if key in multi_map:

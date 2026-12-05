@@ -1,0 +1,199 @@
+"""BS-RoFormer Viperx-1297 人声与伴奏分离服务（audio-separator[gpu]）。"""
+
+from __future__ import annotations
+
+import logging
+import shutil
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from app.auth import build_file_url
+from app.config import settings
+from app.core.media import cleanup_temp_files, resolve_media_source
+from app.core.vram_manager import free_cuda_memory, vram_manager
+from app.errors import GatewayError
+from app.schemas.bs_roformer import BSRoFormerRequest
+
+logger = logging.getLogger("gateway.service.bs_roformer")
+
+
+class BSRoFormerService:
+    """BS-RoFormer Viperx-1297 音轨分离与配置签名热复用服务。"""
+
+    def __init__(self) -> None:
+        self._separator: Any = None
+        self._config_sig: Optional[Tuple[Any, ...]] = None
+        vram_manager.register_model(
+            model_id="bs_roformer",
+            loader=self.preload,
+            unloader=self.unload,
+        )
+
+    def _build_separator(self, sig: Tuple[Any, ...], work_dir: str, req: Optional[BSRoFormerRequest]) -> Any:
+        disk = settings.check_model_disk_status("bs_roformer")
+        if not disk["disk_ready"]:
+            raise GatewayError(
+                code="model_not_ready",
+                message="BS-RoFormer Viperx-1297 模型权重未就绪",
+                status_code=503,
+                details=disk,
+            )
+
+        from audio_separator.separator import Separator
+
+        if self._separator is not None and self._config_sig == sig:
+            self._separator.output_dir = work_dir
+            model_inst = getattr(self._separator, "model_instance", None)
+            if model_inst is not None and hasattr(model_inst, "output_dir"):
+                model_inst.output_dir = work_dir
+            return self._separator
+
+        self.unload()
+        free_cuda_memory()
+
+        if req is None:
+            sep = Separator(
+                model_file_dir=str(settings.separation_dir),
+                output_dir=work_dir,
+                output_format="WAV",
+                sample_rate=44100,
+                normalization_threshold=0.9,
+                amplification_threshold=0.0,
+                invert_using_spec=False,
+                mdxc_params={
+                    "segment_size": 256,
+                    "override_model_segment_size": False,
+                    "batch_size": 1,
+                    "overlap": 8,
+                    "pitch_shift": 0,
+                },
+            )
+        else:
+            bitrate = req.bitrate if req.output_format in ("mp3", "m4a") else None
+            sep = Separator(
+                model_file_dir=str(settings.separation_dir),
+                output_dir=work_dir,
+                output_format=req.output_format.upper(),
+                output_bitrate=bitrate,
+                sample_rate=req.sample_rate,
+                output_single_stem=req.output_single_stem,
+                normalization_threshold=req.normalization_threshold,
+                amplification_threshold=req.amplification_threshold,
+                invert_using_spec=req.invert_using_spec,
+                mdxc_params=req.mdxc_params.model_dump(),
+            )
+
+        sep.load_model(model_filename=settings.bs_roformer_ckpt)
+        self._separator = sep
+        self._config_sig = sig
+        return sep
+
+    def preload(self) -> None:
+        settings.ensure_runtime_dirs()
+        default_sig = ("wav", None, 44100, None, 0.9, 0.0, False, 256, False, 8, 1, 0)
+        self._build_separator(default_sig, str(settings.output_dir), None)
+        logger.info("BS-RoFormer Viperx-1297 预热加载完成")
+
+    def unload(self) -> None:
+        self._separator = None
+        self._config_sig = None
+
+    @staticmethod
+    def _detect_stem_name(filename: str) -> str:
+        low = filename.lower()
+        if "vocal" in low:
+            return "Vocals"
+        if "instrument" in low or "no_vocal" in low or "other" in low:
+            return "Instrumental"
+        return Path(filename).stem
+
+    def separate(
+        self,
+        task_id: str,
+        req: BSRoFormerRequest,
+        base_url: str,
+        uploaded_file: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """执行人声与伴奏分离，并返回各音轨产物访问地址。"""
+        t0 = time.perf_counter()
+        temp_files: List[Optional[str]] = [uploaded_file]
+        work_dir = settings.tmp_dir / f"sep_{task_id}"
+        try:
+            audio_path = uploaded_file
+            if audio_path is None:
+                audio_ref = req.resolve_audio_ref()
+                if not audio_ref:
+                    raise GatewayError(
+                        code="missing_audio",
+                        message="请上传音视频文件或提供 audio / audio_url / audio_base64",
+                        status_code=400,
+                    )
+                audio_path = resolve_media_source(audio_ref, ".wav")
+                temp_files.append(audio_path)
+
+            settings.ensure_runtime_dirs()
+            work_dir.mkdir(parents=True, exist_ok=True)
+
+            bitrate = req.bitrate if req.output_format in ("mp3", "m4a") else None
+            sig = (
+                req.output_format,
+                bitrate,
+                req.sample_rate,
+                req.output_single_stem,
+                req.normalization_threshold,
+                req.amplification_threshold,
+                req.invert_using_spec,
+                req.mdxc_params.segment_size,
+                req.mdxc_params.override_model_segment_size,
+                req.mdxc_params.overlap,
+                req.mdxc_params.batch_size,
+                req.mdxc_params.pitch_shift,
+            )
+
+            with vram_manager.acquire("bs_roformer", auto_load=False):
+                sep = self._build_separator(sig, str(work_dir), req)
+                raw_outputs = sep.separate(audio_path)
+
+            stems_out: List[Dict[str, Any]] = []
+            for idx, out_item in enumerate(raw_outputs):
+                src_p = Path(out_item)
+                if not src_p.is_absolute():
+                    src_p = work_dir / src_p
+                if not src_p.exists():
+                    continue
+                stem_label = self._detect_stem_name(src_p.name)
+                ext = src_p.suffix.lower().lstrip(".") or req.output_format
+                safe_stem = stem_label.lower().replace(" ", "_")
+                final_name = f"roformer_{task_id}_{safe_stem}_{idx}.{ext}"
+                shutil.move(str(src_p), str(settings.output_dir / final_name))
+                stems_out.append(
+                    {
+                        "stem": stem_label,
+                        "filename": final_name,
+                        "url": build_file_url(base_url, final_name),
+                        "format": ext,
+                    }
+                )
+
+            if not stems_out:
+                raise GatewayError(
+                    code="separation_empty_output",
+                    message="BS-RoFormer 执行完成但未产出任何音轨文件",
+                    status_code=500,
+                )
+
+            elapsed = round(time.perf_counter() - t0, 2)
+            return {
+                "model": "bs_roformer",
+                "output_format": req.output_format,
+                "sample_rate": req.sample_rate,
+                "stems": stems_out,
+                "elapsed_sec": elapsed,
+            }
+        finally:
+            cleanup_temp_files(temp_files)
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+
+bs_roformer_service = BSRoFormerService()
