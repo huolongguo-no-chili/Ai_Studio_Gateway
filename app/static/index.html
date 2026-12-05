@@ -8,53 +8,48 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">
+    <div class="brand" id="brandHomeBtn" title="返回总览">
       <div class="brand-mark">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/></svg>
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C12.7 7.1 16.9 11.3 22 12C16.9 12.7 12.7 16.9 12 22C11.3 16.9 7.1 12.7 2 12C7.1 11.3 11.3 7.1 12 2Z"/></svg>
       </div>
       <span class="brand-title">AI Studio</span>
       <span class="brand-ver" id="appVersion">v3.0</span>
     </div>
 
     <div class="topbar-right">
-      <div class="vram-pill" id="vramPill">
+      <button type="button" class="status-chip" id="topStatusChip" title="查看算力与显存详情">
         <span class="dot" id="healthDot"></span>
-        <span class="vram-gpu" id="topGpuName">检测中</span>
-        <span class="vram-nums" id="topVramNums">-- / -- GB</span>
-        <div class="vram-track"><div class="vram-fill" id="topVramFill"></div></div>
-        <span class="vram-resident" id="topResident">空闲</span>
-        <button type="button" class="icon-btn danger" id="btnTopUnload" title="释放全部 GPU 显存">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>
-        </button>
-      </div>
+        <span id="topStatusLabel">连接中...</span>
+      </button>
 
       <div class="key-box">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-        <input id="apiKeyInput" class="key-input" type="password" placeholder="X-API-Key" autocomplete="off" />
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        <input id="apiKeyInput" class="key-input" type="password" placeholder="API Key" autocomplete="off" />
         <button type="button" class="icon-btn" id="btnToggleKey" title="显示或隐藏密钥">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
         </button>
       </div>
     </div>
   </header>
 
   <div class="shell">
+    <!-- 纯净 Material 3 常驻大图标垂直导航栏（无红点噪点） -->
     <aside class="sidebar" id="sidebar">
       <div>
         <button type="button" class="nav-item active" data-route="overview" title="算力与模型总览">
-          <span class="nav-icon-box">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span class="nav-pill-icon">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
           </span>
           <span class="nav-item-title">总览</span>
         </button>
 
-        <div class="nav-section-divider"></div>
+        <div class="nav-divider"></div>
         <div id="sidebarModels"></div>
-        <div class="nav-section-divider"></div>
+        <div class="nav-divider"></div>
 
         <button type="button" class="nav-item" data-route="tasks" title="异步任务队列">
-          <span class="nav-icon-box">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+          <span class="nav-pill-icon">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
             <span class="nav-badge" id="navTaskBadge">0</span>
           </span>
           <span class="nav-item-title">任务队列</span>
@@ -63,142 +58,163 @@
 
       <div class="sidebar-footer">
         <button type="button" class="sidebar-foot-btn" id="btnCopyOrigin" title="复制当前 API 根地址">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-          <span>复制 API</span>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          <span>API 地址</span>
         </button>
-        <div class="footer-links">
-          <a href="/docs" target="_blank" rel="noopener">Docs</a>
-        </div>
+        <a class="sidebar-foot-btn" href="/docs" target="_blank" rel="noopener" title="OpenAPI 文档">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+          <span>Docs</span>
+        </a>
       </div>
     </aside>
 
     <main class="main-area">
       <!-- 视图 1: 总览 -->
       <section id="view-overview" class="view-scroll">
-        <div class="section-head">
-          <div>
-            <h1 class="section-title">算力与模型总览</h1>
-            <p class="section-desc">单卡显存自动互斥热驻留调度 · 点击任意模型卡片进入独立工作台与 API 示范</p>
+        <div class="centered-wrap">
+          <div class="hero-head">
+            <div>
+              <h1 class="gemini-title">AI Studio 模型网关</h1>
+              <p class="hero-sub">6 套云端多模态模型独立调度，单卡显存自动互斥热驻留</p>
+            </div>
+            <div class="row-inline">
+              <button type="button" class="btn sm tonal" id="btnRefreshOverview">刷新状态</button>
+              <button type="button" class="btn sm" id="btnUnloadOverview">释放显存</button>
+            </div>
           </div>
-          <div class="badges-row">
-            <button type="button" class="btn sm brand" id="btnRefreshOverview">刷新状态</button>
-            <button type="button" class="btn sm danger-soft" id="btnUnloadOverview">一键释放显存</button>
-          </div>
-        </div>
 
-        <div class="stats-grid">
-          <div class="stat-card">
-            <div class="stat-label">GPU 实例</div>
-            <div class="stat-value" id="ovGpu">--</div>
-            <div class="stat-sub" id="ovLatency">-- ms</div>
+          <div class="stats-grid">
+            <div class="stat-card">
+              <div class="stat-label">算力设备</div>
+              <div class="stat-value" id="ovGpu">--</div>
+              <div class="stat-sub" id="ovLatency">-- ms</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">显存占用</div>
+              <div class="stat-value" id="ovVram">--</div>
+              <div class="stat-bar"><div class="stat-bar-fill" id="ovVramBar"></div></div>
+              <div class="stat-sub" id="ovVramPct">--</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">当前显存驻留</div>
+              <div class="stat-value" id="ovResident">空闲</div>
+              <div class="stat-sub" id="ovBusy">随时响应</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">任务队列</div>
+              <div class="stat-value" id="ovQueue">0</div>
+              <div class="stat-sub" id="ovRunning">排队 0 · 运行 0</div>
+            </div>
           </div>
-          <div class="stat-card">
-            <div class="stat-label">显存使用 / 总量</div>
-            <div class="stat-value" id="ovVram">--</div>
-            <div class="stat-bar"><div class="stat-bar-fill" id="ovVramBar"></div></div>
-            <div class="stat-sub" id="ovVramPct">--%</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-label">当前显存驻留</div>
-            <div class="stat-value" id="ovResident">空闲</div>
-            <div class="stat-sub" id="ovBusy">idle</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-label">任务队列</div>
-            <div class="stat-value" id="ovQueue">0</div>
-            <div class="stat-sub" id="ovRunning">queued 0 · running 0</div>
-          </div>
-        </div>
 
-        <div class="models-grid" id="overviewModelsGrid"></div>
+          <div class="models-grid" id="overviewModelsGrid"></div>
+        </div>
       </section>
 
-      <!-- 视图 2: 模型工作台（6 个独立模型动态挂载专属主题色与表单） -->
-      <section id="view-model" class="workspace hidden" data-theme="violet">
-        <div class="params-pane">
-          <div class="pane-header">
-            <div style="min-width:0;flex:1">
-              <div class="pane-title-row">
-                <span class="pane-icon" id="wsIcon"></span>
-                <span class="pane-title" id="wsTitle">--</span>
+      <!-- 视图 2: Google AI Studio 规范模型工作台 -->
+      <section id="view-model" class="workspace-shell hidden">
+        <div class="ws-topbar">
+          <div class="ws-identity">
+            <img class="vendor-logo lg" id="wsLogo" src="" alt="" />
+            <div style="min-width:0">
+              <div class="row-inline">
+                <span class="ws-name" id="wsTitle">--</span>
+                <span class="badge" id="wsStatusBadge">--</span>
               </div>
-              <div class="pane-sub" id="wsDesc">--</div>
+              <div class="ws-summary" id="wsDesc">--</div>
             </div>
-            <span class="badge" id="wsStatusBadge">--</span>
           </div>
-          <div class="params-scroll" id="wsFormRoot"></div>
-          <div class="params-footer">
-            <button type="button" class="btn primary" id="btnRunModel">运行</button>
-            <button type="button" class="btn" id="btnResetModel" title="恢复默认参数">重置</button>
+
+          <div class="ws-topbar-actions">
+            <div class="ws-mode-switch">
+              <button type="button" class="mode-tab active" data-out-tab="result">工作台</button>
+              <button type="button" class="mode-tab" data-out-tab="api">API 文档</button>
+            </div>
+            <button type="button" class="icon-btn active" id="btnToggleSettings" title="展开或收起右侧参数栏">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+            </button>
           </div>
         </div>
 
-        <div class="output-pane">
-          <div class="output-tabs-bar">
-            <div class="tabs-group">
-              <button type="button" class="tab-btn active" data-out-tab="result">运行结果</button>
-              <button type="button" class="tab-btn" data-out-tab="api">API 接口文档</button>
+        <!-- 模式 A: 主创作预览舞台 + 右侧可折叠运行参数栏 -->
+        <div id="pane-result" class="ws-body">
+          <div class="stage-col">
+            <div class="stage-preview-scroll">
+              <div class="stage-inner" id="wsResultRoot"></div>
             </div>
-            <button type="button" class="endpoint-pill" id="wsEndpointBtn" title="点击复制完整接口地址">
-              <span class="method-tag">POST</span>
-              <span id="wsEndpointText">/api/v1/...</span>
-            </button>
+            <div class="composer-dock">
+              <div class="composer-card" id="wsComposerRoot"></div>
+            </div>
           </div>
 
-          <div class="output-body">
-            <div id="pane-result">
-              <div class="result-card" id="wsResultRoot"></div>
+          <aside class="settings-col" id="wsSettingsCol">
+            <div class="settings-head">
+              <span class="settings-head-title">运行参数</span>
+              <button type="button" class="btn sm ghost" id="btnResetModel">重置默认</button>
             </div>
-            <div id="pane-api" class="doc-stack hidden">
-              <div class="code-panel">
-                <div class="code-panel-head">
-                  <div class="code-lang-tabs" id="codeLangTabs">
-                    <button type="button" class="code-lang-btn active" data-code-lang="curl">cURL</button>
-                    <button type="button" class="code-lang-btn" data-code-lang="python">Python</button>
-                    <button type="button" class="code-lang-btn" data-code-lang="typescript">TypeScript</button>
-                  </div>
-                  <button type="button" class="btn-copy-code" id="btnCopyCode">复制代码</button>
-                </div>
-                <pre class="code-pre" id="wsCodeSnippet"></pre>
-              </div>
+            <div class="settings-scroll" id="wsSettingsRoot"></div>
+          </aside>
+        </div>
 
-              <div class="doc-card">
-                <div class="doc-card-head">
-                  <span>请求参数说明</span>
-                  <span class="mono" id="wsContentTypeHint">JSON / Multipart</span>
-                </div>
-                <div class="table-scroll">
-                  <table class="api-table">
-                    <thead>
-                      <tr>
-                        <th>字段</th>
-                        <th>类型</th>
-                        <th>默认</th>
-                        <th>说明与约束</th>
-                      </tr>
-                    </thead>
-                    <tbody id="wsReqTableBody"></tbody>
-                  </table>
-                </div>
+        <!-- 模式 B: 全宽 API 文档 -->
+        <div id="pane-api" class="api-scroll hidden">
+          <div class="api-wrap">
+            <div class="endpoint-banner">
+              <div class="row-inline" style="min-width:0">
+                <span class="method-pill">POST</span>
+                <span class="endpoint-url" id="wsEndpointFull"></span>
               </div>
+              <button type="button" class="btn sm tonal" id="wsEndpointCopyBtn">复制地址</button>
+            </div>
 
-              <div class="doc-card">
-                <div class="doc-card-head">
-                  <span>响应字段说明</span>
-                  <span class="mono" id="wsRespModeHint">JSON</span>
+            <div class="code-panel">
+              <div class="code-panel-head">
+                <div class="code-lang-tabs" id="codeLangTabs">
+                  <button type="button" class="code-lang-btn active" data-code-lang="curl">cURL</button>
+                  <button type="button" class="code-lang-btn" data-code-lang="python">Python</button>
+                  <button type="button" class="code-lang-btn" data-code-lang="typescript">TypeScript</button>
                 </div>
-                <div class="table-scroll">
-                  <table class="api-table">
-                    <thead>
-                      <tr>
-                        <th>字段</th>
-                        <th>类型</th>
-                        <th>说明</th>
-                      </tr>
-                    </thead>
-                    <tbody id="wsRespTableBody"></tbody>
-                  </table>
-                </div>
+                <button type="button" class="code-copy-btn" id="btnCopyCode">复制代码</button>
+              </div>
+              <pre class="code-pre" id="wsCodeSnippet"></pre>
+            </div>
+
+            <div class="doc-card">
+              <div class="doc-card-head">
+                <span>请求参数</span>
+                <span class="mono" style="font-size:12.5px;color:var(--text-muted)" id="wsContentTypeHint">JSON / Multipart</span>
+              </div>
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>字段</th>
+                      <th>类型</th>
+                      <th>默认值</th>
+                      <th>说明与约束</th>
+                    </tr>
+                  </thead>
+                  <tbody id="wsReqTableBody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="doc-card">
+              <div class="doc-card-head">
+                <span>响应字段</span>
+                <span class="mono" style="font-size:12.5px;color:var(--text-muted)" id="wsRespModeHint">JSON</span>
+              </div>
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>字段</th>
+                      <th>类型</th>
+                      <th>说明</th>
+                    </tr>
+                  </thead>
+                  <tbody id="wsRespTableBody"></tbody>
+                </table>
               </div>
             </div>
           </div>
@@ -207,39 +223,41 @@
 
       <!-- 视图 3: 任务队列 -->
       <section id="view-tasks" class="view-scroll hidden">
-        <div class="section-head">
-          <div>
-            <h1 class="section-title">异步任务队列</h1>
-            <p class="section-desc">单卡 FIFO 顺序执行 · 已完成任务可一键回看预览产物</p>
-          </div>
-          <div class="badges-row">
-            <div class="segmented" id="taskFilterGroup">
-              <button type="button" class="seg-btn active" data-task-filter="">全部</button>
-              <button type="button" class="seg-btn" data-task-filter="running">运行中</button>
-              <button type="button" class="seg-btn" data-task-filter="queued">排队中</button>
-              <button type="button" class="seg-btn" data-task-filter="succeeded">已完成</button>
-              <button type="button" class="seg-btn" data-task-filter="failed">失败</button>
+        <div class="centered-wrap">
+          <div class="hero-head">
+            <div>
+              <h1 class="gemini-title">异步任务队列</h1>
+              <p class="hero-sub">单卡按序执行，已完成任务可一键回看预览产物</p>
             </div>
-            <button type="button" class="btn sm brand" id="btnRefreshTasks">刷新</button>
+            <div class="row-inline">
+              <div class="segmented" id="taskFilterGroup">
+                <button type="button" class="seg-btn active" data-task-filter="">全部</button>
+                <button type="button" class="seg-btn" data-task-filter="running">运行中</button>
+                <button type="button" class="seg-btn" data-task-filter="queued">排队中</button>
+                <button type="button" class="seg-btn" data-task-filter="succeeded">已完成</button>
+                <button type="button" class="seg-btn" data-task-filter="failed">失败</button>
+              </div>
+              <button type="button" class="btn sm tonal" id="btnRefreshTasks">刷新</button>
+            </div>
           </div>
-        </div>
 
-        <div class="doc-card">
-          <div class="table-scroll">
-            <table class="tasks-table">
-              <thead>
-                <tr>
-                  <th>Task ID</th>
-                  <th>模型</th>
-                  <th>状态</th>
-                  <th>参数摘要</th>
-                  <th>耗时</th>
-                  <th>创建时间</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody id="tasksTableBody"></tbody>
-            </table>
+          <div class="doc-card">
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Task ID</th>
+                    <th>模型</th>
+                    <th>状态</th>
+                    <th>参数摘要</th>
+                    <th>耗时</th>
+                    <th>创建时间</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="tasksTableBody"></tbody>
+              </table>
+            </div>
           </div>
         </div>
       </section>
