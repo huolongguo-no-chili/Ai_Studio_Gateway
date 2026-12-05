@@ -218,8 +218,8 @@
     return rem === 0 ? raw : raw + (17 - rem);
   }
 
-  function chevronSvg() {
-    return `<svg class="adv-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>`;
+  function advToggleLabel() {
+    return `<span class="adv-toggle-hint"></span>`;
   }
 
   function uploadIconSvg(size = 20) {
@@ -638,7 +638,7 @@
     `;
   }
 
-  /* ================= 左侧底部：Gemini 风格悬浮创作栏 ================= */
+  /* ================= 左侧底部：Gemini 风格悬浮创作栏（无按钮箭头） ================= */
   function buildComposerHtml(modelId) {
     const f = appState.forms[modelId];
     const spec = MODELS[modelId];
@@ -649,21 +649,16 @@
         <textarea class="composer-textarea" rows="3" placeholder="描述你想生成的视频画面、镜头运动与声音..." data-bind="prompt">${esc(f.prompt)}</textarea>
         <div class="composer-bar">
           <div class="composer-tools">
-            <label class="tool-pill" title="上传首帧参考图">
+            <label class="tool-pill" title="上传 1 张图片作为图生视频首帧">
               <input class="sr-file-input" type="file" accept="image/*" data-quick-media="first_frame" />
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-              <span>首帧图片</span>
+              <span>+ 上传首帧（图生视频）</span>
             </label>
-            <label class="tool-pill" title="上传尾帧参考图">
+            <label class="tool-pill" title="可选上传尾帧，与首帧组成起止过渡视频">
               <input class="sr-file-input" type="file" accept="image/*" data-quick-media="last_frame" />
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
-              <span>尾帧图片</span>
+              <span>+ 添加尾帧（选填）</span>
             </label>
           </div>
-          <button type="button" class="btn primary" id="btnRunModel">
-            <span>${esc(spec.actionLabel)}</span>
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
-          </button>
+          <button type="button" class="btn primary" id="btnRunModel">${esc(spec.actionLabel)}</button>
         </div>
       `;
     }
@@ -671,19 +666,15 @@
     if (modelId === "flux3_klein") {
       return `
         ${renderComposerAttachChips(modelId)}
-        <textarea class="composer-textarea" rows="3" placeholder="描述你想生成的图像，或结合 <ref_image_0> 输入编辑指令..." data-bind="prompt">${esc(f.prompt)}</textarea>
+        <textarea class="composer-textarea" rows="3" placeholder="描述你想生成的图像，或结合 <ref_image_0> 输入多图编辑指令..." data-bind="prompt">${esc(f.prompt)}</textarea>
         <div class="composer-bar">
           <div class="composer-tools">
-            <label class="tool-pill" title="添加最多 10 张本地参考图">
+            <label class="tool-pill" title="上传最多 10 张本地参考图，顺序映射 <ref_image_0>..<ref_image_9>">
               <input class="sr-file-input" type="file" accept="image/*" multiple data-quick-flux-refs="1" />
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-              <span>添加参考图 (${f.refs.length}/10)</span>
+              <span>+ 上传参考图 (${f.refs.length}/10)</span>
             </label>
           </div>
-          <button type="button" class="btn primary" id="btnRunModel">
-            <span>${esc(spec.actionLabel)}</span>
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
-          </button>
+          <button type="button" class="btn primary" id="btnRunModel">${esc(spec.actionLabel)}</button>
         </div>
       `;
     }
@@ -703,11 +694,8 @@
             : `<textarea class="composer-textarea" rows="4" placeholder="每行一条文本，批量并行翻译..." data-bind="textsRaw">${esc(f.textsRaw)}</textarea>`
         }
         <div class="composer-bar">
-          <span class="field-hint">译为 ${esc(f.target_lang)} · 术语表 ${f.glossary.filter((g) => g.k && g.v).length} 条</span>
-          <button type="button" class="btn primary" id="btnRunModel">
-            <span>${esc(spec.actionLabel)}</span>
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
-          </button>
+          <span class="field-hint">目标语言：${esc(f.target_lang)} · 术语表 ${f.glossary.filter((g) => g.k && g.v).length} 条</span>
+          <button type="button" class="btn primary" id="btnRunModel">${esc(spec.actionLabel)}</button>
         </div>
       `;
     }
@@ -722,11 +710,8 @@
         ${extraText}
       </div>
       <div class="composer-bar">
-        <span class="field-hint">${modelId === "bs_roformer" ? "分离后自动生成人声与伴奏试听播放器" : "支持导出 JSON / SRT / VTT 标准字幕"}</span>
-        <button type="button" class="btn primary" id="btnRunModel">
-          <span>${esc(spec.actionLabel)}</span>
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
-        </button>
+        <span class="field-hint">${modelId === "bs_roformer" ? "分离后自动生成纯人声与纯伴奏试听播放器" : "支持导出 JSON / SRT / VTT 标准字幕"}</span>
+        <button type="button" class="btn primary" id="btnRunModel">${esc(spec.actionLabel)}</button>
       </div>
     `;
   }
@@ -747,7 +732,7 @@
     `;
   }
 
-  /* ================= 右侧规范运行参数栏 ================= */
+  /* ================= 右侧规范运行参数栏：严格分为「主要参数」与「次要参数（均有默认值）」 ================= */
   function buildSettingsHtml(modelId) {
     const f = appState.forms[modelId];
 
@@ -755,64 +740,82 @@
       const effFrames = f.lengthMode === "frames"
         ? align17k5(f.frame_length)
         : align17k5(Number(f.duration_sec || 5) * Number(f.fps || 24));
-      const presets = [["16:9", 864, 480], ["9:16", 480, 864], ["1:1", 640, 640], ["HD", 1280, 736]];
+      const presets = [
+        ["16:9 标清", 864, 480],
+        ["9:16 竖屏", 480, 864],
+        ["1:1 方形", 640, 640],
+        ["4:3 复古", 736, 544],
+        ["16:9 高清", 1344, 768],
+        ["9:16 高清", 768, 1344],
+      ];
+      const durPresets = [3, 5, 8, 10];
 
       return `
         <div class="param-group">
-          <div class="group-title">画幅与时长</div>
+          <div class="group-title">主要参数</div>
+
           <div class="field">
             <div class="field-head">
-              <span class="field-label">输出尺寸</span>
+              <span class="field-label">视频尺寸（预设）</span>
               <span class="field-val" id="h3SizeUnit">${align32(f.width)} × ${align32(f.height)}</span>
             </div>
-            <div class="chip-group">
-              ${presets.map(([lbl, w, h]) => `<button type="button" class="chip-btn ${f.width === w && f.height === h ? "active" : ""}" data-size-preset="minimax_h3:${w}:${h}">${lbl}</button>`).join("")}
+            <div class="size-preset-grid">
+              ${presets.map(([lbl, w, h]) => `
+                <button type="button" class="size-card-btn ${f.width === w && f.height === h ? "active" : ""}" data-size-preset="minimax_h3:${w}:${h}">
+                  <span class="size-card-title">${lbl}</span>
+                  <span class="size-card-dim">${w} × ${h}</span>
+                </button>
+              `).join("")}
             </div>
-            <div class="grid-2" style="margin-top:4px">
-              <input class="input mono" type="number" min="256" max="1920" step="32" value="${f.width}" data-bind="width" data-type="int" />
-              <input class="input mono" type="number" min="256" max="1920" step="32" value="${f.height}" data-bind="height" data-type="int" />
-            </div>
-            <div class="field-hint">宽高自动对齐 32 倍数。</div>
           </div>
 
           <div class="field">
             <div class="field-head">
-              <span class="field-label">视频长度</span>
-              <div class="segmented">
-                <button type="button" class="seg-btn ${f.lengthMode === "duration" ? "active" : ""}" data-action="h3-len-mode" data-val="duration">秒数</button>
-                <button type="button" class="seg-btn ${f.lengthMode === "frames" ? "active" : ""}" data-action="h3-len-mode" data-val="frames">帧数</button>
-              </div>
+              <span class="field-label">视频时长</span>
+              <span class="field-val" id="h3FramePreview">${f.duration_sec}s · ${effFrames} 帧</span>
             </div>
-            ${
-              f.lengthMode === "duration"
-                ? renderSliderField("目标时长（秒）", "duration_sec", f.duration_sec, 1, 15, 0.5, "float")
-                : renderSliderField("精确帧数", "frame_length", f.frame_length, 5, 345, 17, "int")
-            }
-            <div class="field-hint" id="h3FramePreview">实际对齐：${effFrames} 帧（17k+5 网格，${f.fps} fps）</div>
-          </div>
-        </div>
-
-        <div class="param-group">
-          <div class="group-title">加速与输出</div>
-          ${renderM3Switch("4 步 Turbo LoRA", "开启默认 4 步极速，关闭为 20 步标准采样", "use_turbo_lora", f.use_turbo_lora)}
-          ${renderM3Switch("原生双声道音频", "关闭后跳过音频解码，仅输出静音视频", "enable_audio", f.enable_audio)}
-          <div class="field">
-            <span class="field-label">视频封装格式</span>
             <div class="chip-group">
-              ${["mp4", "webm"].map((fmt) => `<button type="button" class="chip-btn mono ${f.output_format === fmt ? "active" : ""}" data-chip-bind="output_format:${fmt}">${fmt.toUpperCase()}</button>`).join("")}
+              ${durPresets.map((sec) => `<button type="button" class="chip-btn mono ${f.lengthMode === "duration" && Number(f.duration_sec) === sec ? "active" : ""}" data-action="h3-dur-preset" data-val="${sec}">${sec} 秒</button>`).join("")}
             </div>
+            <div class="field-hint">自动按 24 fps 对齐至 17k+5 网格。</div>
           </div>
-        </div>
 
-        <div class="param-group">
-          <div class="group-title">首尾关键帧（选填）</div>
-          ${renderCompactImageUploader("首帧 first_frame", "留空为纯文生视频", "first_frame", f.first_frame)}
-          ${renderCompactImageUploader("尾帧 last_frame", "配合首帧实现起止过渡", "last_frame", f.last_frame)}
+          ${renderM3Switch("4 步极速 Turbo LoRA", "推荐开启（4 步生成）；关闭为 20 步标准模式", "use_turbo_lora", f.use_turbo_lora)}
+          ${renderM3Switch("原生双声道音频", "同步生成与画面匹配的环境音效与对白", "enable_audio", f.enable_audio)}
         </div>
 
         <details class="adv-group">
-          <summary><span>高级采样设置</span>${chevronSvg()}</summary>
+          <summary><span>次要参数（已设推荐默认值）</span>${advToggleLabel()}</summary>
           <div class="adv-body">
+            <div class="field">
+              <span class="field-label">输出封装格式</span>
+              <div class="chip-group">
+                ${["mp4", "webm"].map((fmt) => `<button type="button" class="chip-btn mono ${f.output_format === fmt ? "active" : ""}" data-chip-bind="output_format:${fmt}">${fmt.toUpperCase()}</button>`).join("")}
+              </div>
+            </div>
+            <div class="field">
+              <span class="field-label">自定义宽高（32 倍数）</span>
+              <div class="grid-2">
+                <input class="input mono" type="number" min="256" max="1920" step="32" value="${f.width}" data-bind="width" data-type="int" />
+                <input class="input mono" type="number" min="256" max="1920" step="32" value="${f.height}" data-bind="height" data-type="int" />
+              </div>
+            </div>
+            <div class="field">
+              <div class="field-head">
+                <span class="field-label">时长 / 精确帧数模式</span>
+                <div class="segmented">
+                  <button type="button" class="seg-btn ${f.lengthMode === "duration" ? "active" : ""}" data-action="h3-len-mode" data-val="duration">秒数</button>
+                  <button type="button" class="seg-btn ${f.lengthMode === "frames" ? "active" : ""}" data-action="h3-len-mode" data-val="frames">帧数</button>
+                </div>
+              </div>
+              ${
+                f.lengthMode === "duration"
+                  ? renderSliderField("自定义秒数", "duration_sec", f.duration_sec, 1, 15, 0.5, "float")
+                  : renderSliderField("精确帧数", "frame_length", f.frame_length, 5, 345, 17, "int")
+              }
+            </div>
+            ${renderCompactImageUploader("首帧（URL / Base64 备用）", "默认可在左下角直接点上传或拖入图片", "first_frame", f.first_frame)}
+            ${renderCompactImageUploader("尾帧（URL / Base64 备用）", "配合首帧做起止关键帧过渡", "last_frame", f.last_frame)}
             ${renderSliderField("LoRA 强度", "lora_strength", f.lora_strength, 0, 1.5, 0.05, "float", "", !f.use_turbo_lora)}
             ${renderSliderField("去噪强度 denoise", "denoise", f.denoise, 0.05, 1, 0.05, "float")}
             <div class="grid-2">
@@ -822,7 +825,7 @@
               </div>
               <div class="field">
                 <span class="field-label">步数 steps</span>
-                <input class="input mono" type="number" min="1" max="100" placeholder="${f.use_turbo_lora ? "自动 4" : "自动 20"}" value="${esc(f.steps)}" data-bind="steps" data-type="opt-int" />
+                <input class="input mono" type="number" min="1" max="100" placeholder="${f.use_turbo_lora ? "默认 4" : "默认 20"}" value="${esc(f.steps)}" data-bind="steps" data-type="opt-int" />
               </div>
             </div>
             <div class="field">
@@ -843,7 +846,13 @@
     }
 
     if (modelId === "flux3_klein") {
-      const presets = [["1:1", 1024, 1024], ["16:9", 1360, 768], ["9:16", 768, 1360]];
+      const presets = [
+        ["1:1 方形", 1024, 1024],
+        ["16:9 横屏", 1360, 768],
+        ["9:16 竖屏", 768, 1360],
+        ["4:3 横图", 1152, 864],
+        ["3:4 竖图", 864, 1152],
+      ];
       const refsHtml = f.refs.map((ref, idx) => `
         <div class="sub-card">
           <div class="field-head">
@@ -890,32 +899,30 @@
 
       return `
         <div class="param-group">
-          <div class="group-title">画面尺寸</div>
+          <div class="group-title">主要参数</div>
+
           <div class="field">
             <div class="field-head">
-              <span class="field-label">比例与分辨率</span>
+              <span class="field-label">图像尺寸（预设）</span>
               <span class="field-val" id="fluxSizeUnit">${align16(f.width)} × ${align16(f.height)}</span>
             </div>
-            <div class="chip-group">
-              ${presets.map(([lbl, w, h]) => `<button type="button" class="chip-btn ${f.width === w && f.height === h ? "active" : ""}" data-size-preset="flux3_klein:${w}:${h}">${lbl}</button>`).join("")}
+            <div class="size-preset-grid">
+              ${presets.map(([lbl, w, h]) => `
+                <button type="button" class="size-card-btn ${f.width === w && f.height === h ? "active" : ""}" data-size-preset="flux3_klein:${w}:${h}">
+                  <span class="size-card-title">${lbl}</span>
+                  <span class="size-card-dim">${w} × ${h}</span>
+                </button>
+              `).join("")}
             </div>
-            <div class="grid-2" style="margin-top:4px">
-              <input class="input mono" type="number" min="256" max="2048" step="16" value="${f.width}" data-bind="width" data-type="int" />
-              <input class="input mono" type="number" min="256" max="2048" step="16" value="${f.height}" data-bind="height" data-type="int" />
-            </div>
-            <div class="field-hint">自动向下对齐 16 倍数。</div>
           </div>
-        </div>
 
-        <div class="param-group">
-          <div class="group-title">生成参数</div>
-          ${renderSliderField("采样步数", "num_inference_steps", f.num_inference_steps, 1, 50, 1, "int", "蒸馏版推荐 16 步。")}
           <div class="field">
             <span class="field-label">生成张数</span>
             <div class="chip-group">
               ${[1, 2, 3, 4].map((n) => `<button type="button" class="chip-btn mono ${f.num_images === n ? "active" : ""}" data-chip-bind="num_images:${n}" data-chip-type="int">${n} 张</button>`).join("")}
             </div>
           </div>
+
           <div class="field">
             <span class="field-label">输出格式</span>
             <div class="chip-group">
@@ -924,26 +931,33 @@
           </div>
         </div>
 
-        <div class="param-group">
-          <div class="field-head">
-            <span class="group-title">参考图列表 (${f.refs.length}/10)</span>
-            <button type="button" class="btn sm tonal" data-action="flux-add-ref" ${f.refs.length >= 10 ? "disabled" : ""}>+ 添加 URL</button>
-          </div>
-          <div class="list-stack">${refsHtml || `<div class="field-hint">也可在左下角直接拖入或选择多张本地参考图。</div>`}</div>
-        </div>
-
         <details class="adv-group">
-          <summary><span>高级设置</span>${chevronSvg()}</summary>
+          <summary><span>次要参数（已设推荐默认值）</span>${advToggleLabel()}</summary>
           <div class="adv-body">
+            <div class="field">
+              <span class="field-label">自定义宽高（16 倍数）</span>
+              <div class="grid-2">
+                <input class="input mono" type="number" min="256" max="2048" step="16" value="${f.width}" data-bind="width" data-type="int" />
+                <input class="input mono" type="number" min="256" max="2048" step="16" value="${f.height}" data-bind="height" data-type="int" />
+              </div>
+            </div>
+            ${renderSliderField("采样步数（默认 16）", "num_inference_steps", f.num_inference_steps, 1, 50, 1, "int")}
+            ${renderSliderField("编码质量 quality", "output_quality", f.output_quality, 1, 100, 1, "int")}
             <div class="field">
               <span class="field-label">随机种子 seed</span>
               <input class="input mono" type="number" min="0" placeholder="留空自动随机" value="${esc(f.seed)}" data-bind="seed" data-type="opt-int" />
             </div>
-            ${renderSliderField("编码质量 quality", "output_quality", f.output_quality, 1, 100, 1, "int")}
-            ${renderM3Switch("同步等待返回 sync", "关闭走异步排队，开启直接阻塞返回", "sync", f.sync)}
+            ${renderM3Switch("同步等待返回 sync", "默认关闭走异步队列，开启直接阻塞返回", "sync", f.sync)}
             <div class="field">
               <div class="field-head">
-                <span class="field-label">布局框 layout_boxes</span>
+                <span class="field-label">参考图 URL / Base64 (${f.refs.length}/10)</span>
+                <button type="button" class="btn sm tonal" data-action="flux-add-ref" ${f.refs.length >= 10 ? "disabled" : ""}>+ 添加 URL</button>
+              </div>
+              <div class="list-stack">${refsHtml || `<div class="field-hint">本地图片可直接在左下角点“上传参考图”或拖入。</div>`}</div>
+            </div>
+            <div class="field">
+              <div class="field-head">
+                <span class="field-label">空间布局框 layout_boxes</span>
                 <button type="button" class="btn sm tonal" data-action="flux-add-box">+ 区域</button>
               </div>
               <div class="field-hint">0~1000 归一化坐标 [y1, x1, y2, x2]。</div>
@@ -965,7 +979,7 @@
 
       return `
         <div class="param-group">
-          <div class="group-title">语种方向</div>
+          <div class="group-title">主要参数</div>
           <div class="field">
             <span class="field-label">源语言</span>
             <select class="select" data-bind="source_lang">
@@ -977,26 +991,25 @@
             <span class="field-label">目标语言</span>
             <select class="select" data-bind="target_lang">${renderSelectOptions(HY_MT3_LANGS, f.target_lang)}</select>
           </div>
-        </div>
-
-        <div class="param-group">
-          <div class="field-head">
-            <span class="group-title">术语干预 glossary</span>
-            <button type="button" class="btn sm tonal" data-action="mt-add-gloss">+ 词条</button>
-          </div>
-          <div class="list-stack">${glossaryHtml || `<div class="field-hint">可锁定专有名词的固定译法。</div>`}</div>
           <div class="field">
-            <span class="field-label">背景上下文 context</span>
-            <textarea class="textarea" rows="2" placeholder="可选背景设定或前文参考" data-bind="context">${esc(f.context)}</textarea>
+            <div class="field-head">
+              <span class="field-label">术语表锁定（选填）</span>
+              <button type="button" class="btn sm tonal" data-action="mt-add-gloss">+ 词条</button>
+            </div>
+            <div class="list-stack">${glossaryHtml || `<div class="field-hint">可固定专有名词的指定译法。</div>`}</div>
           </div>
         </div>
 
         <details class="adv-group">
-          <summary><span>高级解码设置</span>${chevronSvg()}</summary>
+          <summary><span>次要参数（已设推荐默认值）</span>${advToggleLabel()}</summary>
           <div class="adv-body">
-            ${renderSliderField("Temperature", "temperature", f.temperature, 0, 2, 0.05, "float", "设为 0 启用确定性贪婪解码。")}
-            ${renderSliderField("Top P", "top_p", f.top_p, 0.05, 1, 0.05, "float")}
-            ${renderSliderField("重复惩罚", "repetition_penalty", f.repetition_penalty, 1, 2, 0.05, "float")}
+            <div class="field">
+              <span class="field-label">背景上下文 context</span>
+              <textarea class="textarea" rows="2" placeholder="可选背景设定或前文参考" data-bind="context">${esc(f.context)}</textarea>
+            </div>
+            ${renderSliderField("Temperature（默认 0.2）", "temperature", f.temperature, 0, 2, 0.05, "float", "设为 0 启用确定性贪婪解码。")}
+            ${renderSliderField("Top P（默认 0.6）", "top_p", f.top_p, 0.05, 1, 0.05, "float")}
+            ${renderSliderField("重复惩罚（默认 1.05）", "repetition_penalty", f.repetition_penalty, 1, 2, 0.05, "float")}
             <div class="grid-2">
               <div class="field">
                 <span class="field-label">Top K</span>
@@ -1007,7 +1020,7 @@
                 <input class="input mono" type="number" min="16" max="8192" step="64" value="${f.max_new_tokens}" data-bind="max_new_tokens" data-type="int" />
               </div>
             </div>
-            ${renderM3Switch("同步返回 sync", "", "sync", f.sync)}
+            ${renderM3Switch("同步返回 sync", "默认开启，大批量翻译可关闭走异步", "sync", f.sync)}
           </div>
         </details>
       `;
@@ -1016,9 +1029,9 @@
     if (modelId === "qwen3_asr") {
       return `
         <div class="param-group">
-          <div class="group-title">识别配置</div>
+          <div class="group-title">主要参数</div>
           <div class="field">
-            <span class="field-label">语言与中文方言</span>
+            <span class="field-label">识别语言 / 中文方言</span>
             <select class="select" data-bind="language">
               <option value="auto" ${f.language === "auto" ? "selected" : ""}>自动检测 (auto)</option>
               <optgroup label="30 种核心语言">${renderSelectOptions(QWEN3_ASR_CORE_LANGS, f.language)}</optgroup>
@@ -1031,21 +1044,21 @@
               ${["json", "text", "srt", "vtt"].map((fmt) => `<button type="button" class="chip-btn mono ${f.response_format === fmt ? "active" : ""}" data-chip-bind="response_format:${fmt}">${fmt.toUpperCase()}</button>`).join("")}
             </div>
           </div>
-          ${renderM3Switch("输出逐词时间戳", "选择 SRT / VTT 时自动开启时间轴对齐", "with_timestamps", f.with_timestamps)}
+          ${renderM3Switch("输出逐词时间戳", "选择 SRT / VTT 时自动开启对齐", "with_timestamps", f.with_timestamps)}
         </div>
 
         <details class="adv-group">
-          <summary><span>高级设置</span>${chevronSvg()}</summary>
+          <summary><span>次要参数（已设推荐默认值）</span>${advToggleLabel()}</summary>
           <div class="adv-body">
             <div class="field">
-              <span class="field-label">最大解码 Token</span>
+              <span class="field-label">最大解码 Token（默认 1024）</span>
               <input class="input mono" type="number" min="64" max="8192" step="64" value="${f.max_new_tokens}" data-bind="max_new_tokens" data-type="int" />
             </div>
             <div class="field">
-              <span class="field-label">推理微批大小</span>
+              <span class="field-label">推理微批大小（默认 32）</span>
               <input class="input mono" type="number" min="1" max="128" value="${f.max_inference_batch_size}" data-bind="max_inference_batch_size" data-type="int" />
             </div>
-            ${renderM3Switch("同步返回 sync", "", "sync", f.sync)}
+            ${renderM3Switch("同步返回 sync", "默认开启，长音频可关闭走异步", "sync", f.sync)}
           </div>
         </details>
       `;
@@ -1054,7 +1067,7 @@
     if (modelId === "qwen3_aligner") {
       return `
         <div class="param-group">
-          <div class="group-title">对齐配置</div>
+          <div class="group-title">主要参数</div>
           <div class="field">
             <span class="field-label">对齐语言（官方 11 语种）</span>
             <select class="select" data-bind="language">${renderSelectOptions(QWEN3_ALIGNER_LANGS, f.language)}</select>
@@ -1075,9 +1088,9 @@
         </div>
 
         <details class="adv-group">
-          <summary><span>高级设置</span>${chevronSvg()}</summary>
+          <summary><span>次要参数（已设推荐默认值）</span>${advToggleLabel()}</summary>
           <div class="adv-body">
-            ${renderM3Switch("同步返回 sync", "", "sync", f.sync)}
+            ${renderM3Switch("同步返回 sync", "默认开启，长音频可关闭走异步", "sync", f.sync)}
           </div>
         </details>
       `;
@@ -1086,40 +1099,40 @@
     const lossy = f.output_format === "mp3" || f.output_format === "m4a";
     return `
       <div class="param-group">
-        <div class="group-title">输出格式与轨道</div>
+        <div class="group-title">主要参数</div>
         <div class="field">
-          <span class="field-label">音频格式</span>
+          <span class="field-label">输出音频格式</span>
           <div class="chip-group">
             ${["wav", "flac", "mp3", "m4a"].map((fmt) => `<button type="button" class="chip-btn mono ${f.output_format === fmt ? "active" : ""}" data-chip-bind="output_format:${fmt}">${fmt.toUpperCase()}</button>`).join("")}
           </div>
         </div>
         <div class="field">
-          <span class="field-label">导出轨道</span>
+          <span class="field-label">导出音轨</span>
           <div class="chip-group">
             <button type="button" class="chip-btn ${f.output_single_stem === "" ? "active" : ""}" data-chip-bind="output_single_stem:">双轨全出</button>
             <button type="button" class="chip-btn ${f.output_single_stem === "Vocals" ? "active" : ""}" data-chip-bind="output_single_stem:Vocals">仅人声</button>
             <button type="button" class="chip-btn ${f.output_single_stem === "Instrumental" ? "active" : ""}" data-chip-bind="output_single_stem:Instrumental">仅伴奏</button>
           </div>
         </div>
-        <div class="grid-2">
-          <div class="field">
-            <span class="field-label">采样率 Hz</span>
-            <input class="input mono" type="number" min="8000" max="192000" step="100" value="${f.sample_rate}" data-bind="sample_rate" data-type="int" />
-          </div>
-          <div class="field">
-            <span class="field-label">比特率</span>
-            <select class="select mono" data-bind="bitrate" ${lossy ? "" : "disabled"}>${renderSelectOptions(["128k", "192k", "256k", "320k"], f.bitrate)}</select>
-          </div>
-        </div>
-        ${renderM3Switch("同步返回 sync", "长音频建议关闭，走异步任务防超时", "sync", f.sync)}
       </div>
 
       <details class="adv-group">
-        <summary><span>高级音质与 MDXC 设置</span>${chevronSvg()}</summary>
+        <summary><span>次要参数（已设推荐默认值）</span>${advToggleLabel()}</summary>
         <div class="adv-body">
-          ${renderSliderField("峰值归一化", "normalization_threshold", f.normalization_threshold, 0.1, 1, 0.05, "float")}
-          ${renderSliderField("低音量放大", "amplification_threshold", f.amplification_threshold, 0, 1, 0.05, "float")}
-          ${renderSliderField("切片重叠 overlap", "overlap", f.overlap, 2, 50, 1, "int", "越大分离越细腻，耗时同步增加。")}
+          <div class="grid-2">
+            <div class="field">
+              <span class="field-label">采样率 Hz</span>
+              <input class="input mono" type="number" min="8000" max="192000" step="100" value="${f.sample_rate}" data-bind="sample_rate" data-type="int" />
+            </div>
+            <div class="field">
+              <span class="field-label">比特率</span>
+              <select class="select mono" data-bind="bitrate" ${lossy ? "" : "disabled"}>${renderSelectOptions(["128k", "192k", "256k", "320k"], f.bitrate)}</select>
+            </div>
+          </div>
+          ${renderM3Switch("同步返回 sync", "默认关闭走异步队列防超时", "sync", f.sync)}
+          ${renderSliderField("峰值归一化（默认 0.9）", "normalization_threshold", f.normalization_threshold, 0.1, 1, 0.05, "float")}
+          ${renderSliderField("低音量放大（默认 0）", "amplification_threshold", f.amplification_threshold, 0, 1, 0.05, "float")}
+          ${renderSliderField("切片重叠 overlap（默认 8）", "overlap", f.overlap, 2, 50, 1, "int", "越大分离越细腻，耗时同步增加。")}
           ${renderSliderField("临时移调 pitch_shift", "pitch_shift", f.pitch_shift, -12, 12, 1, "int", "单位：半音（-12 ~ +12）。")}
           <div class="grid-2">
             <div class="field">
@@ -1481,7 +1494,11 @@
     scope.querySelectorAll("[data-action]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const act = btn.dataset.action;
-        if (act === "h3-len-mode") { f.lengthMode = btn.dataset.val; renderModelWorkspace(modelId); }
+        if (act === "h3-dur-preset") {
+          f.lengthMode = "duration";
+          f.duration_sec = parseFloat(btn.dataset.val);
+          renderModelWorkspace(modelId);
+        } else if (act === "h3-len-mode") { f.lengthMode = btn.dataset.val; renderModelWorkspace(modelId); }
         else if (act === "flux-add-ref" && f.refs.length < 10) { f.refs.push({ mode: "url", url: "", base64: "", file: null, previewUrl: "" }); renderModelWorkspace(modelId); }
         else if (act === "flux-add-box") { f.layout_boxes.push({ id: `obj_${f.layout_boxes.length + 1}`, bboxStr: "200,200,800,800", desc: "" }); renderModelWorkspace(modelId); }
         else if (act === "mt-mode") { f.batchMode = btn.dataset.val === "batch"; renderModelWorkspace(modelId); }
@@ -1549,7 +1566,7 @@
         ? align17k5(f.frame_length)
         : align17k5(Number(f.duration_sec || 5) * Number(f.fps || 24));
       const fp = $("h3FramePreview");
-      if (fp) fp.textContent = `实际对齐：${effFrames} 帧（17k+5 网格，${f.fps} fps）`;
+      if (fp) fp.textContent = `${f.duration_sec}s · ${effFrames} 帧`;
     } else if (modelId === "flux3_klein") {
       const sz = $("fluxSizeUnit");
       if (sz) sz.textContent = `${align16(f.width)} × ${align16(f.height)}`;
@@ -1947,7 +1964,7 @@
       `;
     }
 
-    root.innerHTML = `<div class="result-surface">${html}<details class="adv-group"><summary><span>完整响应 JSON</span>${chevronSvg()}</summary><pre class="code-pre" style="max-height:260px">${esc(JSON.stringify(d, null, 2))}</pre></details></div>`;
+    root.innerHTML = `<div class="result-surface">${html}<details class="adv-group"><summary><span>完整响应 JSON</span>${advToggleLabel()}</summary><pre class="code-pre" style="max-height:260px">${esc(JSON.stringify(d, null, 2))}</pre></details></div>`;
 
     root.querySelectorAll("[data-pipe-h3]").forEach((btn) => {
       btn.addEventListener("click", () => {
