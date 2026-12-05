@@ -223,7 +223,7 @@
     $("apiKeyInput").value = appState.apiKey;
   }
 
-  /* ================= 极简窄侧边栏（仅图标 + 模型名） ================= */
+  /* ================= 常驻大图标垂直侧边栏（图标在上、文字在下） ================= */
   function renderSidebarModels() {
     const container = $("sidebarModels");
     container.innerHTML = MODEL_ORDER.map((id) => {
@@ -236,13 +236,11 @@
       const activeClass = appState.route === id ? "active" : "";
       return `
         <button type="button" class="nav-item ${activeClass}" data-route="${id}" data-theme="${spec.theme}" title="${esc(spec.shortName)} · ${esc(spec.tag)}">
-          <span class="nav-item-left">
-            <span class="nav-icon-box">
-              ${spec.icon}
-              <span class="nav-status-pip ${pipCls}"></span>
-            </span>
-            <span class="nav-item-title">${esc(spec.shortName)}</span>
+          <span class="nav-icon-box">
+            ${spec.icon}
+            <span class="nav-status-pip ${pipCls}"></span>
           </span>
+          <span class="nav-item-title">${esc(spec.railName || spec.shortName)}</span>
         </button>
       `;
     }).join("");
@@ -254,7 +252,6 @@
 
   function navigate(route) {
     appState.route = route;
-    $("sidebar").classList.remove("open");
 
     document.querySelectorAll(".sidebar .nav-item[data-route]").forEach((el) => {
       el.classList.toggle("active", el.dataset.route === route);
@@ -1950,10 +1947,6 @@
   }
 
   function bindGlobalEvents() {
-    $("btnMobileMenu").addEventListener("click", () => {
-      $("sidebar").classList.toggle("open");
-    });
-
     $("apiKeyInput").addEventListener("input", (e) => {
       appState.apiKey = e.target.value.trim();
       try { localStorage.setItem(STORAGE_KEY, appState.apiKey); } catch {}
