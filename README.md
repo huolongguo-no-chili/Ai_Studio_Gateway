@@ -15,10 +15,10 @@
 
 ## 系统管理接口
 
-- `GET /api/v1/system/health`：GPU 型号、显存实时使用率、当前驻留模型、队列长度
-- `GET /api/v1/system/models`：6 个模型的元数据、磁盘落盘状态与显存驻留状态
-- `POST /api/v1/system/vram/unload`：手动卸载指定或全部驻留模型
-- `POST /api/v1/system/vram/preload`：手动预热加载指定模型
+- `GET /api/v1/system/health`：GPU 显存、系统内存（RAM）实时占用、驻留模型与队列状态
+- `GET /api/v1/system/models`：6 个模型的元数据、磁盘落盘状态及显存 / 系统内存驻留状态
+- `POST /api/v1/system/vram/preload` / `POST /api/v1/system/vram/unload`：手动加载或卸载 GPU 显存驻留模型
+- `POST /api/v1/system/ram/preload` / `POST /api/v1/system/ram/unload`：手动将模型入驻系统内存（0 显存占用）或彻底释放系统内存并归还 OS
 - `GET /api/v1/tasks` / `GET /api/v1/tasks/{task_id}` / `DELETE /api/v1/tasks/{task_id}`：统一异步任务列表、查询与清理
 - `GET /api/v1/files/{filename}`：产物下载（支持 `X-API-Key`、`Authorization: Bearer`、`?api_key=` 与 HTTP Range）
 

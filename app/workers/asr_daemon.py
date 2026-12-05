@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+import ctypes
 import dataclasses
 import gc
 import json
+import platform
 import sys
 import traceback
 from typing import Any, Dict, List, Optional
@@ -36,6 +38,33 @@ def _free_cuda() -> None:
         torch.cuda.empty_cache()
         if hasattr(torch.cuda, "ipc_collect"):
             torch.cuda.ipc_collect()
+    if platform.system() == "Linux":
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+
+
+def _move_wrapper_device(wrapper: Any, target_dev: str) -> bool:
+    """尝试原地迁移 Qwen3ASRModel / Qwen3ForcedAligner 内部 torch 模型设备。"""
+    moved = False
+    for attr in ("model", "forced_aligner"):
+        sub = getattr(wrapper, attr, None)
+        if sub is None:
+            continue
+        inner = getattr(sub, "model", sub)
+        if hasattr(inner, "to"):
+            try:
+                inner.to(target_dev)
+                moved = True
+            except Exception:
+                return False
+    if hasattr(wrapper, "device"):
+        try:
+            wrapper.device = torch.device(target_dev)
+        except Exception:
+            pass
+    return moved
 
 
 def _normalize_timestamps(raw: Any) -> List[Dict[str, Any]]:
@@ -113,26 +142,32 @@ class DaemonState:
     def __init__(self) -> None:
         self.asr_model: Any = None
         self.asr_config: Optional[Dict[str, Any]] = None
+        self.asr_device: Optional[str] = None
         self.aligner_model: Any = None
         self.aligner_dir: Optional[str] = None
+        self.aligner_device: Optional[str] = None
 
     def unload_asr(self) -> None:
         if self.asr_model is not None:
             self.asr_model = None
             self.asr_config = None
+            self.asr_device = None
             _free_cuda()
 
     def unload_aligner(self) -> None:
         if self.aligner_model is not None:
             self.aligner_model = None
             self.aligner_dir = None
+            self.aligner_device = None
             _free_cuda()
 
     def unload_all(self) -> None:
         self.asr_model = None
         self.asr_config = None
+        self.asr_device = None
         self.aligner_model = None
         self.aligner_dir = None
+        self.aligner_device = None
         _free_cuda()
 
     def ensure_asr(
@@ -142,9 +177,12 @@ class DaemonState:
         with_timestamps: bool,
         max_new_tokens: int,
         max_inference_batch_size: int,
+        target_device: Optional[str] = None,
     ) -> Any:
-        # 切换到 ASR 前先释放独立 Aligner，保持显存干净
-        self.unload_aligner()
+        desired_dev = target_device or ("cuda:0" if torch.cuda.is_available() else "cpu")
+        # 仅加载进 GPU 显存时才清掉在 GPU 上的独立 Aligner（保留已在 CPU RAM 中的 Aligner）
+        if desired_dev.startswith("cuda") and self.aligner_device != "cpu":
+            self.unload_aligner()
 
         desired = {
             "asr_dir": asr_dir,
@@ -154,7 +192,6 @@ class DaemonState:
             "max_inference_batch_size": int(max_inference_batch_size),
         }
 
-        # 如果已加载带 aligner 的 ASR 且请求不需要时间戳，可直接热复用避免重载
         if self.asr_model is not None and self.asr_config is not None:
             same_dir = self.asr_config["asr_dir"] == desired["asr_dir"]
             aligner_ok = (not desired["with_timestamps"]) or bool(
@@ -166,16 +203,21 @@ class DaemonState:
                 == desired["max_inference_batch_size"]
             )
             if same_dir and aligner_ok and tokens_ok:
-                return self.asr_model
+                if self.asr_device == desired_dev:
+                    return self.asr_model
+                if _move_wrapper_device(self.asr_model, desired_dev):
+                    self.asr_device = desired_dev
+                    if desired_dev == "cpu":
+                        _free_cuda()
+                    return self.asr_model
 
         self.unload_asr()
         from qwen_asr import Qwen3ASRModel
 
-        device_map = "cuda:0" if torch.cuda.is_available() else "cpu"
         dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
         kwargs: Dict[str, Any] = {
             "dtype": dtype,
-            "device_map": device_map,
+            "device_map": desired_dev,
             "max_new_tokens": int(max_new_tokens),
             "max_inference_batch_size": int(max_inference_batch_size),
         }
@@ -183,29 +225,39 @@ class DaemonState:
             kwargs["forced_aligner"] = aligner_dir
             kwargs["forced_aligner_kwargs"] = {
                 "dtype": dtype,
-                "device_map": device_map,
+                "device_map": desired_dev,
             }
         self.asr_model = Qwen3ASRModel.from_pretrained(asr_dir, **kwargs)
         self.asr_config = desired
+        self.asr_device = desired_dev
         return self.asr_model
 
-    def ensure_aligner(self, aligner_dir: str) -> Any:
-        # 切换到独立 Aligner 前先释放 ASR，严格不加载 ASR 权重
-        self.unload_asr()
+    def ensure_aligner(
+        self, aligner_dir: str, target_device: Optional[str] = None
+    ) -> Any:
+        desired_dev = target_device or ("cuda:0" if torch.cuda.is_available() else "cpu")
+        if desired_dev.startswith("cuda") and self.asr_device != "cpu":
+            self.unload_asr()
         if self.aligner_model is not None and self.aligner_dir == aligner_dir:
-            return self.aligner_model
+            if self.aligner_device == desired_dev:
+                return self.aligner_model
+            if _move_wrapper_device(self.aligner_model, desired_dev):
+                self.aligner_device = desired_dev
+                if desired_dev == "cpu":
+                    _free_cuda()
+                return self.aligner_model
 
         self.unload_aligner()
         from qwen_asr import Qwen3ForcedAligner
 
-        device_map = "cuda:0" if torch.cuda.is_available() else "cpu"
         dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
         self.aligner_model = Qwen3ForcedAligner.from_pretrained(
             aligner_dir,
             dtype=dtype,
-            device_map=device_map,
+            device_map=desired_dev,
         )
         self.aligner_dir = aligner_dir
+        self.aligner_device = desired_dev
         return self.aligner_model
 
 
@@ -263,12 +315,28 @@ def main() -> None:
                     with_timestamps=bool(req.get("with_timestamps", False)),
                     max_new_tokens=int(req.get("max_new_tokens", 1024)),
                     max_inference_batch_size=int(req.get("max_inference_batch_size", 32)),
+                    target_device=req.get("target_device"),
                 )
-                _send({"ok": True, "data": {"loaded": "qwen3_asr"}})
+                _send({"ok": True, "data": {"loaded": "qwen3_asr", "device": state.asr_device}})
+
+            elif cmd == "preload_asr_ram":
+                state.ensure_asr(
+                    asr_dir=req["asr_dir"],
+                    aligner_dir=req["aligner_dir"],
+                    with_timestamps=bool(req.get("with_timestamps", False)),
+                    max_new_tokens=int(req.get("max_new_tokens", 1024)),
+                    max_inference_batch_size=int(req.get("max_inference_batch_size", 32)),
+                    target_device="cpu",
+                )
+                _send({"ok": True, "data": {"loaded_ram": "qwen3_asr", "device": "cpu"}})
 
             elif cmd == "preload_aligner":
-                state.ensure_aligner(req["aligner_dir"])
-                _send({"ok": True, "data": {"loaded": "qwen3_aligner"}})
+                state.ensure_aligner(req["aligner_dir"], target_device=req.get("target_device"))
+                _send({"ok": True, "data": {"loaded": "qwen3_aligner", "device": state.aligner_device}})
+
+            elif cmd == "preload_aligner_ram":
+                state.ensure_aligner(req["aligner_dir"], target_device="cpu")
+                _send({"ok": True, "data": {"loaded_ram": "qwen3_aligner", "device": "cpu"}})
 
             elif cmd == "transcribe":
                 with_ts = bool(req.get("with_timestamps", False))

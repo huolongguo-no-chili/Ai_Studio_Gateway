@@ -1,4 +1,4 @@
-"""系统级通用 Schema 定义。"""
+"""系统级通用 Schema 定义（含 GPU 显存与系统内存双层控制）。"""
 
 from __future__ import annotations
 
@@ -28,12 +28,28 @@ class ErrorResponse(BaseModel):
 
 class VramUnloadRequest(BaseModel):
     model: Optional[ModelIdLiteral] = Field(
-        default=None, description="指定卸载的模型 ID，留空则释放全部显存"
+        default=None, description="指定卸载显存的模型 ID，留空则释放全部 GPU 显存"
+    )
+    keep_in_ram: Optional[bool] = Field(
+        default=None,
+        description="卸载显存后是否保留在系统内存（None 时自动遵循该模型是否已手动入驻 RAM）",
     )
 
 
 class VramPreloadRequest(BaseModel):
-    model: ModelIdLiteral = Field(..., description="需要预热加载到显存的模型 ID")
+    model: ModelIdLiteral = Field(..., description="需要预热加载到 GPU 显存的模型 ID")
+
+
+class RamPreloadRequest(BaseModel):
+    model: ModelIdLiteral = Field(
+        ..., description="需要加载（或从显存撤回）至系统内存（CPU RAM）常驻的模型 ID"
+    )
+
+
+class RamUnloadRequest(BaseModel):
+    model: Optional[ModelIdLiteral] = Field(
+        default=None, description="指定卸载系统内存的模型 ID，留空则清空全部常驻 RAM 模型并压缩系统堆"
+    )
 
 
 class SystemHealthResponse(BaseModel):
@@ -46,8 +62,13 @@ class SystemHealthResponse(BaseModel):
     vram_free_gb: float
     vram_total_gb: float
     vram_utilization_pct: float
+    ram_used_gb: float
+    ram_free_gb: float
+    ram_total_gb: float
+    ram_utilization_pct: float
     resident_model: Optional[str] = None
     resident_since: Optional[float] = None
+    ram_models: List[str] = Field(default_factory=list)
     busy: bool = False
     active_model: Optional[str] = None
     queue_length: int
@@ -63,15 +84,19 @@ class ModelStatusItem(BaseModel):
     endpoint: str
     default_async: bool
     vram_hint_gb: float
+    ram_hint_gb: float
     isolated_venv: bool
     disk_ready: bool
     resident: bool
+    in_vram: bool
+    in_ram: bool
     model_dir: str
     missing_files: List[str] = Field(default_factory=list)
 
 
 class ModelsListResponse(BaseModel):
     resident_model: Optional[str] = None
+    ram_models: List[str] = Field(default_factory=list)
     models: List[ModelStatusItem]
 
 

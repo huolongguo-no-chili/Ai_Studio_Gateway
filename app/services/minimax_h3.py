@@ -17,7 +17,7 @@ from PIL import Image
 from app.auth import build_file_url
 from app.config import settings
 from app.core.media import cleanup_temp_files, resolve_media_source
-from app.core.vram_manager import vram_manager
+from app.core.vram_manager import free_ram_memory, vram_manager
 from app.errors import GatewayError
 from app.schemas.minimax_h3 import MiniMaxH3Request
 
@@ -33,6 +33,8 @@ class MiniMaxH3Service:
             model_id="minimax_h3",
             loader=self.preload,
             unloader=self.unload,
+            ram_loader=self.load_to_ram,
+            ram_unloader=self.unload_ram,
         )
 
     def _is_comfy_alive(self) -> bool:
@@ -122,7 +124,7 @@ class MiniMaxH3Service:
         self.ensure_comfy_running()
 
     def unload(self) -> None:
-        """通知 ComfyUI 释放全部已加载模型与 GPU 缓存。"""
+        """通知 ComfyUI 释放全部已加载 GPU 模型与显存缓存（保留 ComfyUI 引擎进程待命）。"""
         if not self._is_comfy_alive():
             return
         try:
@@ -133,6 +135,29 @@ class MiniMaxH3Service:
             )
         except requests.RequestException as exc:
             logger.warning("调用 ComfyUI /free 失败: %s", exc)
+
+    def load_to_ram(self) -> None:
+        """确保 ComfyUI 引擎在后台常驻且释放 GPU 显存（仅保留内存与进程热态）。"""
+        self.preload()
+        self.unload()
+        logger.info("MiniMax-H3 ComfyUI 引擎已入驻系统内存待命（0 显存占用）")
+
+    def unload_ram(self) -> None:
+        """释放 ComfyUI 显存并终止无头 ComfyUI 进程，100% 归还系统内存 (RAM)。"""
+        self.unload()
+        proc = self._comfy_proc
+        self._comfy_proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=8)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            logger.info("无头 ComfyUI 进程已终止，系统内存已彻底归还")
+        free_ram_memory()
 
     def _get_node_inputs(self, node_name: str) -> Dict[str, Any]:
         """动态查询 ComfyUI 节点 Schema，兼容不同版本节点的可选输入。"""

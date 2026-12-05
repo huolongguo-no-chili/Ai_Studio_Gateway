@@ -333,7 +333,7 @@ a {
 .vendor-logo.lg { width: 32px; height: 32px; }
 .vendor-logo.xl { width: 42px; height: 42px; }
 
-/* 仅驻留显存时优雅显示绿点，绝不显示杂乱红点 */
+/* 仅在驻留显存(绿)或常驻内存(蓝)时低调显示，无杂乱红点 */
 .nav-resident-dot {
   position: absolute;
   top: 4px;
@@ -343,6 +343,9 @@ a {
   border-radius: 50%;
   background: #1e8e3e;
   box-shadow: 0 0 0 2px var(--bg-surface);
+}
+.nav-resident-dot.ram-only {
+  background: var(--accent);
 }
 
 .nav-item-title {
@@ -588,6 +591,9 @@ a {
   border-radius: var(--radius-pill);
   transition: width 0.25s ease;
 }
+.stat-bar-fill.ram {
+  background: #5c7cfa;
+}
 
 .models-grid {
   display: grid;
@@ -661,10 +667,83 @@ a {
 
 .model-card-foot {
   display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.model-card-meta-row {
+  display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding-top: 4px;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.model-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* 显存 & 系统内存分开独立控制按钮组 */
+.res-ctrl-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.res-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--bg-page);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+.res-btn:hover:not(:disabled) {
+  background: var(--bg-surface);
+  border-color: #c2d7f8;
+  color: var(--text-primary);
+}
+.res-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.res-btn.active-vram {
+  background: var(--ok-bg);
+  border-color: #b7dfc4;
+  color: var(--ok);
+  font-weight: 600;
+}
+.res-btn.active-vram:hover:not(:disabled) {
+  background: var(--err-bg);
+  border-color: #f4c7c3;
+  color: var(--err);
+}
+.res-btn.active-ram {
+  background: var(--accent-soft-2);
+  border-color: #bdd6fb;
+  color: var(--accent);
+  font-weight: 600;
+}
+.res-btn.active-ram:hover:not(:disabled) {
+  background: var(--err-bg);
+  border-color: #f4c7c3;
+  color: var(--err);
 }
 
 /* ================= Google AI Studio 模型工作台 ================= */

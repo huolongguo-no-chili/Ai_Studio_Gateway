@@ -75,30 +75,32 @@
           <div class="hero-head">
             <div>
               <h1 class="gemini-title">AI Studio 模型网关</h1>
-              <p class="hero-sub">6 套云端多模态模型独立调度，单卡显存自动互斥热驻留</p>
+              <p class="hero-sub">6 套云端多模态模型独立调度，支持 GPU 显存与系统内存分开驻留和一键卸载</p>
             </div>
             <div class="row-inline">
               <button type="button" class="btn sm tonal" id="btnRefreshOverview">刷新状态</button>
-              <button type="button" class="btn sm" id="btnUnloadOverview">释放显存</button>
+              <button type="button" class="btn sm" id="btnUnloadOverview" title="释放全部 GPU 显存占用">清空显存</button>
+              <button type="button" class="btn sm" id="btnUnloadRamOverview" title="清空全部常驻系统内存并归还操作系统">清空内存</button>
             </div>
           </div>
 
           <div class="stats-grid">
             <div class="stat-card">
-              <div class="stat-label">算力设备</div>
-              <div class="stat-value" id="ovGpu">--</div>
-              <div class="stat-sub" id="ovLatency">-- ms</div>
-            </div>
-            <div class="stat-card">
-              <div class="stat-label">显存占用</div>
+              <div class="stat-label">GPU 显存 (VRAM)</div>
               <div class="stat-value" id="ovVram">--</div>
               <div class="stat-bar"><div class="stat-bar-fill" id="ovVramBar"></div></div>
-              <div class="stat-sub" id="ovVramPct">--</div>
+              <div class="stat-sub" id="ovVramSub">--</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">系统内存 (RAM)</div>
+              <div class="stat-value" id="ovRam">--</div>
+              <div class="stat-bar"><div class="stat-bar-fill ram" id="ovRamBar"></div></div>
+              <div class="stat-sub" id="ovRamSub">--</div>
             </div>
             <div class="stat-card">
               <div class="stat-label">当前显存驻留</div>
               <div class="stat-value" id="ovResident">空闲</div>
-              <div class="stat-sub" id="ovBusy">随时响应</div>
+              <div class="stat-sub" id="ovBusy">--</div>
             </div>
             <div class="stat-card">
               <div class="stat-label">任务队列</div>
@@ -119,13 +121,14 @@
             <div style="min-width:0">
               <div class="row-inline">
                 <span class="ws-name" id="wsTitle">--</span>
-                <span class="badge" id="wsStatusBadge">--</span>
+                <span id="wsStatusBadges" class="row-inline"></span>
               </div>
               <div class="ws-summary" id="wsDesc">--</div>
             </div>
           </div>
 
           <div class="ws-topbar-actions">
+            <div class="res-ctrl-group" id="wsResourceControls"></div>
             <div class="ws-mode-switch">
               <button type="button" class="mode-tab active" data-out-tab="result">工作台</button>
               <button type="button" class="mode-tab" data-out-tab="api">API 文档</button>

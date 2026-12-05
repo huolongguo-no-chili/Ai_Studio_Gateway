@@ -376,13 +376,19 @@
     container.innerHTML = MODEL_ORDER.map((id) => {
       const spec = MODELS[id];
       const meta = appState.modelsMeta[id];
-      const isResident = Boolean(meta && meta.resident);
+      const inVram = Boolean(meta && (meta.in_vram || meta.resident));
+      const inRam = Boolean(meta && meta.in_ram);
       const activeClass = appState.route === id ? "active" : "";
+      const dotHtml = inVram
+        ? `<span class="nav-resident-dot" title="驻留 GPU 显存"></span>`
+        : inRam
+        ? `<span class="nav-resident-dot ram-only" title="常驻系统内存"></span>`
+        : "";
       return `
         <button type="button" class="nav-item ${activeClass}" data-route="${id}" title="${esc(spec.shortName)} · ${esc(spec.vendor)}">
           <span class="nav-pill-icon">
             <img class="vendor-logo" src="${esc(spec.logo)}" alt="${esc(spec.shortName)}" />
-            ${isResident ? `<span class="nav-resident-dot" title="当前驻留显存"></span>` : ""}
+            ${dotHtml}
           </span>
           <span class="nav-item-title">${esc(spec.railName)}</span>
         </button>
@@ -447,17 +453,23 @@
     $("appVersion").textContent = `v${h.version || "3.0"}`;
     $("healthDot").className = h.busy ? "dot warn" : "dot ok";
 
-    const total = Number(h.vram_total_gb || 0);
-    const used = Number(h.vram_used_gb || 0);
+    const vTotal = Number(h.vram_total_gb || 0);
+    const vUsed = Number(h.vram_used_gb || 0);
+    const rTotal = Number(h.ram_total_gb || 0);
+    const rUsed = Number(h.ram_used_gb || 0);
     const resName = h.resident_model && MODELS[h.resident_model]
       ? MODELS[h.resident_model].railName
       : "";
 
-    if (h.cuda_available && total > 0) {
+    const ramChunk = rTotal > 0
+      ? ` <span class="status-sep">·</span> 内存 <span class="mono">${rUsed.toFixed(1)}/${rTotal.toFixed(0)}G</span>`
+      : "";
+
+    if (h.cuda_available && vTotal > 0) {
       const gpuShort = (h.gpu_name || "GPU").replace(/^NVIDIA\s+/i, "");
-      $("topStatusLabel").innerHTML = `${esc(gpuShort)} <span class="status-sep">·</span> <span class="mono">${used.toFixed(1)}/${total.toFixed(0)}G</span>${resName ? ` <span class="status-sep">·</span> <span class="status-resident-tag">${esc(resName)}</span>` : ""}`;
+      $("topStatusLabel").innerHTML = `${esc(gpuShort)} <span class="status-sep">·</span> 显存 <span class="mono">${vUsed.toFixed(1)}/${vTotal.toFixed(0)}G</span>${ramChunk}${resName ? ` <span class="status-sep">·</span> <span class="status-resident-tag">${esc(resName)}</span>` : ""}`;
     } else {
-      $("topStatusLabel").textContent = resName ? `本地模式 · ${resName}` : "服务在线 · 本地模式";
+      $("topStatusLabel").innerHTML = `本地模式${ramChunk}${resName ? ` <span class="status-sep">·</span> <span class="status-resident-tag">${esc(resName)}</span>` : ""}`;
     }
 
     const activeCount = (h.queue_length || 0) + (h.running_tasks || 0);
@@ -466,21 +478,69 @@
     badge.classList.toggle("show", activeCount > 0);
   }
 
+  /* 通用：生成单模型的「显存」与「内存」分开独立控制按钮组 */
+  function buildModelResourceControlsHtml(id, meta) {
+    const inVram = Boolean(meta && (meta.in_vram || meta.resident));
+    const inRam = Boolean(meta && meta.in_ram);
+    const diskReady = Boolean(meta && meta.disk_ready);
+    const vramDisabled = !inVram && !diskReady ? "disabled" : "";
+    const ramDisabled = !inRam && !diskReady ? "disabled" : "";
+
+    const vramBtn = inVram
+      ? `<button type="button" class="res-btn active-vram" data-unload-vram="${id}" title="从 GPU 显存卸载释放">卸载显存</button>`
+      : `<button type="button" class="res-btn" data-preload-vram="${id}" ${vramDisabled} title="${diskReady ? "加载到 GPU 显存热待命（自动卸载旧显存模型）" : "需在 Colab 挂载模型权重后加载"}">加载显存</button>`;
+
+    const ramBtn = inRam
+      ? `<button type="button" class="res-btn active-ram" data-unload-ram="${id}" title="从系统内存彻底卸载并归还操作系统">卸载内存</button>`
+      : `<button type="button" class="res-btn" data-preload-ram="${id}" ${ramDisabled} title="${diskReady ? "入驻（或从显存撤回至）系统内存 RAM，0 显存占用" : "需在 Colab 挂载模型权重后入驻"}">入驻内存</button>`;
+
+    return `${vramBtn}${ramBtn}`;
+  }
+
+  function bindResourceControlEvents(container) {
+    container.querySelectorAll("[data-preload-vram]").forEach((btn) => {
+      btn.addEventListener("click", () => preloadModel(btn.dataset.preloadVram, btn));
+    });
+    container.querySelectorAll("[data-unload-vram]").forEach((btn) => {
+      btn.addEventListener("click", () => unloadVram(btn.dataset.unloadVram, btn));
+    });
+    container.querySelectorAll("[data-preload-ram]").forEach((btn) => {
+      btn.addEventListener("click", () => preloadRamModel(btn.dataset.preloadRam, btn));
+    });
+    container.querySelectorAll("[data-unload-ram]").forEach((btn) => {
+      btn.addEventListener("click", () => unloadRam(btn.dataset.unloadRam, btn));
+    });
+  }
+
   function renderOverview(h, latency) {
     const hasCuda = Boolean(h.cuda_available && Number(h.vram_total_gb || 0) > 0);
-    $("ovGpu").textContent = hasCuda ? h.gpu_name : "本地 CPU 环境";
-    $("ovLatency").textContent = `服务在线 · 响应 ${latency} ms`;
-    const total = Number(h.vram_total_gb || 0);
-    const used = Number(h.vram_used_gb || 0);
-    const pct = Math.min(100, Math.max(0, Number(h.vram_utilization_pct || 0)));
-    $("ovVram").textContent = hasCuda ? `${used.toFixed(2)} / ${total.toFixed(2)} GB` : "无独立显存";
-    $("ovVramPct").textContent = hasCuda ? `已用占比 ${pct.toFixed(1)}%` : "部署至 Colab GPU 后自动启用";
-    $("ovVramBar").style.width = `${pct}%`;
+    const vTotal = Number(h.vram_total_gb || 0);
+    const vUsed = Number(h.vram_used_gb || 0);
+    const vPct = Math.min(100, Math.max(0, Number(h.vram_utilization_pct || 0)));
+    $("ovVram").textContent = hasCuda ? `${vUsed.toFixed(2)} / ${vTotal.toFixed(2)} GB` : "无独立显存";
+    $("ovVramBar").style.width = `${vPct}%`;
+    $("ovVramSub").textContent = hasCuda
+      ? `${h.gpu_name} · 已用 ${vPct.toFixed(1)}%`
+      : `本地 CPU 环境 · 响应 ${latency} ms`;
+
+    const rTotal = Number(h.ram_total_gb || 0);
+    const rUsed = Number(h.ram_used_gb || 0);
+    const rPct = Math.min(100, Math.max(0, Number(h.ram_utilization_pct || 0)));
+    const ramNames = (h.ram_models || [])
+      .map((mid) => (MODELS[mid] ? MODELS[mid].railName : mid))
+      .join("、");
+    $("ovRam").textContent = rTotal > 0 ? `${rUsed.toFixed(2)} / ${rTotal.toFixed(2)} GB` : "--";
+    $("ovRamBar").style.width = `${rPct}%`;
+    $("ovRamSub").textContent = ramNames
+      ? `已用 ${rPct.toFixed(1)}% · 常驻：${ramNames}`
+      : `已用 ${rPct.toFixed(1)}% · 无模型常驻内存`;
 
     $("ovResident").textContent = h.resident_model && MODELS[h.resident_model]
       ? MODELS[h.resident_model].shortName
-      : "空闲待命";
-    $("ovBusy").textContent = h.busy ? `推理中: ${h.active_model || ""}` : "随时可调度";
+      : "显存空闲";
+    $("ovBusy").textContent = h.busy
+      ? `推理中: ${h.active_model || ""}`
+      : `服务在线 · 响应 ${latency} ms`;
     $("ovQueue").textContent = String((h.queue_length || 0) + (h.running_tasks || 0));
     $("ovRunning").textContent = `排队 ${h.queue_length || 0} · 运行 ${h.running_tasks || 0}`;
 
@@ -488,16 +548,18 @@
     grid.innerHTML = MODEL_ORDER.map((id) => {
       const spec = MODELS[id];
       const meta = appState.modelsMeta[id] || {};
-      const statusBadge = meta.resident
-        ? `<span class="badge ok">驻留显存</span>`
-        : meta.disk_ready
-        ? `<span class="badge accent">${esc(spec.tag)}</span>`
-        : `<span class="badge">${esc(spec.tag)}</span>`;
-      const vramBtn = meta.resident
-        ? `<button type="button" class="btn sm ghost" data-unload-model="${id}">卸载</button>`
-        : meta.disk_ready
-        ? `<button type="button" class="btn sm ghost" data-preload-model="${id}">预热</button>`
-        : "";
+      const inVram = Boolean(meta.in_vram || meta.resident);
+      const inRam = Boolean(meta.in_ram);
+      const badges = [];
+      if (inVram) badges.push(`<span class="badge ok">显存驻留</span>`);
+      if (inRam) badges.push(`<span class="badge accent">内存常驻</span>`);
+      if (!badges.length) {
+        badges.push(meta.disk_ready ? `<span class="badge accent">${esc(spec.tag)}</span>` : `<span class="badge">${esc(spec.tag)}</span>`);
+      }
+
+      const vramHint = meta.vram_hint_gb ? `显存 ~${meta.vram_hint_gb}G` : "";
+      const ramHint = meta.ram_hint_gb ? `内存 ~${meta.ram_hint_gb}G` : "";
+      const hintLine = [vramHint, ramHint].filter(Boolean).join(" · ");
 
       return `
         <div class="model-card">
@@ -512,14 +574,17 @@
                   <div class="model-card-vendor">${esc(spec.vendor)}</div>
                 </div>
               </div>
-              ${statusBadge}
+              <div class="row-inline">${badges.join("")}</div>
             </div>
             <p class="model-card-desc" style="margin-top:14px">${esc(spec.summary)}</p>
           </div>
           <div class="model-card-foot">
-            <span class="badge mono">${meta.vram_hint_gb ? `~${meta.vram_hint_gb} GB` : spec.tag}</span>
-            <div class="row-inline">
-              ${vramBtn}
+            <div class="model-card-meta-row">
+              <span class="mono">${esc(hintLine)}</span>
+              <span>${meta.disk_ready ? "权重已就绪" : "待挂载权重"}</span>
+            </div>
+            <div class="model-card-actions">
+              <div class="res-ctrl-group">${buildModelResourceControlsHtml(id, meta)}</div>
               <button type="button" class="btn sm tonal" data-open-model="${id}">打开</button>
             </div>
           </div>
@@ -530,15 +595,12 @@
     grid.querySelectorAll("[data-open-model]").forEach((btn) => {
       btn.addEventListener("click", () => navigate(btn.dataset.openModel, true));
     });
-    grid.querySelectorAll("[data-preload-model]").forEach((btn) => {
-      btn.addEventListener("click", () => preloadModel(btn.dataset.preloadModel, btn));
-    });
-    grid.querySelectorAll("[data-unload-model]").forEach((btn) => {
-      btn.addEventListener("click", () => unloadVram(btn.dataset.unloadModel));
-    });
+    bindResourceControlEvents(grid);
   }
 
-  async function unloadVram(modelId = null) {
+  async function unloadVram(modelId = null, btn = null) {
+    const oldText = btn ? btn.textContent : "";
+    if (btn) { btn.disabled = true; btn.textContent = "卸载中..."; }
     try {
       const resp = await fetch(`${appState.origin}/api/v1/system/vram/unload`, {
         method: "POST",
@@ -546,16 +608,19 @@
         body: JSON.stringify(modelId ? { model: modelId } : {}),
       });
       if (!resp.ok) throw new Error(await parseErrorResponse(resp));
-      toast("GPU 显存已释放", "ok");
+      const label = modelId && MODELS[modelId] ? `${MODELS[modelId].shortName} 显存已卸载` : "全部 GPU 显存已释放";
+      toast(label, "ok");
       await refreshAllStatus();
     } catch (err) {
       toast(err.message, "err");
+      if (btn) { btn.disabled = false; btn.textContent = oldText; }
     }
   }
 
-  async function preloadModel(modelId, btn) {
-    if (btn) btn.disabled = true;
-    toast(`正在预热 ${MODELS[modelId].shortName}...`);
+  async function preloadModel(modelId, btn = null) {
+    const oldText = btn ? btn.textContent : "";
+    if (btn) { btn.disabled = true; btn.textContent = "加载中..."; }
+    toast(`正在加载 ${MODELS[modelId].shortName} 至 GPU 显存...`);
     try {
       const resp = await fetch(`${appState.origin}/api/v1/system/vram/preload`, {
         method: "POST",
@@ -564,11 +629,50 @@
       });
       if (!resp.ok) throw new Error(await parseErrorResponse(resp));
       const data = await resp.json();
-      toast(`${MODELS[modelId].shortName} 就绪 (${data.elapsed_sec}s)`, "ok");
+      toast(`${MODELS[modelId].shortName} 已入驻显存 (${data.elapsed_sec}s)`, "ok");
       await refreshAllStatus();
     } catch (err) {
       toast(err.message, "err");
-      if (btn) btn.disabled = false;
+      if (btn) { btn.disabled = false; btn.textContent = oldText; }
+    }
+  }
+
+  async function preloadRamModel(modelId, btn = null) {
+    const oldText = btn ? btn.textContent : "";
+    if (btn) { btn.disabled = true; btn.textContent = "入驻中..."; }
+    toast(`正在将 ${MODELS[modelId].shortName} 入驻系统内存 (RAM)...`);
+    try {
+      const resp = await fetch(`${appState.origin}/api/v1/system/ram/preload`, {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ model: modelId }),
+      });
+      if (!resp.ok) throw new Error(await parseErrorResponse(resp));
+      const data = await resp.json();
+      toast(`${MODELS[modelId].shortName} 已常驻系统内存 (${data.elapsed_sec}s)，不占显存`, "ok");
+      await refreshAllStatus();
+    } catch (err) {
+      toast(err.message, "err");
+      if (btn) { btn.disabled = false; btn.textContent = oldText; }
+    }
+  }
+
+  async function unloadRam(modelId = null, btn = null) {
+    const oldText = btn ? btn.textContent : "";
+    if (btn) { btn.disabled = true; btn.textContent = "卸载中..."; }
+    try {
+      const resp = await fetch(`${appState.origin}/api/v1/system/ram/unload`, {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify(modelId ? { model: modelId } : {}),
+      });
+      if (!resp.ok) throw new Error(await parseErrorResponse(resp));
+      const label = modelId && MODELS[modelId] ? `${MODELS[modelId].shortName} 系统内存已彻底卸载` : "全部系统内存缓存已释放并归还操作系统";
+      toast(label, "ok");
+      await refreshAllStatus();
+    } catch (err) {
+      toast(err.message, "err");
+      if (btn) { btn.disabled = false; btn.textContent = oldText; }
     }
   }
 
@@ -1435,11 +1539,25 @@
 
   function updateWorkspaceStatusBadge(modelId) {
     const meta = appState.modelsMeta[modelId];
-    const badge = $("wsStatusBadge");
-    if (!meta) { badge.className = "badge"; badge.textContent = "检测中"; return; }
-    if (meta.resident) { badge.className = "badge ok"; badge.textContent = "驻留显存"; }
-    else if (meta.disk_ready) { badge.className = "badge accent"; badge.textContent = "磁盘就绪"; }
-    else { badge.className = "badge"; badge.textContent = "待挂载权重"; }
+    const badgesEl = $("wsStatusBadges");
+    const ctrlEl = $("wsResourceControls");
+    if (badgesEl) {
+      if (!meta) {
+        badgesEl.innerHTML = `<span class="badge">检测中</span>`;
+      } else {
+        const list = [];
+        if (meta.in_vram || meta.resident) list.push(`<span class="badge ok">显存驻留</span>`);
+        if (meta.in_ram) list.push(`<span class="badge accent">内存常驻</span>`);
+        if (!list.length) {
+          list.push(meta.disk_ready ? `<span class="badge accent">磁盘就绪</span>` : `<span class="badge">待挂载权重</span>`);
+        }
+        badgesEl.innerHTML = list.join("");
+      }
+    }
+    if (ctrlEl) {
+      ctrlEl.innerHTML = buildModelResourceControlsHtml(modelId, meta || {});
+      bindResourceControlEvents(ctrlEl);
+    }
   }
 
   function renderModelWorkspace(modelId) {
@@ -2485,7 +2603,8 @@
       el.type = el.type === "password" ? "text" : "password";
     });
 
-    $("btnUnloadOverview").addEventListener("click", () => unloadVram(null));
+    $("btnUnloadOverview").addEventListener("click", (e) => unloadVram(null, e.currentTarget));
+    $("btnUnloadRamOverview").addEventListener("click", (e) => unloadRam(null, e.currentTarget));
     $("btnRefreshOverview").addEventListener("click", () => refreshAllStatus(true));
     $("btnCopyOrigin").addEventListener("click", () => copyText(appState.origin));
 

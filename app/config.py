@@ -21,6 +21,7 @@ class ModelSpec:
     directory: Path
     required_files: List[str] = field(default_factory=list)
     vram_hint_gb: float = 0.0
+    ram_hint_gb: float = 0.0
     isolated_venv: bool = False
 
 
@@ -97,6 +98,7 @@ class Settings:
                     f"loras/{self.minimax_turbo_lora_file}",
                 ],
                 vram_hint_gb=20.0,
+                ram_hint_gb=22.0,
             ),
             "flux3_klein": ModelSpec(
                 id="flux3_klein",
@@ -114,6 +116,7 @@ class Settings:
                     "vae/config.json",
                 ],
                 vram_hint_gb=18.0,
+                ram_hint_gb=20.0,
             ),
             "hy_mt3": ModelSpec(
                 id="hy_mt3",
@@ -125,6 +128,7 @@ class Settings:
                 directory=self.hy_mt3_dir,
                 required_files=["config.json"],
                 vram_hint_gb=14.5,
+                ram_hint_gb=15.0,
             ),
             "qwen3_asr": ModelSpec(
                 id="qwen3_asr",
@@ -136,6 +140,7 @@ class Settings:
                 directory=self.qwen3_asr_dir,
                 required_files=["config.json"],
                 vram_hint_gb=4.5,
+                ram_hint_gb=5.0,
                 isolated_venv=True,
             ),
             "qwen3_aligner": ModelSpec(
@@ -148,6 +153,7 @@ class Settings:
                 directory=self.qwen3_aligner_dir,
                 required_files=["config.json"],
                 vram_hint_gb=1.8,
+                ram_hint_gb=2.2,
                 isolated_venv=True,
             ),
             "bs_roformer": ModelSpec(
@@ -160,6 +166,7 @@ class Settings:
                 directory=self.separation_dir,
                 required_files=[self.bs_roformer_ckpt, self.bs_roformer_yaml],
                 vram_hint_gb=1.5,
+                ram_hint_gb=2.0,
             ),
         }
 

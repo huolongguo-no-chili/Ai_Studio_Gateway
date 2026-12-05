@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from app.auth import build_file_url
 from app.config import settings
 from app.core.media import cleanup_temp_files, resolve_media_source
-from app.core.vram_manager import free_cuda_memory, vram_manager
+from app.core.vram_manager import free_cuda_memory, free_ram_memory, vram_manager
 from app.errors import GatewayError
 from app.schemas.bs_roformer import BSRoFormerRequest
 
@@ -29,6 +29,8 @@ class BSRoFormerService:
             model_id="bs_roformer",
             loader=self.preload,
             unloader=self.unload,
+            ram_loader=self.load_to_ram,
+            ram_unloader=self.unload,
         )
 
     def _build_separator(self, sig: Tuple[Any, ...], work_dir: str, req: Optional[BSRoFormerRequest]) -> Any:
@@ -110,9 +112,27 @@ class BSRoFormerService:
         self._build_separator(default_sig, str(settings.output_dir), None)
         logger.info("BS-RoFormer Viperx-1297 预热加载完成")
 
+    def load_to_ram(self) -> None:
+        """将 BS-RoFormer 模型加载（或撤回）至系统内存 CPU RAM，不占 GPU 显存。"""
+        if self._separator is None:
+            self.preload()
+        model_inst = getattr(self._separator, "model_instance", None)
+        inner = getattr(model_inst, "model_run", None) or getattr(model_inst, "model", None)
+        if inner is not None and hasattr(inner, "to"):
+            try:
+                inner.to("cpu")
+            except Exception:
+                pass
+        # 重置配置签名以确保下次 GPU 推理自动迁回 CUDA
+        self._config_sig = None
+        free_cuda_memory()
+        logger.info("BS-RoFormer 已常驻系统内存 (RAM)，GPU 显存已清空")
+
     def unload(self) -> None:
         self._separator = None
         self._config_sig = None
+        free_cuda_memory()
+        free_ram_memory()
 
     @staticmethod
     def _detect_stem_name(filename: str) -> str:
