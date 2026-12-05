@@ -1,0 +1,148 @@
+"""系统级管理、显存调度、异步任务与文件下载路由。"""
+
+from __future__ import annotations
+
+import mimetypes
+import os
+import time
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse
+
+from app.auth import build_base_url, verify_api_key
+from app.config import settings
+from app.core.task_manager import task_manager
+from app.core.vram_manager import vram_manager
+from app.errors import GatewayError
+from app.schemas.common import (
+    ModelsListResponse,
+    ModelStatusItem,
+    SystemHealthResponse,
+    TaskInfoResponse,
+    VramPreloadRequest,
+    VramUnloadRequest,
+)
+
+APP_START_TIME = time.time()
+APP_VERSION = "3.0.0"
+
+router = APIRouter(prefix="/api/v1", tags=["System"])
+
+
+@router.get("/system/health", response_model=SystemHealthResponse)
+async def system_health() -> Dict[str, Any]:
+    """查询 GPU 型号、显存使用率、当前驻留模型与任务队列状态。"""
+    snap = vram_manager.get_status_snapshot()
+    q = task_manager.queue_metrics()
+    return {
+        "status": "ok",
+        "version": APP_VERSION,
+        "uptime_sec": round(time.time() - APP_START_TIME, 1),
+        "cuda_available": snap["cuda_available"],
+        "gpu_name": snap["gpu_name"],
+        "vram_used_gb": snap["vram_used_gb"],
+        "vram_free_gb": snap["vram_free_gb"],
+        "vram_total_gb": snap["vram_total_gb"],
+        "vram_utilization_pct": snap["vram_utilization_pct"],
+        "resident_model": snap["resident_model"],
+        "resident_since": snap["resident_since"],
+        "busy": snap["busy"],
+        "active_model": snap["active_model"],
+        "queue_length": q["queued"],
+        "running_tasks": q["running"],
+        "total_tasks": q["total"],
+    }
+
+
+@router.get("/system/models", response_model=ModelsListResponse)
+async def list_models() -> Dict[str, Any]:
+    """返回全部 6 个模型的元数据、磁盘落盘状态与显存驻留状态。"""
+    resident = vram_manager.resident_model
+    items: List[ModelStatusItem] = []
+    for model_id, spec in settings.model_specs.items():
+        disk = settings.check_model_disk_status(model_id)
+        items.append(
+            ModelStatusItem(
+                id=spec.id,
+                name=spec.name,
+                repo=spec.repo,
+                category=spec.category,
+                endpoint=spec.endpoint,
+                default_async=spec.default_async,
+                vram_hint_gb=spec.vram_hint_gb,
+                isolated_venv=spec.isolated_venv,
+                disk_ready=bool(disk["disk_ready"]),
+                resident=(resident == model_id),
+                model_dir=str(disk["model_dir"]),
+                missing_files=list(disk["missing_files"]),
+            )
+        )
+    return {"resident_model": resident, "models": items}
+
+
+@router.post("/system/vram/unload", dependencies=[Depends(verify_api_key)])
+async def vram_unload(req: Optional[VramUnloadRequest] = None) -> Dict[str, Any]:
+    """手动卸载指定模型或释放全部 GPU 显存。"""
+    target = req.model if req is not None else None
+    return await run_in_threadpool(vram_manager.unload, target)
+
+
+@router.post("/system/vram/preload", dependencies=[Depends(verify_api_key)])
+async def vram_preload(req: VramPreloadRequest) -> Dict[str, Any]:
+    """手动预热加载指定模型至显存。"""
+    return await run_in_threadpool(vram_manager.preload, req.model)
+
+
+@router.get("/tasks", dependencies=[Depends(verify_api_key)])
+async def list_tasks(
+    request: Request,
+    model: Optional[str] = Query(default=None, description="按模型 ID 过滤"),
+    status: Optional[str] = Query(default=None, description="按任务状态过滤"),
+    limit: int = Query(default=50, ge=1, le=200, description="最大返回条数"),
+) -> Dict[str, Any]:
+    """查询异步任务列表。"""
+    base_url = build_base_url(request)
+    items = task_manager.list_tasks(
+        model=model, status=status, limit=limit, base_url=base_url
+    )
+    return {"tasks": items, "count": len(items)}
+
+
+@router.get(
+    "/tasks/{task_id}",
+    response_model=TaskInfoResponse,
+    dependencies=[Depends(verify_api_key)],
+)
+async def get_task(task_id: str, request: Request) -> Dict[str, Any]:
+    """查询单个异步任务的实时状态与执行结果。"""
+    base_url = build_base_url(request)
+    return task_manager.get(task_id, base_url=base_url)
+
+
+@router.delete("/tasks/{task_id}", dependencies=[Depends(verify_api_key)])
+async def delete_task(
+    task_id: str,
+    delete_files: bool = Query(default=False, description="是否同时删除该任务生成的输出文件"),
+) -> Dict[str, Any]:
+    """清理已完成或失败的任务记录。"""
+    return task_manager.delete(task_id, delete_files=delete_files)
+
+
+@router.get("/files/{filename}", dependencies=[Depends(verify_api_key)])
+async def download_file(filename: str) -> FileResponse:
+    """带鉴权的产物文件下载与媒体流播放接口（支持 Range 请求）。"""
+    safe_name = os.path.basename(filename)
+    if not safe_name or safe_name != filename or ".." in filename:
+        raise GatewayError("invalid_filename", "非法文件名", status_code=400)
+    settings.ensure_runtime_dirs()
+    file_path = settings.output_dir / safe_name
+    if not file_path.exists() or not file_path.is_file():
+        raise GatewayError("file_not_found", f"文件不存在: {safe_name}", status_code=404)
+    media_type, _ = mimetypes.guess_type(str(file_path))
+    return FileResponse(
+        path=str(file_path),
+        filename=safe_name,
+        media_type=media_type or "application/octet-stream",
+    )

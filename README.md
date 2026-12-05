@@ -1,21 +1,31 @@
-# AI Studio Cloud Gateway (六合一模型可视化调度台 & REST API)
+# AI Studio Gateway v3.0
 
-专为 Google Colab GPU + Google Drive 模型库打造的一站式推理网关与中文可视化测试中心。每次启动只需从本仓库拉取最新代码，点击生成的公网链接即可直接进入可视化控制台，同时支持任意外部 App 通过标准 HTTP 接口调用。
+面向云端 GPU（Google Colab L4 22GB / A100 40GB+，Cloudflare Tunnel 公网 HTTPS）的 **6 模型独立 REST API 网关与可视化调度工作台**。
 
-## 已集成模型与接口
+## 独立模型接口一览
 
-| 模块 | 模型 | API 路径 |
-| :--- | :--- | :--- |
-| 有声视频生成 | `Comfy-Org/MiniMax-H3` (`fl2va` + 4步 Turbo LoRA) | `POST /v1/video/generate` |
-| 生图与指令改图 | `black-forest-labs/flux-3-image-klein` (BF16) | `POST /v1/image/generate` |
-| 人声与伴奏分离 | `BS-RoFormer Viperx-1297` | `POST /v1/audio/separate` |
-| 语音转写与时间轴 | `Qwen3-ASR-1.7B` + `Qwen3-ForcedAligner-0.6B` | `POST /v1/audio/transcribe` |
-| 多语种工业精翻 | `tencent/Hy-MT3-7B` | `POST /v1/text/translate` |
-| 异步进度查询 | 通用任务状态轮询 | `GET /v1/tasks/{task_id}` |
+| 模型 | 独立端点 | 模式 | 输入方式 |
+| :--- | :--- | :--- | :--- |
+| `Comfy-Org/MiniMax-H3` | `POST /api/v1/minimax-h3/generations` | 异步 | JSON / Multipart / URL / Base64 |
+| `black-forest-labs/flux-3-image-klein` | `POST /api/v1/flux3-klein/generations` | 同步 / 异步 | JSON / Multipart / URL / Base64 |
+| `tencent/Hy-MT3-7B` | `POST /api/v1/hy-mt3/translations` | 同步 / 异步 | JSON（单条 / 批量） |
+| `Qwen/Qwen3-ASR-1.7B` | `POST /api/v1/qwen3-asr/transcriptions` | 同步 / 异步 | JSON / Multipart / URL / Base64 |
+| `Qwen/Qwen3-ForcedAligner-0.6B` | `POST /api/v1/qwen3-aligner/alignments` | 同步 / 异步 | JSON / Multipart / URL / Base64 |
+| `BS-RoFormer Viperx-1297` | `POST /api/v1/bs-roformer/separations` | 同步 / 异步 | JSON / Multipart / URL / Base64 |
 
-## Colab 极简启动模板 (`02_Model_API_Server.ipynb`)
+## 系统管理接口
 
-### 代码块 1：挂载云盘与拉取仓库初始化
+- `GET /api/v1/system/health`：GPU 型号、显存实时使用率、当前驻留模型、队列长度
+- `GET /api/v1/system/models`：6 个模型的元数据、磁盘落盘状态与显存驻留状态
+- `POST /api/v1/system/vram/unload`：手动卸载指定或全部驻留模型
+- `POST /api/v1/system/vram/preload`：手动预热加载指定模型
+- `GET /api/v1/tasks` / `GET /api/v1/tasks/{task_id}` / `DELETE /api/v1/tasks/{task_id}`：统一异步任务列表、查询与清理
+- `GET /api/v1/files/{filename}`：产物下载（支持 `X-API-Key`、`Authorization: Bearer`、`?api_key=` 与 HTTP Range）
+
+## Colab 一键启动
+
+### 1. 挂载云盘并初始化环境
+
 ```python
 from google.colab import drive
 drive.mount('/content/drive')
@@ -25,7 +35,8 @@ REPO_URL = "https://github.com/你的用户名/你的仓库名.git"
 !bash /content/gateway/scripts/setup_colab.sh
 ```
 
-### 代码块 2：一键启动公网可视化控制台与 API 服务
+### 2. 启动网关与 Cloudflare 公网隧道
+
 ```python
 import os, re, time, subprocess, requests
 from google.colab import userdata
@@ -35,26 +46,29 @@ try:
 except Exception:
     api_key = "sk-studio-8888"
 
-!pkill -f "uvicorn server:app" || true
+!pkill -f "uvicorn app.main:app" || true
 !pkill -f "/content/cloudflared" || true
 
 env = os.environ.copy()
 env["API_KEY"] = api_key
 api_log = open("/content/api_server.log", "w")
 api_proc = subprocess.Popen(
-    ["uvicorn", "server:app", "--host", "127.0.0.1", "--port", "8000"],
-    cwd="/content/gateway", env=env, stdout=api_log, stderr=subprocess.STDOUT
+    ["uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000"],
+    cwd="/content/gateway", env=env, stdout=api_log, stderr=subprocess.STDOUT,
 )
 
 for _ in range(30):
     try:
-        if requests.get("http://127.0.0.1:8000/v1/health", timeout=1).status_code == 200:
+        if requests.get("http://127.0.0.1:8000/api/v1/system/health", timeout=1).status_code == 200:
             break
     except Exception:
         time.sleep(1)
 
 cf_log = open("/content/cloudflared.log", "w")
-subprocess.Popen(["/content/cloudflared", "tunnel", "--url", "http://127.0.0.1:8000"], stdout=cf_log, stderr=subprocess.STDOUT)
+subprocess.Popen(
+    ["/content/cloudflared", "tunnel", "--url", "http://127.0.0.1:8000"],
+    stdout=cf_log, stderr=subprocess.STDOUT,
+)
 
 pub_url = None
 for _ in range(30):
@@ -64,17 +78,7 @@ for _ in range(30):
         pub_url = m.group(0)
         break
 
-print("=" * 70)
-print(f"👉 点击直接进入可视化控制台（已自动免密登录）：\n{pub_url}/?key={api_key}")
-print(f"\n🔌 外部 App 调用根地址：{pub_url}")
-print(f"🔑 鉴权 Header       ：X-API-Key: {api_key}")
-print("=" * 70)
-
-with open("/content/api_server.log", "r") as lf:
-    while api_proc.poll() is None:
-        line = lf.readline()
-        if line:
-            print(line, end="", flush=True)
-        else:
-            time.sleep(2)
+print(f"Console : {pub_url}/?key={api_key}")
+print(f"API Base: {pub_url}")
+print(f"OpenAPI : {pub_url}/docs")
 ```

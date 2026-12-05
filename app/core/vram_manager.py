@@ -108,17 +108,21 @@ class VRAMManager:
         with self._lock:
             self._busy = True
             self._active_model = model_id
+            was_resident = self._resident_model == model_id
             try:
-                if self._resident_model != model_id:
+                if not was_resident:
                     self._unload_current_locked(target_model=model_id)
                     if auto_load:
                         loader = self._loaders.get(model_id)
                         if loader is not None:
                             logger.info("正在加载模型至显存: %s", model_id)
                             loader()
+                        self._resident_model = model_id
+                        self._resident_since = time.time()
+                yield
+                if not was_resident and not auto_load:
                     self._resident_model = model_id
                     self._resident_since = time.time()
-                yield
             finally:
                 self._busy = False
                 self._active_model = None
