@@ -1,0 +1,348 @@
+"""统一媒体输入解析（文件上传 / 公网 URL / Base64）与双协议请求解析（JSON / Multipart）。"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import mimetypes
+import os
+import re
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Type, TypeVar
+from urllib.parse import urlparse
+
+import requests
+from fastapi import Request, UploadFile
+from pydantic import BaseModel, ValidationError
+
+from app.config import settings
+from app.errors import GatewayError
+
+T = TypeVar("T", bound=BaseModel)
+
+DATA_URI_RE = re.compile(r"^data:(?P<mime>[\w/+.-]+)(?:;charset=[^;]+)?;base64,(?P<data>.+)$", re.DOTALL)
+
+MIME_EXT_MAP = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/flac": ".flac",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/ogg": ".ogg",
+    "audio/webm": ".webm",
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "video/quicktime": ".mov",
+}
+
+
+def _guess_ext_from_mime(mime: Optional[str], default_ext: str) -> str:
+    if not mime:
+        return default_ext
+    clean_mime = mime.split(";")[0].strip().lower()
+    if clean_mime in MIME_EXT_MAP:
+        return MIME_EXT_MAP[clean_mime]
+    ext = mimetypes.guess_extension(clean_mime)
+    return ext or default_ext
+
+
+def _guess_ext_from_url(url: str, default_ext: str) -> str:
+    parsed = urlparse(url)
+    ext = os.path.splitext(parsed.path)[1].lower()
+    if ext and len(ext) <= 6 and ext.startswith("."):
+        return ext
+    return default_ext
+
+
+def _max_bytes() -> int:
+    return settings.max_upload_mb * 1024 * 1024
+
+
+def save_bytes_to_tmp(data: bytes, ext: str) -> str:
+    """将字节内容安全落盘至临时目录。"""
+    if len(data) > _max_bytes():
+        raise GatewayError(
+            code="payload_too_large",
+            message=f"输入文件大小超过限制 ({settings.max_upload_mb} MB)",
+            status_code=413,
+        )
+    settings.ensure_runtime_dirs()
+    safe_ext = ext if ext.startswith(".") else f".{ext}"
+    dst = settings.tmp_dir / f"{uuid.uuid4().hex}{safe_ext}"
+    dst.write_bytes(data)
+    return str(dst)
+
+
+async def save_upload_file(upload: UploadFile, default_ext: str) -> str:
+    """流式读取 UploadFile 并保存为临时文件。"""
+    settings.ensure_runtime_dirs()
+    ext = os.path.splitext(upload.filename or "")[1].lower()
+    if not ext:
+        ext = _guess_ext_from_mime(upload.content_type, default_ext)
+    dst = settings.tmp_dir / f"{uuid.uuid4().hex}{ext}"
+    total = 0
+    limit = _max_bytes()
+    with open(dst, "wb") as out:
+        while True:
+            chunk = await upload.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                out.close()
+                if dst.exists():
+                    dst.unlink()
+                raise GatewayError(
+                    code="payload_too_large",
+                    message=f"上传文件超过大小限制 ({settings.max_upload_mb} MB)",
+                    status_code=413,
+                )
+            out.write(chunk)
+    await upload.close()
+    return str(dst)
+
+
+def resolve_media_source(source: str, default_ext: str) -> str:
+    """
+    解析公网 URL、本地临时文件路径或 Base64 / Data URI 为本地临时文件路径。
+    调用方负责在使用完成后清理返回的临时文件。
+    """
+    value = source.strip()
+    if not value:
+        raise GatewayError("invalid_media", "媒体输入不能为空", status_code=400)
+
+    # 1. Data URI Base64
+    match = DATA_URI_RE.match(value)
+    if match:
+        mime = match.group("mime")
+        raw_b64 = re.sub(r"\s+", "", match.group("data"))
+        try:
+            data = base64.b64decode(raw_b64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise GatewayError("invalid_base64", f"Base64 解码失败: {exc}", status_code=400)
+        ext = _guess_ext_from_mime(mime, default_ext)
+        return save_bytes_to_tmp(data, ext)
+
+    # 2. HTTP / HTTPS URL
+    if value.startswith("http://") or value.startswith("https://"):
+        settings.ensure_runtime_dirs()
+        try:
+            resp = requests.get(
+                value,
+                stream=True,
+                timeout=settings.request_download_timeout,
+                headers={"User-Agent": "AI-Studio-Gateway/3.0"},
+            )
+            resp.raise_for_status()
+        except requests.RequestException as exc:
+            raise GatewayError(
+                code="media_download_failed",
+                message=f"下载远程媒体失败: {exc}",
+                status_code=400,
+            )
+
+        ext = _guess_ext_from_mime(resp.headers.get("content-type"), "")
+        if not ext:
+            ext = _guess_ext_from_url(value, default_ext)
+        dst = settings.tmp_dir / f"{uuid.uuid4().hex}{ext}"
+        total = 0
+        limit = _max_bytes()
+        with open(dst, "wb") as out:
+            for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > limit:
+                    out.close()
+                    if dst.exists():
+                        dst.unlink()
+                    raise GatewayError(
+                        code="payload_too_large",
+                        message=f"远程媒体大小超过限制 ({settings.max_upload_mb} MB)",
+                        status_code=413,
+                    )
+                out.write(chunk)
+        return str(dst)
+
+    # 3. 裸 Base64 字符串
+    cleaned = re.sub(r"\s+", "", value)
+    if len(cleaned) >= 16:
+        try:
+            data = base64.b64decode(cleaned, validate=True)
+            return save_bytes_to_tmp(data, default_ext)
+        except (binascii.Error, ValueError):
+            pass
+
+    raise GatewayError(
+        code="invalid_media",
+        message="无法识别的媒体输入，请提供文件上传、http(s) URL 或 Base64 编码",
+        status_code=400,
+    )
+
+
+def cleanup_temp_files(paths: List[Optional[str]]) -> None:
+    """安全删除一组临时文件。"""
+    for path in paths:
+        if not path:
+            continue
+        try:
+            p = Path(path)
+            if p.exists() and p.is_file():
+                p.unlink()
+        except OSError:
+            pass
+
+
+def _coerce_form_value(val: str) -> Any:
+    """把 multipart 表单中的字符串智能还原为 JSON 对象、数组、空值或原字符串。"""
+    stripped = val.strip()
+    if stripped == "":
+        return None
+    if stripped.lower() == "null":
+        return None
+    if (stripped.startswith("{") and stripped.endswith("}")) or (
+        stripped.startswith("[") and stripped.endswith("]")
+    ):
+        try:
+            return json.loads(stripped)
+        except json.JSONDecodeError:
+            return val
+    return val
+
+
+async def parse_dual_request(
+    request: Request,
+    schema_cls: Type[T],
+    file_fields: Optional[Dict[str, str]] = None,
+    multi_file_fields: Optional[Dict[str, str]] = None,
+) -> Tuple[T, Dict[str, str], Dict[str, List[str]]]:
+    """
+    同时支持 `application/json` 与 `multipart/form-data` 的双协议解析器。
+    - `file_fields`: {表单文件字段名: 默认后缀}，例如 `{"file": ".wav"}`
+    - `multi_file_fields`: {多文件字段名: 默认后缀}，例如 `{"reference_files": ".png"}`
+    返回 `(validated_schema, saved_single_files, saved_multi_files)`。
+    """
+    content_type = (request.headers.get("content-type") or "").lower()
+    saved_single: Dict[str, str] = {}
+    saved_multi: Dict[str, List[str]] = {}
+    raw_data: Dict[str, Any] = {}
+
+    if "multipart/form-data" in content_type:
+        form = await request.form()
+        # 可选支持把完整 JSON 放在 payload 字段中，再由独立字段覆盖
+        if "payload" in form and not isinstance(form["payload"], UploadFile):
+            payload_str = str(form["payload"]).strip()
+            if payload_str:
+                try:
+                    parsed_payload = json.loads(payload_str)
+                    if isinstance(parsed_payload, dict):
+                        raw_data.update(parsed_payload)
+                except json.JSONDecodeError as exc:
+                    raise GatewayError(
+                        code="invalid_json",
+                        message=f"payload 字段 JSON 格式无效: {exc}",
+                        status_code=400,
+                    )
+
+        single_map = file_fields or {}
+        multi_map = multi_file_fields or {}
+
+        for key, value in form.multi_items():
+            if key == "payload":
+                continue
+            if isinstance(value, UploadFile):
+                if not value.filename and value.size == 0:
+                    continue
+                if key in multi_map:
+                    path = await save_upload_file(value, multi_map[key])
+                    saved_multi.setdefault(key, []).append(path)
+                elif key in single_map:
+                    path = await save_upload_file(value, single_map[key])
+                    saved_single[key] = path
+                else:
+                    # 允许通用上传字段名落盘
+                    path = await save_upload_file(value, ".bin")
+                    saved_single[key] = path
+            else:
+                coerced = _coerce_form_value(str(value))
+                if coerced is not None:
+                    raw_data[key] = coerced
+    else:
+        body_bytes = await request.body()
+        if body_bytes:
+            try:
+                parsed = json.loads(body_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise GatewayError(
+                    code="invalid_json",
+                    message=f"请求体 JSON 解析失败: {exc}",
+                    status_code=400,
+                )
+            if not isinstance(parsed, dict):
+                raise GatewayError(
+                    code="invalid_json",
+                    message="请求体必须为 JSON 对象",
+                    status_code=400,
+                )
+            raw_data = parsed
+
+    try:
+        validated = schema_cls.model_validate(raw_data)
+    except ValidationError as exc:
+        cleanup_temp_files(
+            list(saved_single.values())
+            + [p for paths in saved_multi.values() for p in paths]
+        )
+        raise GatewayError(
+            code="validation_error",
+            message="请求参数校验失败",
+            status_code=422,
+            details=exc.errors(),
+        )
+
+    return validated, saved_single, saved_multi
+
+
+def build_dual_openapi_extra(
+    schema_cls: Type[BaseModel],
+    file_fields: Optional[Dict[str, str]] = None,
+    multi_file_fields: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """为同时支持 JSON 与 Multipart 文件上传的端点生成标准 OpenAPI requestBody 文档。"""
+    json_schema = schema_cls.model_json_schema()
+    multipart_props: Dict[str, Any] = dict(json_schema.get("properties", {}))
+    for field_name in file_fields or {}:
+        multipart_props[field_name] = {
+            "type": "string",
+            "format": "binary",
+            "description": f"上传文件字段 ({field_name})",
+        }
+    for field_name in multi_file_fields or {}:
+        multipart_props[field_name] = {
+            "type": "array",
+            "items": {"type": "string", "format": "binary"},
+            "description": f"多文件上传字段 ({field_name})",
+        }
+
+    return {
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {"schema": json_schema},
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "properties": multipart_props,
+                    }
+                },
+            },
+        }
+    }
