@@ -12,7 +12,7 @@ from PIL import Image
 from app.auth import build_file_url
 from app.config import settings
 from app.core.media import cleanup_temp_files, resolve_media_source
-from app.core.vram_manager import free_cuda_memory, vram_manager
+from app.core.vram_manager import free_cuda_memory, free_ram_memory, vram_manager
 from app.errors import GatewayError
 from app.schemas.flux3_klein import Flux3KleinRequest
 
@@ -28,17 +28,16 @@ class Flux3KleinService:
     def __init__(self) -> None:
         self._pipe: Any = None
         self._manager: Any = None
+        self._gpu_enabled: bool = False
         vram_manager.register_model(
             model_id="flux3_klein",
             loader=self.load,
             unloader=self.unload,
+            ram_loader=self.load_to_ram,
+            ram_unloader=self.unload,
         )
 
-    def load(self) -> None:
-        """从根目录 model.safetensors 与 ae.safetensors 精确加载 FLUX.3 Klein。"""
-        if self._pipe is not None:
-            return
-
+    def _build_pipeline(self, enable_cuda_offload: bool) -> None:
         disk = settings.check_model_disk_status("flux3_klein")
         if not disk["disk_ready"]:
             raise GatewayError(
@@ -92,7 +91,8 @@ class Flux3KleinService:
                 blocks.sub_blocks.pop("prompt_upsampler")
 
             mgr = ComponentsManager()
-            if torch.cuda.is_available():
+            use_cuda = bool(enable_cuda_offload and torch.cuda.is_available())
+            if use_cuda:
                 mgr.enable_auto_cpu_offload(device="cuda")
 
             pipe = blocks.init_pipeline(flux_dir, components_manager=mgr)
@@ -103,14 +103,46 @@ class Flux3KleinService:
 
             self._pipe = pipe
             self._manager = mgr
-            logger.info("FLUX.3 Image Klein 加载完成（已启用 auto_cpu_offload）")
+            self._gpu_enabled = use_cuda
+            logger.info(
+                "FLUX.3 Image Klein 加载完成 (%s)",
+                "GPU auto_cpu_offload" if use_cuda else "CPU RAM 常驻",
+            )
         except Exception:
             self.unload()
-            free_cuda_memory()
             raise
 
+    def load(self) -> None:
+        """加载 FLUX.3 Klein 至 GPU 显存调度就绪态（若已在 RAM 则直接复用免重读云盘）。"""
+        import torch
+
+        if self._pipe is not None:
+            if not self._gpu_enabled and torch.cuda.is_available() and self._manager is not None:
+                self._manager.enable_auto_cpu_offload(device="cuda")
+                self._gpu_enabled = True
+                logger.info("FLUX.3 Image Klein 已从系统内存激活 GPU 显存调度")
+            return
+        self._build_pipeline(enable_cuda_offload=True)
+
+    def load_to_ram(self) -> None:
+        """将 FLUX.3 Klein 加载（或从 GPU 撤回）至系统内存 CPU RAM，释放全部 GPU 显存。"""
+        if self._pipe is not None:
+            # 将任意仍在 CUDA 上的子组件安全迁回 CPU RAM
+            for attr in ("transformer", "vae", "text_encoder"):
+                comp = getattr(self._pipe, attr, None)
+                if comp is not None and hasattr(comp, "to"):
+                    try:
+                        comp.to("cpu")
+                    except Exception:
+                        pass
+            self._gpu_enabled = False
+            free_cuda_memory()
+            logger.info("FLUX.3 Image Klein 已撤回至系统内存 (RAM)，GPU 显存已清空")
+            return
+        self._build_pipeline(enable_cuda_offload=False)
+
     def unload(self) -> None:
-        """彻底释放 FLUX.3 Pipeline 与 ComponentsManager 引用。"""
+        """彻底释放 FLUX.3 Pipeline、GPU 显存与 15~22GB 系统内存。"""
         if self._manager is not None:
             try:
                 if hasattr(self._manager, "remove_all"):
@@ -119,6 +151,9 @@ class Flux3KleinService:
                 pass
         self._pipe = None
         self._manager = None
+        self._gpu_enabled = False
+        free_cuda_memory()
+        free_ram_memory()
 
     @staticmethod
     def build_effective_prompt(req: Flux3KleinRequest) -> str:

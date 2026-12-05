@@ -41,12 +41,16 @@ class Qwen3IsolatedClient:
         vram_manager.register_model(
             model_id="qwen3_asr",
             loader=self.preload_asr,
-            unloader=self.stop_daemon,
+            unloader=self.unload_asr,
+            ram_loader=self.preload_asr_ram,
+            ram_unloader=self.unload_asr,
         )
         vram_manager.register_model(
             model_id="qwen3_aligner",
             loader=self.preload_aligner,
-            unloader=self.stop_daemon,
+            unloader=self.unload_aligner,
+            ram_loader=self.preload_aligner_ram,
+            ram_unloader=self.unload_aligner,
         )
 
     def _drain_stderr(self, stream: Any) -> None:
@@ -240,6 +244,30 @@ class Qwen3IsolatedClient:
         with self._proc_lock:
             self._terminate_locked()
 
+    def unload_asr(self) -> None:
+        """卸载 ASR；若 Aligner 仍常驻 RAM 则仅卸载 ASR 模块，否则直接终止守护进程回收全部内存与显存。"""
+        if self._proc is None or self._proc.poll() is not None:
+            return
+        if vram_manager.is_in_ram("qwen3_aligner") or vram_manager.resident_model == "qwen3_aligner":
+            try:
+                self._rpc({"cmd": "unload", "target": "asr"})
+                return
+            except Exception:
+                pass
+        self.stop_daemon()
+
+    def unload_aligner(self) -> None:
+        """卸载 Aligner；若 ASR 仍常驻 RAM 则仅卸载 Aligner 模块，否则直接终止守护进程回收全部内存与显存。"""
+        if self._proc is None or self._proc.poll() is not None:
+            return
+        if vram_manager.is_in_ram("qwen3_asr") or vram_manager.resident_model == "qwen3_asr":
+            try:
+                self._rpc({"cmd": "unload", "target": "aligner"})
+                return
+            except Exception:
+                pass
+        self.stop_daemon()
+
     def preload_asr(self) -> None:
         disk = settings.check_model_disk_status("qwen3_asr")
         if not disk["disk_ready"]:
@@ -258,6 +286,24 @@ class Qwen3IsolatedClient:
             }
         )
 
+    def preload_asr_ram(self) -> None:
+        disk = settings.check_model_disk_status("qwen3_asr")
+        if not disk["disk_ready"]:
+            raise GatewayError(
+                code="model_not_ready",
+                message="Qwen3-ASR-1.7B 模型权重未就绪",
+                status_code=503,
+                details=disk,
+            )
+        self._rpc(
+            {
+                "cmd": "preload_asr_ram",
+                "asr_dir": str(settings.qwen3_asr_dir),
+                "aligner_dir": str(settings.qwen3_aligner_dir),
+                "with_timestamps": False,
+            }
+        )
+
     def preload_aligner(self) -> None:
         disk = settings.check_model_disk_status("qwen3_aligner")
         if not disk["disk_ready"]:
@@ -270,6 +316,22 @@ class Qwen3IsolatedClient:
         self._rpc(
             {
                 "cmd": "preload_aligner",
+                "aligner_dir": str(settings.qwen3_aligner_dir),
+            }
+        )
+
+    def preload_aligner_ram(self) -> None:
+        disk = settings.check_model_disk_status("qwen3_aligner")
+        if not disk["disk_ready"]:
+            raise GatewayError(
+                code="model_not_ready",
+                message="Qwen3-ForcedAligner-0.6B 模型权重未就绪",
+                status_code=503,
+                details=disk,
+            )
+        self._rpc(
+            {
+                "cmd": "preload_aligner_ram",
                 "aligner_dir": str(settings.qwen3_aligner_dir),
             }
         )

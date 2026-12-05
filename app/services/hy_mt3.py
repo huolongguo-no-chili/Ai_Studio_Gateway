@@ -7,7 +7,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from app.config import settings
-from app.core.vram_manager import vram_manager
+from app.core.vram_manager import free_cuda_memory, free_ram_memory, vram_manager
 from app.errors import GatewayError
 from app.schemas.hy_mt3 import HyMT3Request
 
@@ -71,14 +71,25 @@ class HyMT3Service:
     def __init__(self) -> None:
         self._model: Any = None
         self._tokenizer: Any = None
+        self._device: Optional[str] = None
         vram_manager.register_model(
             model_id="hy_mt3",
             loader=self.load,
             unloader=self.unload,
+            ram_loader=self.load_to_ram,
+            ram_unloader=self.unload,
         )
 
     def load(self) -> None:
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        target_dev = "cuda:0" if torch.cuda.is_available() else "cpu"
         if self._model is not None and self._tokenizer is not None:
+            if self._device != target_dev and target_dev.startswith("cuda"):
+                self._model.to(target_dev)
+                self._device = target_dev
+                logger.info("Tencent Hy-MT3-7B 已从系统内存秒迁至 GPU 显存")
             return
 
         disk = settings.check_model_disk_status("hy_mt3")
@@ -90,8 +101,49 @@ class HyMT3Service:
                 details=disk,
             )
 
+        mt_dir = str(settings.hy_mt3_dir)
+        tokenizer = AutoTokenizer.from_pretrained(mt_dir)
+        tokenizer.padding_side = "left"
+        if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
+            tokenizer.pad_token = tokenizer.eos_token
+
+        dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+        try:
+            model = AutoModelForCausalLM.from_pretrained(
+                mt_dir, dtype=dtype, device_map=target_dev
+            )
+        except TypeError:
+            model = AutoModelForCausalLM.from_pretrained(
+                mt_dir, torch_dtype=dtype, device_map=target_dev
+            )
+        model.eval()
+
+        self._tokenizer = tokenizer
+        self._model = model
+        self._device = target_dev
+        logger.info("Tencent Hy-MT3-7B 加载完成 (%s)", target_dev)
+
+    def load_to_ram(self) -> None:
+        """将 Hy-MT3-7B 加载（或从 GPU 显存撤回）至系统内存 CPU RAM，0 显存占用。"""
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        if self._model is not None and self._tokenizer is not None:
+            if self._device != "cpu":
+                self._model.to("cpu")
+                self._device = "cpu"
+                free_cuda_memory()
+                logger.info("Tencent Hy-MT3-7B 已从 GPU 显存撤回至系统内存 (RAM)")
+            return
+
+        disk = settings.check_model_disk_status("hy_mt3")
+        if not disk["disk_ready"]:
+            raise GatewayError(
+                code="model_not_ready",
+                message="Tencent Hy-MT3-7B 模型权重未就绪",
+                status_code=503,
+                details=disk,
+            )
 
         mt_dir = str(settings.hy_mt3_dir)
         tokenizer = AutoTokenizer.from_pretrained(mt_dir)
@@ -99,25 +151,28 @@ class HyMT3Service:
         if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
             tokenizer.pad_token = tokenizer.eos_token
 
-        device_map = "cuda:0" if torch.cuda.is_available() else "cpu"
         dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
         try:
             model = AutoModelForCausalLM.from_pretrained(
-                mt_dir, dtype=dtype, device_map=device_map
+                mt_dir, dtype=dtype, device_map="cpu"
             )
         except TypeError:
             model = AutoModelForCausalLM.from_pretrained(
-                mt_dir, torch_dtype=dtype, device_map=device_map
+                mt_dir, torch_dtype=dtype, device_map="cpu"
             )
         model.eval()
 
         self._tokenizer = tokenizer
         self._model = model
-        logger.info("Tencent Hy-MT3-7B 加载完成")
+        self._device = "cpu"
+        logger.info("Tencent Hy-MT3-7B 已常驻系统内存 (RAM)")
 
     def unload(self) -> None:
         self._model = None
         self._tokenizer = None
+        self._device = None
+        free_cuda_memory()
+        free_ram_memory()
 
     @staticmethod
     def _is_chinese_involved(source_lang: Optional[str], target_lang: str) -> bool:
