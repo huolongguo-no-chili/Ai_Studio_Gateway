@@ -136,13 +136,13 @@
           </div>
         </div>
 
-        <!-- 模式 A: 主创作预览舞台 + 右侧可折叠运行参数栏 -->
+        <!-- 模式 A: 三类智能适配主舞台 + 右侧可折叠运行参数栏 -->
         <div id="pane-result" class="ws-body">
-          <div class="stage-col">
+          <div class="stage-col" id="wsStageCol">
             <div class="stage-preview-scroll">
               <div class="stage-inner" id="wsResultRoot"></div>
             </div>
-            <div class="composer-dock">
+            <div class="composer-dock" id="wsComposerDock">
               <div class="composer-card" id="wsComposerRoot"></div>
             </div>
           </div>
@@ -156,7 +156,7 @@
           </aside>
         </div>
 
-        <!-- 模式 B: 全宽 API 文档 -->
+        <!-- 模式 B: 全宽模型全能力 API 文档 -->
         <div id="pane-api" class="api-scroll hidden">
           <div class="api-wrap">
             <div class="endpoint-banner">
@@ -166,6 +166,8 @@
               </div>
               <button type="button" class="btn sm tonal" id="wsEndpointCopyBtn">复制地址</button>
             </div>
+
+            <div class="api-arch-note" id="wsArchNote"></div>
 
             <div class="code-panel">
               <div class="code-panel-head">
@@ -181,7 +183,7 @@
 
             <div class="doc-card">
               <div class="doc-card-head">
-                <span>请求参数</span>
+                <span>请求参数（与工作台实时联动）</span>
                 <span class="mono" style="font-size:12.5px;color:var(--text-muted)" id="wsContentTypeHint">JSON / Multipart</span>
               </div>
               <div class="table-scroll">
@@ -189,6 +191,7 @@
                   <thead>
                     <tr>
                       <th>字段</th>
+                      <th>级别</th>
                       <th>类型</th>
                       <th>默认值</th>
                       <th>说明与约束</th>
@@ -197,6 +200,14 @@
                   <tbody id="wsReqTableBody"></tbody>
                 </table>
               </div>
+            </div>
+
+            <div class="doc-card">
+              <div class="doc-card-head">
+                <span>模型完整能力与支持枚举</span>
+                <span class="mono" style="font-size:12.5px;color:var(--text-muted)" id="wsRepoHint">--</span>
+              </div>
+              <div class="cap-body" id="wsCapRoot"></div>
             </div>
 
             <div class="doc-card">
@@ -216,6 +227,14 @@
                   <tbody id="wsRespTableBody"></tbody>
                 </table>
               </div>
+            </div>
+
+            <div class="code-panel">
+              <div class="code-panel-head">
+                <span style="font-size:13px;font-weight:500;color:#e3e3e3">标准响应示例（JSON）</span>
+                <button type="button" class="code-copy-btn" id="btnCopySampleResp">复制示例</button>
+              </div>
+              <pre class="code-pre" id="wsSampleResp"></pre>
             </div>
           </div>
         </div>

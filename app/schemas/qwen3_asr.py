@@ -136,6 +136,11 @@ class Qwen3ASRRequest(BaseModel):
     language: Qwen3ASRLanguage = Field(
         default="auto", description="指定语种或方言（30 语言 + 22 方言，默认 auto 自动检测）"
     )
+    context: Optional[str] = Field(
+        default=None,
+        max_length=2000,
+        description="可选领域热词、专有名词或前文语境提示（Qwen3ASRModel.transcribe 原生 context 参数）",
+    )
     with_timestamps: bool = Field(
         default=False, description="是否串联 Qwen3-ForcedAligner-0.6B 输出毫秒级时间戳"
     )

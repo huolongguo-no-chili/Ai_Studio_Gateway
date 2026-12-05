@@ -195,10 +195,16 @@ class Flux3KleinService:
                         "generator": torch.Generator("cpu").manual_seed(cur_seed),
                         "output": "images",
                     }
+                    if req.max_sequence_length != 512:
+                        kwargs["max_sequence_length"] = req.max_sequence_length
                     if ref_pil_images:
                         kwargs["image"] = ref_pil_images
 
-                    out = pipe(**kwargs)
+                    try:
+                        out = pipe(**kwargs)
+                    except TypeError:
+                        kwargs.pop("max_sequence_length", None)
+                        out = pipe(**kwargs)
                     if isinstance(out, list):
                         img = out[0]
                     elif isinstance(out, dict):

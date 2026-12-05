@@ -52,6 +52,12 @@ class BSRoFormerRequest(BaseModel):
     invert_using_spec: bool = Field(
         default=False, description="是否采用频谱反相方式计算副轨"
     )
+    use_autocast: bool = Field(
+        default=True, description="GPU 环境下启用 PyTorch 自动混合精度推理加速（CPU 自动关闭）"
+    )
+    use_soundfile: bool = Field(
+        default=False, description="使用 soundfile 写入输出音频，长音频时可避免内存溢出"
+    )
     mdxc_params: MDXCParams = Field(
         default_factory=MDXCParams, description="MDXC / RoFormer 高级推理参数"
     )

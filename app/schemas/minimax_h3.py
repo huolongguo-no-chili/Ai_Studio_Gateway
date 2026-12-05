@@ -1,10 +1,29 @@
-"""MiniMax-H3 视频生成 Schema 定义。"""
+"""MiniMax-H3 视频生成 Schema 定义（支持比例与清晰度独立字段及自定义像素）。"""
 
 from __future__ import annotations
 
-from typing import Literal, Optional
+from typing import Dict, Literal, Optional, Tuple
 
 from pydantic import BaseModel, Field
+
+MINIMAX_ASPECT_RATIOS = Literal["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"]
+MINIMAX_RESOLUTIONS = Literal["480p", "768p"]
+
+# 严格 32 倍数对齐的标准分辨率映射表 (aspect_ratio, resolution) -> (width, height)
+MINIMAX_RESOLUTION_MAP: Dict[Tuple[str, str], Tuple[int, int]] = {
+    ("16:9", "480p"): (864, 480),
+    ("9:16", "480p"): (480, 864),
+    ("1:1", "480p"): (640, 640),
+    ("4:3", "480p"): (736, 544),
+    ("3:4", "480p"): (544, 736),
+    ("21:9", "480p"): (1024, 448),
+    ("16:9", "768p"): (1344, 768),
+    ("9:16", "768p"): (768, 1344),
+    ("1:1", "768p"): (960, 960),
+    ("4:3", "768p"): (1024, 768),
+    ("3:4", "768p"): (768, 1024),
+    ("21:9", "768p"): (1536, 672),
+}
 
 MINIMAX_SAMPLERS = Literal[
     "res_multistep",
@@ -36,11 +55,21 @@ MINIMAX_SCHEDULERS = Literal[
 
 
 class MiniMaxH3Request(BaseModel):
-    """Comfy-Org/MiniMax-H3 独立视频生成请求参数。"""
+    """Comfy-Org/MiniMax-H3 (fl2va) 独立视频生成请求参数。"""
 
-    prompt: str = Field(..., min_length=1, max_length=4000, description="画面与声音提示词")
-    width: int = Field(default=864, ge=256, le=1920, description="视频宽度，自动向下对齐 32 倍数")
-    height: int = Field(default=480, ge=256, le=1920, description="视频高度，自动向下对齐 32 倍数")
+    prompt: str = Field(..., min_length=1, max_length=4000, description="画面动作与声音提示词")
+    aspect_ratio: MINIMAX_ASPECT_RATIOS = Field(
+        default="16:9", description="画面比例（当 width/height 未显式传入时生效）"
+    )
+    resolution: MINIMAX_RESOLUTIONS = Field(
+        default="480p", description="清晰度档位：480p（极速）或 768p（原生高清）"
+    )
+    width: Optional[int] = Field(
+        default=None, ge=256, le=1920, description="自定义视频宽度（可选，自动对齐 32 倍数）"
+    )
+    height: Optional[int] = Field(
+        default=None, ge=256, le=1920, description="自定义视频高度（可选，自动对齐 32 倍数）"
+    )
     duration_sec: Optional[float] = Field(
         default=5.0, ge=0.5, le=30.0, description="目标时长（秒），当 frame_length 未指定时生效"
     )
@@ -73,10 +102,14 @@ class MiniMaxH3Request(BaseModel):
     output_format: Literal["mp4", "webm"] = Field(default="mp4", description="输出视频封装格式")
 
     def resolved_width(self) -> int:
-        return max(256, (self.width // 32) * 32)
+        if self.width is not None:
+            return max(256, (self.width // 32) * 32)
+        return MINIMAX_RESOLUTION_MAP[(self.aspect_ratio, self.resolution)][0]
 
     def resolved_height(self) -> int:
-        return max(256, (self.height // 32) * 32)
+        if self.height is not None:
+            return max(256, (self.height // 32) * 32)
+        return MINIMAX_RESOLUTION_MAP[(self.aspect_ratio, self.resolution)][1]
 
     def resolved_frame_length(self) -> int:
         raw_frames = (
@@ -84,7 +117,6 @@ class MiniMaxH3Request(BaseModel):
             if self.frame_length is not None
             else max(5, round((self.duration_sec or 5.0) * self.fps))
         )
-        # 严格对齐 MiniMax-H3 的 17k + 5 时间网格
         remainder = (raw_frames - 5) % 17
         return raw_frames if remainder == 0 else raw_frames + (17 - remainder)
 

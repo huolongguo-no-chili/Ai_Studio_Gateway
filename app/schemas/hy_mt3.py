@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field, model_validator
+
+HY_MT3_FORMAT_TYPES = Literal["plain", "srt", "json", "html", "markdown"]
 
 
 class HyMT3Request(BaseModel):
@@ -19,6 +21,10 @@ class HyMT3Request(BaseModel):
     )
     target_lang: str = Field(
         default="Chinese", min_length=1, max_length=64, description="目标语种全称"
+    )
+    format_type: HY_MT3_FORMAT_TYPES = Field(
+        default="plain",
+        description="结构锁定模式：plain（纯文本）/ srt（字幕保时间码）/ json（保键名）/ html / markdown",
     )
     glossary: Optional[Dict[str, str]] = Field(
         default=None, description="术语表字典 {原术语: 目标译法}"

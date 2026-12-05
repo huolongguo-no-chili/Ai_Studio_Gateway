@@ -32,6 +32,7 @@ async def translate_text(
     summary = {
         "source_lang": req.source_lang or "auto",
         "target_lang": req.target_lang,
+        "format": req.format_type,
         "count": count,
         "glossary_terms": len(req.glossary or {}),
     }

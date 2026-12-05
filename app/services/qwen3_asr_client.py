@@ -324,6 +324,7 @@ class Qwen3IsolatedClient:
                         "asr_dir": str(settings.qwen3_asr_dir),
                         "aligner_dir": str(settings.qwen3_aligner_dir),
                         "language": req.language,
+                        "context": req.context or "",
                         "with_timestamps": need_timestamps,
                         "max_new_tokens": req.max_new_tokens,
                         "max_inference_batch_size": req.max_inference_batch_size,
@@ -352,6 +353,7 @@ class Qwen3IsolatedClient:
                     "max_new_tokens": req.max_new_tokens,
                     "max_inference_batch_size": req.max_inference_batch_size,
                     "effective_language_hint": raw.get("effective_language_hint"),
+                    "has_context": bool(req.context and req.context.strip()),
                 },
             }
         finally:
