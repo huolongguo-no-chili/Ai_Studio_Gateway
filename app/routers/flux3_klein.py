@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import uuid
 from typing import Any, Dict, List
 
 from fastapi import APIRouter, Depends, Request, Response, status
@@ -50,18 +49,6 @@ async def create_flux3_images(request: Request, response: Response) -> Dict[str,
         )
 
     base_url = build_base_url(request)
-
-    if req.sync:
-        sync_id = uuid.uuid4().hex[:12]
-        return await run_in_threadpool(
-            flux3_klein_service.generate,
-            sync_id,
-            req,
-            base_url,
-            uploaded_refs,
-        )
-
-    response.status_code = status.HTTP_202_ACCEPTED
     summary = {
         "prompt": req.prompt[:120],
         "size": f"{req.resolved_width()}x{req.resolved_height()}",
@@ -70,6 +57,32 @@ async def create_flux3_images(request: Request, response: Response) -> Dict[str,
         "refs": len(uploaded_refs) + len(req.reference_images),
         "format": req.output_format,
     }
+    request_details = {
+        **req.model_dump(exclude_none=True),
+        "_resolved": {
+            "width": req.resolved_width(),
+            "height": req.resolved_height(),
+            "uploaded_ref_count": len(uploaded_refs),
+            "total_ref_count": len(uploaded_refs) + len(req.reference_images),
+        },
+    }
+
+    if req.sync:
+        return await run_in_threadpool(
+            task_manager.record_sync,
+            "flux3_klein",
+            lambda tid: flux3_klein_service.generate(
+                task_id=tid,
+                req=req,
+                base_url=base_url,
+                uploaded_ref_files=uploaded_refs,
+            ),
+            summary,
+            "POST /api/v1/flux3-klein/generations",
+            request_details,
+        )
+
+    response.status_code = status.HTTP_202_ACCEPTED
     return task_manager.submit(
         model="flux3_klein",
         fn=lambda tid: flux3_klein_service.generate(
@@ -80,4 +93,6 @@ async def create_flux3_images(request: Request, response: Response) -> Dict[str,
         ),
         params_summary=summary,
         base_url=base_url,
+        endpoint="POST /api/v1/flux3-klein/generations",
+        request_details=request_details,
     )

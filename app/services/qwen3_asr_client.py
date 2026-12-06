@@ -18,6 +18,7 @@ VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".flv", ".ts"}
 from app.config import settings
 from app.core.media import cleanup_temp_files, resolve_media_source
 from app.core.subtitles import group_timestamps_to_segments, render_srt, render_vtt
+from app.core.task_manager import task_manager
 from app.core.vram_manager import vram_manager
 from app.errors import GatewayError
 from app.schemas.qwen3_aligner import Qwen3AlignerRequest
@@ -38,12 +39,15 @@ class Qwen3IsolatedClient:
         self._proc_lock = threading.Lock()
         self._proc: Optional[subprocess.Popen[str]] = None
         self._stderr_ring: Deque[str] = deque(maxlen=200)
+        self._asr_dev: Optional[str] = None
+        self._aligner_dev: Optional[str] = None
         vram_manager.register_model(
             model_id="qwen3_asr",
             loader=self.preload_asr,
             unloader=self.unload_asr,
             ram_loader=self.preload_asr_ram,
             ram_unloader=self.unload_asr,
+            state_probe=self.probe_asr_state,
         )
         vram_manager.register_model(
             model_id="qwen3_aligner",
@@ -51,7 +55,35 @@ class Qwen3IsolatedClient:
             unloader=self.unload_aligner,
             ram_loader=self.preload_aligner_ram,
             ram_unloader=self.unload_aligner,
+            state_probe=self.probe_aligner_state,
         )
+
+    def _is_daemon_alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def probe_asr_state(self) -> Dict[str, Any]:
+        """真实探测隔离守护进程是否存活及 Qwen3-ASR 所在设备。"""
+        if not self._is_daemon_alive():
+            self._asr_dev = None
+            self._aligner_dev = None
+            return {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
+        if self._asr_dev == "cuda":
+            return {"in_vram": True, "in_ram": False, "device_detail": "daemon:cuda"}
+        if self._asr_dev == "cpu":
+            return {"in_vram": False, "in_ram": True, "device_detail": "daemon:cpu"}
+        return {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
+
+    def probe_aligner_state(self) -> Dict[str, Any]:
+        """真实探测隔离守护进程是否存活及 Qwen3-Aligner 所在设备。"""
+        if not self._is_daemon_alive():
+            self._asr_dev = None
+            self._aligner_dev = None
+            return {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
+        if self._aligner_dev == "cuda":
+            return {"in_vram": True, "in_ram": False, "device_detail": "daemon:cuda"}
+        if self._aligner_dev == "cpu":
+            return {"in_vram": False, "in_ram": True, "device_detail": "daemon:cpu"}
+        return {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
 
     def _drain_stderr(self, stream: Any) -> None:
         """持续排空子进程 stderr，彻底杜绝 Linux 64KB PIPE 缓冲写满导致死锁。"""
@@ -214,6 +246,8 @@ class Qwen3IsolatedClient:
     def _terminate_locked(self) -> None:
         proc = self._proc
         self._proc = None
+        self._asr_dev = None
+        self._aligner_dev = None
         if proc is None:
             return
         try:
@@ -246,9 +280,10 @@ class Qwen3IsolatedClient:
 
     def unload_asr(self) -> None:
         """卸载 ASR；若 Aligner 仍常驻 RAM 则仅卸载 ASR 模块，否则直接终止守护进程回收全部内存与显存。"""
-        if self._proc is None or self._proc.poll() is not None:
+        self._asr_dev = None
+        if not self._is_daemon_alive():
             return
-        if vram_manager.is_in_ram("qwen3_aligner") or vram_manager.resident_model == "qwen3_aligner":
+        if self._aligner_dev is not None:
             try:
                 self._rpc({"cmd": "unload", "target": "asr"})
                 return
@@ -258,9 +293,10 @@ class Qwen3IsolatedClient:
 
     def unload_aligner(self) -> None:
         """卸载 Aligner；若 ASR 仍常驻 RAM 则仅卸载 Aligner 模块，否则直接终止守护进程回收全部内存与显存。"""
-        if self._proc is None or self._proc.poll() is not None:
+        self._aligner_dev = None
+        if not self._is_daemon_alive():
             return
-        if vram_manager.is_in_ram("qwen3_asr") or vram_manager.resident_model == "qwen3_asr":
+        if self._asr_dev is not None:
             try:
                 self._rpc({"cmd": "unload", "target": "aligner"})
                 return
@@ -277,7 +313,7 @@ class Qwen3IsolatedClient:
                 status_code=503,
                 details=disk,
             )
-        self._rpc(
+        data = self._rpc(
             {
                 "cmd": "preload_asr",
                 "asr_dir": str(settings.qwen3_asr_dir),
@@ -285,6 +321,10 @@ class Qwen3IsolatedClient:
                 "with_timestamps": False,
             }
         )
+        dev = str(data.get("device") or "")
+        self._asr_dev = "cuda" if dev.startswith("cuda") else "cpu"
+        if self._asr_dev == "cuda" and self._aligner_dev == "cuda":
+            self._aligner_dev = None
 
     def preload_asr_ram(self) -> None:
         disk = settings.check_model_disk_status("qwen3_asr")
@@ -303,6 +343,7 @@ class Qwen3IsolatedClient:
                 "with_timestamps": False,
             }
         )
+        self._asr_dev = "cpu"
 
     def preload_aligner(self) -> None:
         disk = settings.check_model_disk_status("qwen3_aligner")
@@ -313,12 +354,16 @@ class Qwen3IsolatedClient:
                 status_code=503,
                 details=disk,
             )
-        self._rpc(
+        data = self._rpc(
             {
                 "cmd": "preload_aligner",
                 "aligner_dir": str(settings.qwen3_aligner_dir),
             }
         )
+        dev = str(data.get("device") or "")
+        self._aligner_dev = "cuda" if dev.startswith("cuda") else "cpu"
+        if self._aligner_dev == "cuda" and self._asr_dev == "cuda":
+            self._asr_dev = None
 
     def preload_aligner_ram(self) -> None:
         disk = settings.check_model_disk_status("qwen3_aligner")
@@ -335,11 +380,13 @@ class Qwen3IsolatedClient:
                 "aligner_dir": str(settings.qwen3_aligner_dir),
             }
         )
+        self._aligner_dev = "cpu"
 
     def transcribe(
         self,
         req: Qwen3ASRRequest,
         uploaded_file: Optional[str] = None,
+        task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """执行 Qwen3-ASR-1.7B 语音识别，并按需串联 ForcedAligner 与字幕导出。"""
         t0 = time.perf_counter()
@@ -379,6 +426,11 @@ class Qwen3IsolatedClient:
                         status_code=503,
                         details=disk,
                     )
+                task_manager.add_event(
+                    task_id,
+                    "隔离推理",
+                    f"通过隔离 Python 3.12 守护进程执行 Qwen3-ASR（语种={req.language or 'auto'} · 时间戳={'开' if need_timestamps else '关'}）",
+                )
                 raw = self._rpc(
                     {
                         "cmd": "transcribe",
@@ -392,6 +444,9 @@ class Qwen3IsolatedClient:
                         "max_inference_batch_size": req.max_inference_batch_size,
                     }
                 )
+                self._asr_dev = "cuda"
+                if self._aligner_dev == "cuda":
+                    self._aligner_dev = None
 
             text = str(raw.get("text", "")).strip()
             timestamps = list(raw.get("timestamps", []))
@@ -425,6 +480,7 @@ class Qwen3IsolatedClient:
         self,
         req: Qwen3AlignerRequest,
         uploaded_file: Optional[str] = None,
+        task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """独立调用 Qwen3-ForcedAligner-0.6B 执行毫秒级音文强制对齐（不运行 ASR）。"""
         t0 = time.perf_counter()
@@ -452,6 +508,11 @@ class Qwen3IsolatedClient:
                         status_code=503,
                         details=disk,
                     )
+                task_manager.add_event(
+                    task_id,
+                    "隔离对齐",
+                    f"通过隔离守护进程执行 ForcedAligner（语种={req.language} · 粒度={req.granularity} · 文本 {len(req.text)} 字）",
+                )
                 raw = self._rpc(
                     {
                         "cmd": "align",
@@ -462,6 +523,9 @@ class Qwen3IsolatedClient:
                         "granularity": req.granularity,
                     }
                 )
+                self._aligner_dev = "cuda"
+                if self._asr_dev == "cuda":
+                    self._asr_dev = None
 
             alignments = list(raw.get("alignments", []))
             segments = group_timestamps_to_segments(alignments)

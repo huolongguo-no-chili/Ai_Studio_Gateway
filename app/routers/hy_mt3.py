@@ -23,11 +23,6 @@ async def translate_text(
     使用 tencent/Hy-MT3-7B 执行单条或批量多语种高质量翻译。
     支持术语表锁定（glossary）、背景上下文（context）及完整采样超参。
     """
-    if req.sync:
-        return await run_in_threadpool(hy_mt3_service.translate, req)
-
-    response.status_code = status.HTTP_202_ACCEPTED
-    base_url = build_base_url(request)
     count = len(req.texts) if req.texts else 1
     summary = {
         "source_lang": req.source_lang or "auto",
@@ -36,9 +31,31 @@ async def translate_text(
         "count": count,
         "glossary_terms": len(req.glossary or {}),
     }
+    request_details = {
+        **req.model_dump(exclude_none=True),
+        "_resolved": {
+            "batch_mode": bool(req.texts),
+            "item_count": count,
+        },
+    }
+
+    if req.sync:
+        return await run_in_threadpool(
+            task_manager.record_sync,
+            "hy_mt3",
+            lambda tid: hy_mt3_service.translate(req, task_id=tid),
+            summary,
+            "POST /api/v1/hy-mt3/translations",
+            request_details,
+        )
+
+    response.status_code = status.HTTP_202_ACCEPTED
+    base_url = build_base_url(request)
     return task_manager.submit(
         model="hy_mt3",
-        fn=lambda _tid: hy_mt3_service.translate(req),
+        fn=lambda tid: hy_mt3_service.translate(req, task_id=tid),
         params_summary=summary,
         base_url=base_url,
+        endpoint="POST /api/v1/hy-mt3/translations",
+        request_details=request_details,
     )

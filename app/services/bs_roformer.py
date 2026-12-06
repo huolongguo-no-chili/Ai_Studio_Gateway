@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from app.auth import build_file_url
 from app.config import settings
 from app.core.media import cleanup_temp_files, resolve_media_source
+from app.core.task_manager import task_manager
 from app.core.vram_manager import free_cuda_memory, free_ram_memory, vram_manager
 from app.errors import GatewayError
 from app.schemas.bs_roformer import BSRoFormerRequest
@@ -25,15 +26,47 @@ class BSRoFormerService:
     def __init__(self) -> None:
         self._separator: Any = None
         self._config_sig: Optional[Tuple[Any, ...]] = None
+        self._device_mode: Optional[str] = None  # "vram" | "ram" | None
         vram_manager.register_model(
             model_id="bs_roformer",
             loader=self.preload,
             unloader=self.unload,
             ram_loader=self.load_to_ram,
             ram_unloader=self.unload,
+            state_probe=self.probe_state,
         )
 
-    def _build_separator(self, sig: Tuple[Any, ...], work_dir: str, req: Optional[BSRoFormerRequest]) -> Any:
+    def probe_state(self) -> Dict[str, Any]:
+        """真实探测 BS-RoFormer 分离器对象与模型权重张量当前物理设备。"""
+        if self._separator is None:
+            self._device_mode = None
+            return {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
+        # 优先探测底层 PyTorch 权重张量的真实物理设备，杜绝假状态
+        model_inst = getattr(self._separator, "model_instance", None)
+        inner = getattr(model_inst, "model_run", None) or getattr(model_inst, "model", None)
+        if inner is not None and hasattr(inner, "parameters"):
+            try:
+                dev_type = next(inner.parameters()).device.type
+                if dev_type == "cuda":
+                    self._device_mode = "vram"
+                    return {"in_vram": True, "in_ram": False, "device_detail": "cuda:0"}
+                self._device_mode = "ram"
+                return {"in_vram": False, "in_ram": True, "device_detail": "cpu:ram"}
+            except Exception:
+                pass
+        if self._device_mode == "vram":
+            return {"in_vram": True, "in_ram": False, "device_detail": "cuda:0"}
+        if self._device_mode == "ram":
+            return {"in_vram": False, "in_ram": True, "device_detail": "cpu:ram"}
+        return {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
+
+    def _build_separator(
+        self,
+        sig: Tuple[Any, ...],
+        work_dir: str,
+        req: Optional[BSRoFormerRequest],
+        force_cpu: bool = False,
+    ) -> Any:
         disk = settings.check_model_disk_status("bs_roformer")
         if not disk["disk_ready"]:
             raise GatewayError(
@@ -55,7 +88,7 @@ class BSRoFormerService:
 
         self.unload()
         free_cuda_memory()
-        has_cuda = bool(torch.cuda.is_available())
+        has_cuda = bool(torch.cuda.is_available() and not force_cpu)
 
         if req is None:
             raw_kwargs: Dict[str, Any] = {
@@ -68,6 +101,7 @@ class BSRoFormerService:
                 "invert_using_spec": False,
                 "use_autocast": has_cuda,
                 "use_soundfile": False,
+                "use_cpu": force_cpu,
                 "mdxc_params": {
                     "segment_size": 256,
                     "override_model_segment_size": False,
@@ -90,6 +124,7 @@ class BSRoFormerService:
                 "invert_using_spec": req.invert_using_spec,
                 "use_autocast": bool(req.use_autocast and has_cuda),
                 "use_soundfile": bool(req.use_soundfile),
+                "use_cpu": force_cpu,
                 "mdxc_params": req.mdxc_params.model_dump(),
             }
 
@@ -104,18 +139,21 @@ class BSRoFormerService:
         sep.load_model(model_filename=settings.bs_roformer_ckpt)
         self._separator = sep
         self._config_sig = sig
+        self._device_mode = "ram" if (force_cpu or not torch.cuda.is_available()) else "vram"
         return sep
 
     def preload(self) -> None:
         settings.ensure_runtime_dirs()
         default_sig = ("wav", None, 44100, None, 0.9, 0.0, False, True, False, 256, False, 8, 1, 0)
-        self._build_separator(default_sig, str(settings.output_dir), None)
-        logger.info("BS-RoFormer Viperx-1297 预热加载完成")
+        self._build_separator(default_sig, str(settings.output_dir), None, force_cpu=False)
+        logger.info("BS-RoFormer Viperx-1297 预热加载完成 (%s)", self._device_mode)
 
     def load_to_ram(self) -> None:
-        """将 BS-RoFormer 模型加载（或撤回）至系统内存 CPU RAM，不占 GPU 显存。"""
+        """将 BS-RoFormer 模型直接加载（或撤回）至系统内存 CPU RAM，不占 GPU 显存。"""
+        settings.ensure_runtime_dirs()
         if self._separator is None:
-            self.preload()
+            ram_sig = ("ram", "wav", None, 44100, None, 0.9, 0.0, False, False, False, 256, False, 8, 1, 0)
+            self._build_separator(ram_sig, str(settings.output_dir), None, force_cpu=True)
         model_inst = getattr(self._separator, "model_instance", None)
         inner = getattr(model_inst, "model_run", None) or getattr(model_inst, "model", None)
         if inner is not None and hasattr(inner, "to"):
@@ -123,14 +161,15 @@ class BSRoFormerService:
                 inner.to("cpu")
             except Exception:
                 pass
-        # 重置配置签名以确保下次 GPU 推理自动迁回 CUDA
         self._config_sig = None
+        self._device_mode = "ram"
         free_cuda_memory()
         logger.info("BS-RoFormer 已常驻系统内存 (RAM)，GPU 显存已清空")
 
     def unload(self) -> None:
         self._separator = None
         self._config_sig = None
+        self._device_mode = None
         free_cuda_memory()
         free_ram_memory()
 
@@ -189,6 +228,11 @@ class BSRoFormerService:
             )
 
             with vram_manager.acquire("bs_roformer", auto_load=False):
+                task_manager.add_event(
+                    task_id,
+                    "模型分离",
+                    f"加载/复用 BS-RoFormer（格式={req.output_format.upper()} · {req.sample_rate}Hz · overlap={req.mdxc_params.overlap}）",
+                )
                 sep = self._build_separator(sig, str(work_dir), req)
                 raw_outputs = sep.separate(audio_path)
 

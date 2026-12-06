@@ -7,6 +7,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from app.config import settings
+from app.core.task_manager import task_manager
 from app.core.vram_manager import free_cuda_memory, free_ram_memory, vram_manager
 from app.errors import GatewayError
 from app.schemas.hy_mt3 import HyMT3Request
@@ -78,7 +79,20 @@ class HyMT3Service:
             unloader=self.unload,
             ram_loader=self.load_to_ram,
             ram_unloader=self.unload,
+            state_probe=self.probe_state,
         )
+
+    def probe_state(self) -> Dict[str, Any]:
+        """真实探测 Hy-MT3-7B 模型权重张量当前所在物理设备（cuda 或 cpu）。"""
+        if self._model is None or self._tokenizer is None:
+            return {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
+        try:
+            dev_type = next(self._model.parameters()).device.type
+        except Exception:
+            dev_type = "cuda" if (self._device or "").startswith("cuda") else "cpu"
+        if dev_type == "cuda":
+            return {"in_vram": True, "in_ram": False, "device_detail": "cuda:0"}
+        return {"in_vram": False, "in_ram": True, "device_detail": "cpu:ram"}
 
     def load(self) -> None:
         import torch
@@ -259,13 +273,18 @@ class HyMT3Service:
 
         return "\n\n".join(parts)
 
-    def translate(self, req: HyMT3Request) -> Dict[str, Any]:
+    def translate(self, req: HyMT3Request, task_id: Optional[str] = None) -> Dict[str, Any]:
         """执行单条或批量（字幕场景）翻译。"""
         import torch
 
         t0 = time.perf_counter()
         is_batch = req.texts is not None and len(req.texts) > 0
         source_items: List[str] = list(req.texts) if is_batch else [req.text or ""]
+        task_manager.add_event(
+            task_id,
+            "构建指令",
+            f"源语={req.source_lang or '自动检测'} -> 目标语={req.target_lang} · 格式={req.format_type} · 共 {len(source_items)} 条",
+        )
 
         # 空行/纯空白条目原样保留，避免送入 LLM 产生幻觉
         non_empty_indices: List[int] = [
@@ -288,6 +307,7 @@ class HyMT3Service:
         batch_size = 8
 
         with vram_manager.acquire("hy_mt3", auto_load=True):
+            task_manager.add_event(task_id, "模型推理", f"Hy-MT3-7B 已就绪（设备 {self._device or 'cuda'}），开始翻译 {len(prompts)} 条非空文本")
             tok = self._tokenizer
             mdl = self._model
 

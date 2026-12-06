@@ -67,14 +67,16 @@ async def system_health(
 
 
 def _collect_models_list(force_disk_refresh: bool) -> Dict[str, Any]:
+    real_states = vram_manager.reconcile_all_states()
     resident = vram_manager.resident_model
     ram_models = vram_manager.ram_models
-    ram_set = set(ram_models)
     items: List[ModelStatusItem] = []
     for model_id, spec in settings.model_specs.items():
         disk = settings.check_model_disk_status(model_id, force=force_disk_refresh)
-        in_vram = resident == model_id
-        in_ram = model_id in ram_set
+        st = real_states.get(model_id, {})
+        in_vram = bool(st.get("in_vram", resident == model_id))
+        in_ram = bool(st.get("in_ram", model_id in ram_models)) and not in_vram
+        device_detail = str(st.get("device_detail") or ("vram" if in_vram else ("ram" if in_ram else "unloaded")))
         items.append(
             ModelStatusItem(
                 id=spec.id,
@@ -90,6 +92,7 @@ def _collect_models_list(force_disk_refresh: bool) -> Dict[str, Any]:
                 resident=in_vram,
                 in_vram=in_vram,
                 in_ram=in_ram,
+                device_detail=device_detail,
                 model_dir=str(disk["model_dir"]),
                 missing_files=list(disk["missing_files"]),
             )
