@@ -153,7 +153,6 @@ window.GATEWAY_SPECS = (() => {
       actionLabel: "生成视频",
       contentTypeHint: "JSON / Multipart",
       respModeHint: "202 异步队列",
-      archNote: "ComfyUI 原生量化管线（INT8 DiT + NVFP4 Qwen3-VL + Video/Audio VAE）；CFG-distilled 架构（BasicGuider），无需负向提示词与 CFG 参数。",
       // [field, tier, type, defaultVal, desc]
       reqParams: [
         ["prompt", "主要", "string", "必填", "画面动作、镜头运动与环境声音描述（1..4000 字符）"],
@@ -261,7 +260,6 @@ window.GATEWAY_SPECS = (() => {
       actionLabel: "生成图像",
       contentTypeHint: "JSON / Multipart",
       respModeHint: "200 同步 / 202 异步",
-      archNote: "BF16 蒸馏版单文件 DiT + Flux2 VAE + Qwen3-VL 文本编码器，启用 auto_cpu_offload 适配 22GB L4；蒸馏版为 guidance-free，无需 guidance_scale。",
       reqParams: [
         ["prompt", "主要", "string", "必填", "画面描述或编辑指令（1..8000 字符），多图编辑可引用 <ref_image_0>..<ref_image_9>"],
         ["resolution", "主要", "enum", "1K", "清晰度档位：1K（标准高速）| 2K（超清原生），未指定 width/height 时生效"],
@@ -345,7 +343,6 @@ window.GATEWAY_SPECS = (() => {
       actionLabel: "开始翻译",
       contentTypeHint: "application/json",
       respModeHint: "200 同步 / 202 异步",
-      archNote: "Tencent Hunyuan MT3 7B BF16 模型，遵循官方中/英双语指令模板，内置空行保护与批量推理，支持 102 语种全称直传。",
       reqParams: [
         ["text", "主要", "string?", "null", "单条待翻译文本（与 texts 二选一必填）"],
         ["texts", "主要", "string[]?", "null", "批量待翻译文本数组（≤200 条，空行原样保留不幻觉）"],
@@ -407,7 +404,6 @@ window.GATEWAY_SPECS = (() => {
       actionLabel: "开始识别",
       contentTypeHint: "JSON / Multipart",
       respModeHint: "json | text | srt | vtt",
-      archNote: "隔离运行在 Python 3.12 常驻守护进程（热驻留免重复加载）；支持音频及 MP4/MOV/MKV/WebM 视频输入（服务端自动 ffmpeg 提取 16kHz 单声道 WAV）。",
       reqParams: [
         ["audio / file", "主要", "url|b64|file", "必填", "音视频输入（JSON 可传 audio / audio_url / audio_base64；multipart 传 file）"],
         ["language", "主要", "enum", "auto", "auto 自动检测 + 30 种核心语言 + 22 种中文方言"],
@@ -479,7 +475,6 @@ window.GATEWAY_SPECS = (() => {
       actionLabel: "开始对齐",
       contentTypeHint: "JSON / Multipart",
       respModeHint: "json | srt | vtt",
-      archNote: "独立调用 Qwen3ForcedAligner 0.6B（不加载 1.7B ASR 权重，显存极省），严格按官方支持的 11 种语言执行强制对齐。",
       reqParams: [
         ["audio / file", "主要", "url|b64|file", "必填", "音视频输入（JSON 可传 audio / audio_url / audio_base64；multipart 传 file）"],
         ["text", "主要", "string", "必填", "已知台词或歌词原文（1..20000 字符，严格忠于原词不改写）"],
@@ -544,7 +539,6 @@ window.GATEWAY_SPECS = (() => {
       actionLabel: "分离音轨",
       contentTypeHint: "JSON / Multipart",
       respModeHint: "200 同步 / 202 异步",
-      archNote: "基于 python-audio-separator[gpu] 驱动 Viperx-1297 权重，同参数签名自动热复用显存实例；兼容嵌套 mdxc_params 与 multipart 平铺字段。",
       reqParams: [
         ["audio / file", "主要", "url|b64|file", "必填", "音视频输入（JSON 可传 audio / audio_url / audio_base64；multipart 传 file）"],
         ["output_format", "主要", "enum", "wav", "输出音频格式：wav（无损）| flac（无损压缩）| mp3 | m4a"],
