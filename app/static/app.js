@@ -555,14 +555,15 @@
 
     let ramBtn = "";
     if (isThisRamLoad) {
-      ramBtn = `<button type="button" class="res-btn busy-op" disabled>入驻内存 ${opSec}s...</button>`;
+      ramBtn = `<button type="button" class="res-btn busy-op" disabled>转入内存 ${opSec}s...</button>`;
     } else if (isThisRamUnload) {
       ramBtn = `<button type="button" class="res-btn busy-op" disabled>卸载内存 ${opSec}s...</button>`;
     } else if (inRam) {
       ramBtn = `<button type="button" class="res-btn active-ram" data-unload-ram="${id}" ${opRunning ? "disabled" : ""} title="从系统内存彻底卸载并归还操作系统">卸载内存</button>`;
     } else {
       const cls = diskReady ? "res-btn" : "res-btn unready";
-      ramBtn = `<button type="button" class="${cls}" data-preload-ram="${id}" ${opRunning ? "disabled" : ""} title="${diskReady ? "后台入驻（或从显存撤回至）系统内存 RAM，0 显存占用" : "当前环境未检测到该模型权重，点击查看缺失详情"}">入驻内存</button>`;
+      const label = inVram ? "转入内存" : "入驻内存";
+      ramBtn = `<button type="button" class="${cls}" data-preload-ram="${id}" ${opRunning ? "disabled" : ""} title="${diskReady ? (inVram ? "从 GPU 显存撤回至系统内存 RAM 保留，立刻腾空显存" : "后台加载到系统内存 RAM 常驻，0 显存占用") : "当前环境未检测到该模型权重，点击查看缺失详情"}">${label}</button>`;
     }
 
     return `${vramBtn}${ramBtn}`;

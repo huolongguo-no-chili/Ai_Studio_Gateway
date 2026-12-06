@@ -264,10 +264,12 @@ class VRAMManager:
                             loader()
                         self._resident_model = model_id
                         self._resident_since = time.time()
+                        self._ram_models.pop(model_id, None)
                 yield
                 if not was_resident and not auto_load:
                     self._resident_model = model_id
                     self._resident_since = time.time()
+                    self._ram_models.pop(model_id, None)
             finally:
                 self._busy = False
                 self._active_model = None
