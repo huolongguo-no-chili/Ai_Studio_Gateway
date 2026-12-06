@@ -27,7 +27,10 @@ app/
 └── static/                 # Google Gemini / Material 3 控制台 (index.html / styles.css / specs.js / app.js)
 scripts/
 ├── setup_colab.sh          # Colab 一键依赖与隔离环境初始化
-└── local_gateway.sh        # 本地静默后台启停管理脚本（唯一推荐本地启动方式）
+├── local_gateway.sh        # 本地静默后台启停管理脚本（唯一推荐本地启动方式）
+└── colab_remote.sh         # Google Colab CLI 远程免网页运维与部署脚本
+.agents/skills/
+└── colab-operator/SKILL.md # 项目级 Colab CLI 远程运维 Skill（反重力自动发现）
 ```
 
 ---
@@ -105,7 +108,22 @@ scripts/
 
 ---
 
-## 7. 协作流程、语言与 Git 提交规范
+## 7. Google Colab CLI 远程运维与防误扣费红线
+
+本项目已接入官方 `google-colab-cli`（`/Users/soul/.local/bin/colab`）并配套封装了 [scripts/colab_remote.sh](scripts/colab_remote.sh) 与项目级 Skill [.agents/skills/colab-operator/SKILL.md](.agents/skills/colab-operator/SKILL.md)，可免开网页直接部署与诊断云端 GPU 网关：
+
+1. **计算单元防误耗铁律**：
+   - 严禁 Agent 在**未经用户明确确认**的情况下执行 `new`（创建新计费 GPU 会话）、切换高价显卡（`A100` / `H100` / `G4`）或 `stop`（销毁现有运行时）。
+   - 只读诊断命令（`whoami`、`usage`、`sessions`、`status`、`health`、`logs`）及经用户确认的热更新（`deploy`、`restart`）可直接执行。
+2. **禁止在无 TTY 终端运行交互命令**：
+   - `colab drivemount`、`colab repl`、`colab auth`、裸 `colab ssh` 均依赖终端交互，必须交由用户本人在本地终端执行（首次 OAuth2 授权与 Google Drive 挂载均由用户亲自完成）。
+3. **长任务与后台进程规范**：
+   - 直接调用 `colab exec` 执行依赖安装或部署时必须传 `--timeout 0`（避免默认 30s 无输出超时）；
+   - 远端启动 `uvicorn` 与 `cloudflared` 须使用 `start_new_session=True` + 独立日志文件句柄，确保 `colab exec` 退出后服务稳定常驻。
+
+---
+
+## 8. 协作流程、语言与 Git 提交规范
 
 1. **语言规范**：所有思考规划、交互回复、代码注释与项目文档默认始终使用**简体中文**。
 2. **格式与代理策略**：
