@@ -57,9 +57,13 @@ class Qwen3IsolatedClient:
             ram_unloader=self.unload_aligner,
             state_probe=self.probe_aligner_state,
         )
+        vram_manager.register_subservice("asr_daemon", self.daemon_status)
 
     def _is_daemon_alive(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
+
+    def daemon_status(self) -> str:
+        return "running" if self._is_daemon_alive() else "stopped"
 
     def probe_asr_state(self) -> Dict[str, Any]:
         """真实探测隔离守护进程是否存活及 Qwen3-ASR 所在设备。"""
@@ -444,8 +448,9 @@ class Qwen3IsolatedClient:
                         "max_inference_batch_size": req.max_inference_batch_size,
                     }
                 )
-                self._asr_dev = "cuda"
-                if self._aligner_dev == "cuda":
+                dev = str(raw.get("device") or "")
+                self._asr_dev = "cuda" if dev.startswith("cuda") else "cpu"
+                if self._asr_dev == "cuda" and self._aligner_dev == "cuda":
                     self._aligner_dev = None
 
             text = str(raw.get("text", "")).strip()
@@ -523,8 +528,9 @@ class Qwen3IsolatedClient:
                         "granularity": req.granularity,
                     }
                 )
-                self._aligner_dev = "cuda"
-                if self._asr_dev == "cuda":
+                dev = str(raw.get("device") or "")
+                self._aligner_dev = "cuda" if dev.startswith("cuda") else "cpu"
+                if self._aligner_dev == "cuda" and self._asr_dev == "cuda":
                     self._asr_dev = None
 
             alignments = list(raw.get("alignments", []))

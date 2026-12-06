@@ -86,16 +86,22 @@ class SystemHealthResponse(BaseModel):
     vram_free_gb: float
     vram_total_gb: float
     vram_utilization_pct: float
+    gpu_utilization_pct: float = 0.0
     ram_used_gb: float
     ram_free_gb: float
     ram_total_gb: float
     ram_utilization_pct: float
+    disk_used_gb: float = 0.0
+    disk_free_gb: float = 0.0
+    disk_total_gb: float = 0.0
+    disk_utilization_pct: float = 0.0
     resident_model: Optional[str] = None
     resident_since: Optional[float] = None
     ram_models: List[str] = Field(default_factory=list)
     busy: bool = False
     active_model: Optional[str] = None
     resource_op: Optional[ResourceOpStatus] = None
+    subservices: Dict[str, str] = Field(default_factory=dict)
     queue_length: int
     running_tasks: int
     total_tasks: int

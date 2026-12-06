@@ -371,6 +371,7 @@ def main() -> None:
                             "effective_language_hint": lang_param,
                             "text": getattr(r, "text", "") or "",
                             "timestamps": ts_items,
+                            "device": state.asr_device,
                         },
                     }
                 )
@@ -393,6 +394,7 @@ def main() -> None:
                             "language": req["language"],
                             "granularity": granularity,
                             "alignments": items,
+                            "device": state.aligner_device,
                         },
                     }
                 )

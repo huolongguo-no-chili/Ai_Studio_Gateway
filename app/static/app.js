@@ -144,6 +144,7 @@
     resourceOp: null,
     lastNotifiedOpId: null,
     opPollTimer: null,
+    taskListPollTimer: null,
     statusInFlight: false,
     modalTaskId: null,
     modalPollTimer: null,
@@ -675,15 +676,30 @@
     });
   }
 
+  function formatVramBadgeLabel(devDetail) {
+    const d = String(devDetail || "");
+    if (d.includes("offload")) {
+      return {
+        label: "动态显存",
+        tip: `物理模式: ${d}（权重常驻系统内存，推理时按层自动调度至 GPU 防 OOM）`,
+      };
+    }
+    return {
+      label: "显存驻留",
+      tip: `真实物理位置: ${d || "vram"}`,
+    };
+  }
+
   function renderOverview(h, latency) {
     const hasCuda = Boolean(h.cuda_available && Number(h.vram_total_gb || 0) > 0);
     const vTotal = Number(h.vram_total_gb || 0);
     const vUsed = Number(h.vram_used_gb || 0);
     const vPct = Math.min(100, Math.max(0, Number(h.vram_utilization_pct || 0)));
+    const gpuUtil = Math.min(100, Math.max(0, Number(h.gpu_utilization_pct || 0)));
     $("ovVram").textContent = hasCuda ? `${vUsed.toFixed(2)} / ${vTotal.toFixed(2)} GB` : "无独立显存";
     $("ovVramBar").style.width = `${vPct}%`;
     $("ovVramSub").textContent = hasCuda
-      ? `${h.gpu_name} · 已用 ${vPct.toFixed(1)}%`
+      ? `${h.gpu_name} · 显存 ${vPct.toFixed(1)}% · 算力 ${gpuUtil.toFixed(0)}%`
       : `本地 CPU 环境 · 响应 ${latency} ms`;
 
     const rTotal = Number(h.ram_total_gb || 0);
@@ -703,11 +719,26 @@
     $("ovResident").textContent = h.resident_model && MODELS[h.resident_model]
       ? MODELS[h.resident_model].shortName
       : "显存空闲";
+
+    const diskFree = Number(h.disk_free_gb || 0);
+    const diskTotal = Number(h.disk_total_gb || 0);
+    const subSvc = h.subservices || {};
+    const activeSub = [];
+    if (subSvc.comfyui && subSvc.comfyui !== "stopped") {
+      activeSub.push(subSvc.comfyui === "busy" ? "ComfyUI 繁忙" : "ComfyUI 在线");
+    }
+    if (subSvc.asr_daemon === "running") activeSub.push("ASR 守护在线");
+    const envMeta = [
+      `响应 ${latency}ms`,
+      diskTotal > 0 ? `磁盘余 ${diskFree.toFixed(0)}G` : "",
+      activeSub.length ? activeSub.join(" / ") : "",
+    ].filter(Boolean).join(" · ");
+
     $("ovBusy").textContent = opRunning
       ? `后台执行中：${op.message || ""} (${Math.floor(Number(op.elapsed_sec || 0))}s)`
       : h.busy
       ? `推理中: ${h.active_model || ""}`
-      : `服务在线 · 响应 ${latency} ms`;
+      : envMeta;
     $("ovQueue").textContent = String((h.queue_length || 0) + (h.running_tasks || 0));
     $("ovRunning").textContent = `排队 ${h.queue_length || 0} · 运行 ${h.running_tasks || 0}`;
 
@@ -723,7 +754,8 @@
       const devDetail = meta.device_detail || "";
       const badges = [];
       if (inVram) {
-        badges.push(`<span class="badge ok" title="真实物理位置: ${esc(devDetail || "vram")}">显存驻留</span>`);
+        const vb = formatVramBadgeLabel(devDetail);
+        badges.push(`<span class="badge ok" title="${esc(vb.tip)}">${esc(vb.label)}</span>`);
       } else if (inRam) {
         badges.push(`<span class="badge accent" title="真实物理位置: ${esc(devDetail || "cpu:ram")}">内存常驻</span>`);
       } else {
@@ -1713,7 +1745,8 @@
         const devDetail = meta.device_detail || "";
         const list = [];
         if (inVram) {
-          list.push(`<span class="badge ok" title="真实物理位置: ${esc(devDetail || "vram")}">显存驻留${devDetail && devDetail !== "unloaded" ? ` · ${esc(devDetail)}` : ""}</span>`);
+          const vb = formatVramBadgeLabel(devDetail);
+          list.push(`<span class="badge ok" title="${esc(vb.tip)}">${esc(vb.label)}${devDetail && devDetail !== "unloaded" ? ` · ${esc(devDetail)}` : ""}</span>`);
         } else if (inRam) {
           list.push(`<span class="badge accent" title="真实物理位置: ${esc(devDetail || "cpu:ram")}">内存常驻${devDetail && devDetail !== "unloaded" ? ` · ${esc(devDetail)}` : ""}</span>`);
         } else {
@@ -2684,6 +2717,26 @@
   }
 
   /* ================= 任务队列与高质感任务详情弹窗 ================= */
+  function syncTaskListAutoRefresh() {
+    const hasActive = appState.tasksList.some((t) => t.status === "queued" || t.status === "running");
+    if (appState.route === "tasks" && hasActive) {
+      if (!appState.taskListPollTimer) {
+        appState.taskListPollTimer = setInterval(() => {
+          if (document.hidden || appState.route !== "tasks") {
+            clearInterval(appState.taskListPollTimer);
+            appState.taskListPollTimer = null;
+            return;
+          }
+          refreshTasks();
+          refreshAllStatus(false, false);
+        }, 3000);
+      }
+    } else if (appState.taskListPollTimer) {
+      clearInterval(appState.taskListPollTimer);
+      appState.taskListPollTimer = null;
+    }
+  }
+
   async function refreshTasks() {
     try {
       const qs = new URLSearchParams({ limit: "100" });
@@ -2693,6 +2746,7 @@
       const data = await r.json();
       appState.tasksList = data.tasks || [];
       renderTasksTable();
+      syncTaskListAutoRefresh();
     } catch (err) {
       $("tasksTableBody").innerHTML = `<tr><td colspan="7" class="mono">${esc(err.message)}</td></tr>`;
     }
