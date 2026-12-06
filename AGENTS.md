@@ -36,5 +36,5 @@
 
 ## 5. 仓库特有验证与提交注意
 
-- 修改后执行 `python3 -m py_compile ...`、`node --check app/static/specs.js app/static/app.js` 与回归测试，UI 改动用内置浏览器验收。
+- 修改后仅通过命令行执行 `python3 -m py_compile ...`、`node --check app/static/specs.js app/static/app.js` 与自动化回归测试，**严禁主动调用浏览器工具或操作用户电脑**（前端界面由用户自行刷新确认）。
 - 本仓库位于外接盘，提交前检查 `git status`，严禁暂存 `._*`、`.DS_Store`、`*.log`；未获要求不主动 `git push`。
