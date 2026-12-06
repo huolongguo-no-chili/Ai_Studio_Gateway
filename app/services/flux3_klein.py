@@ -12,6 +12,7 @@ from PIL import Image
 from app.auth import build_file_url
 from app.config import settings
 from app.core.media import cleanup_temp_files, resolve_media_source
+from app.core.task_manager import task_manager
 from app.core.vram_manager import free_cuda_memory, free_ram_memory, vram_manager
 from app.errors import GatewayError
 from app.schemas.flux3_klein import Flux3KleinRequest
@@ -151,7 +152,16 @@ class Flux3KleinService:
             unloader=self.unload,
             ram_loader=self.load_to_ram,
             ram_unloader=self.unload,
+            state_probe=self.probe_state,
         )
+
+    def probe_state(self) -> Dict[str, Any]:
+        """真实探测 FLUX.3 Pipeline 是否在内存中存活以及是否激活 GPU 调度。"""
+        if self._pipe is None:
+            return {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
+        if self._gpu_enabled:
+            return {"in_vram": True, "in_ram": False, "device_detail": "cuda:auto_offload"}
+        return {"in_vram": False, "in_ram": True, "device_detail": "cpu:ram"}
 
     def _build_pipeline(self, enable_cuda_offload: bool) -> None:
         disk = settings.check_model_disk_status("flux3_klein")
@@ -235,6 +245,11 @@ class Flux3KleinService:
         """将 FLUX.3 Klein 加载（或从 GPU 撤回）至系统内存 CPU RAM，释放全部 GPU 显存。"""
         if self._pipe is not None:
             # 将任意仍在 CUDA 上的子组件安全迁回 CPU RAM
+            if self._manager is not None and hasattr(self._manager, "disable_auto_cpu_offload"):
+                try:
+                    self._manager.disable_auto_cpu_offload()
+                except Exception:
+                    pass
             for attr in ("transformer", "vae", "text_encoder"):
                 comp = getattr(self._pipe, attr, None)
                 if comp is not None and hasattr(comp, "to"):
@@ -324,8 +339,14 @@ class Flux3KleinService:
             settings.ensure_runtime_dirs()
             ext = "jpg" if req.output_format == "jpeg" else req.output_format
             images_out: List[Dict[str, Any]] = []
+            task_manager.add_event(
+                task_id,
+                "解析参数",
+                f"{width}×{height} · {req.num_inference_steps} 步 · {req.num_images} 张 · 参考图 {len(ref_pil_images)} 张 · 起始 seed={base_seed}",
+            )
 
             with vram_manager.acquire("flux3_klein", auto_load=True):
+                task_manager.add_event(task_id, "模型就绪", "FLUX.3 Image Klein Pipeline 已在 GPU 显存调度就绪，开始生成")
                 pipe = self._pipe
                 for idx in range(req.num_images):
                     cur_seed = (base_seed + idx) % (2**31)
@@ -369,6 +390,12 @@ class Flux3KleinService:
                             "height": img.height,
                             "format": req.output_format,
                         }
+                    )
+                    task_manager.add_event(
+                        task_id,
+                        "产物落盘",
+                        f"已生成第 {idx + 1}/{req.num_images} 张图像 ({img.width}×{img.height} · seed={cur_seed} · {fname})",
+                        status="ok",
                     )
 
             elapsed = round(time.perf_counter() - t0, 2)

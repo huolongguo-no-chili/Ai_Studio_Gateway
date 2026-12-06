@@ -145,6 +145,9 @@
     lastNotifiedOpId: null,
     opPollTimer: null,
     statusInFlight: false,
+    modalTaskId: null,
+    modalPollTimer: null,
+    modalTaskData: null,
     forms: defaultFormState(),
     runs: {},
   };
@@ -226,6 +229,94 @@
 
   function fmtTime(ts) {
     return ts ? new Date(ts * 1000).toLocaleTimeString([], { hour12: false }) : "--";
+  }
+
+  function statusMeta(st) {
+    if (st === "succeeded") return { label: "已完成", cls: "ok" };
+    if (st === "failed") return { label: "失败", cls: "err" };
+    if (st === "running") return { label: "运行中", cls: "warn" };
+    if (st === "queued") return { label: "排队中", cls: "warn" };
+    return { label: st || "未知", cls: "" };
+  }
+
+  function resolveMediaUrl(url) {
+    if (!url) return "";
+    const s = String(url).trim();
+    if (/^https?:\/\//i.test(s) || s.startsWith("data:") || s.startsWith("blob:")) return s;
+    return `${appState.origin}${s.startsWith("/") ? s : `/${s}`}`;
+  }
+
+  /* 安全 JSON 语法高亮（先整体 esc 防 XSS，再对标准 JSON token 着色） */
+  function highlightJson(value) {
+    let raw = "";
+    try {
+      raw = typeof value === "string" ? value : JSON.stringify(value ?? {}, null, 2);
+    } catch {
+      raw = String(value ?? "");
+    }
+    const escaped = esc(raw);
+    return escaped.replace(
+      /(&quot;(?:\\u[a-fA-F0-9]{4}|\\[^u]|[^\\&]|&(?!quot;))*&quot;(\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g,
+      (match) => {
+        if (match.startsWith("&quot;")) {
+          if (match.endsWith(":")) {
+            return `<span class="jk">${match.slice(0, -1)}</span><span class="jp">:</span>`;
+          }
+          return `<span class="js">${match}</span>`;
+        }
+        if (match === "true" || match === "false") return `<span class="jb">${match}</span>`;
+        if (match === "null") return `<span class="jl">${match}</span>`;
+        return `<span class="jn">${match}</span>`;
+      },
+    );
+  }
+
+  /* Markdown 规范 JSON 代码块（带 ```json 标识栏、折叠开关与一键复制） */
+  function renderMarkdownJsonBox(title, data, opts = {}) {
+    const collapsed = Boolean(opts.collapsed);
+    let rawJson = "{}";
+    try {
+      rawJson = typeof data === "string" ? data : JSON.stringify(data ?? {}, null, 2);
+    } catch {
+      rawJson = String(data ?? "");
+    }
+    const lineCount = rawJson ? rawJson.split("\n").length : 0;
+    const keyCount = data && typeof data === "object" && !Array.isArray(data) ? Object.keys(data).length : null;
+    const subText = opts.sub || (keyCount !== null ? `${keyCount} 字段 · ${lineCount} 行` : `${lineCount} 行`);
+    return `
+      <div class="md-code-block" data-md-json-box>
+        <div class="md-code-head">
+          <div class="md-code-head-left">
+            <span class="md-lang-pill">json</span>
+            <span class="md-code-title">${esc(title)}</span>
+            <span class="md-code-sub">${esc(subText)}</span>
+          </div>
+          <div class="row-inline">
+            ${opts.collapsible ? `<button type="button" class="code-copy-btn" data-md-toggle>${collapsed ? "展开" : "收起"}</button>` : ""}
+            <button type="button" class="code-copy-btn" data-md-copy>复制 JSON</button>
+          </div>
+        </div>
+        <pre class="md-code-pre${collapsed ? " collapsed" : ""}">${highlightJson(rawJson)}</pre>
+      </div>
+    `;
+  }
+
+  function bindMarkdownCodeBlocks(container) {
+    if (!container) return;
+    container.querySelectorAll("[data-md-json-box]").forEach((box) => {
+      const pre = box.querySelector(".md-code-pre");
+      const copyBtn = box.querySelector("[data-md-copy]");
+      const toggleBtn = box.querySelector("[data-md-toggle]");
+      if (copyBtn && pre) {
+        copyBtn.addEventListener("click", () => copyText(pre.textContent || ""));
+      }
+      if (toggleBtn && pre) {
+        toggleBtn.addEventListener("click", () => {
+          const isCollapsed = pre.classList.toggle("collapsed");
+          toggleBtn.textContent = isCollapsed ? "展开" : "收起";
+        });
+      }
+    });
   }
 
   function authHeaders(extra = {}) {
@@ -628,17 +719,23 @@
       const spec = MODELS[id];
       const meta = appState.modelsMeta[id] || {};
       const inVram = Boolean(meta.in_vram || meta.resident);
-      const inRam = Boolean(meta.in_ram);
+      const inRam = Boolean(meta.in_ram) && !inVram;
+      const devDetail = meta.device_detail || "";
       const badges = [];
-      if (inVram) badges.push(`<span class="badge ok">显存驻留</span>`);
-      if (inRam) badges.push(`<span class="badge accent">内存常驻</span>`);
-      if (!badges.length) {
+      if (inVram) {
+        badges.push(`<span class="badge ok" title="真实物理位置: ${esc(devDetail || "vram")}">显存驻留</span>`);
+      } else if (inRam) {
+        badges.push(`<span class="badge accent" title="真实物理位置: ${esc(devDetail || "cpu:ram")}">内存常驻</span>`);
+      } else {
         badges.push(meta.disk_ready ? `<span class="badge accent">${esc(spec.tag)}</span>` : `<span class="badge">${esc(spec.tag)}</span>`);
       }
 
       const vramHint = meta.vram_hint_gb ? `显存 ~${meta.vram_hint_gb}G` : "";
       const ramHint = meta.ram_hint_gb ? `内存 ~${meta.ram_hint_gb}G` : "";
       const hintLine = [vramHint, ramHint].filter(Boolean).join(" · ");
+      const statusText = (inVram || inRam) && devDetail && devDetail !== "unloaded"
+        ? `权重已就绪 · ${devDetail}`
+        : (meta.disk_ready ? "权重已就绪" : "待挂载权重");
 
       return `
         <div class="model-card">
@@ -660,7 +757,7 @@
           <div class="model-card-foot">
             <div class="model-card-meta-row">
               <span class="mono">${esc(hintLine)}</span>
-              <span>${meta.disk_ready ? "权重已就绪" : "待挂载权重"}</span>
+              <span class="mono">${esc(statusText)}</span>
             </div>
             <div class="model-card-actions">
               <div class="res-ctrl-group">${buildModelResourceControlsHtml(id, meta)}</div>
@@ -1611,10 +1708,15 @@
       if (!meta) {
         badgesEl.innerHTML = `<span class="badge">检测中</span>`;
       } else {
+        const inVram = Boolean(meta.in_vram || meta.resident);
+        const inRam = Boolean(meta.in_ram) && !inVram;
+        const devDetail = meta.device_detail || "";
         const list = [];
-        if (meta.in_vram || meta.resident) list.push(`<span class="badge ok">显存驻留</span>`);
-        if (meta.in_ram) list.push(`<span class="badge accent">内存常驻</span>`);
-        if (!list.length) {
+        if (inVram) {
+          list.push(`<span class="badge ok" title="真实物理位置: ${esc(devDetail || "vram")}">显存驻留${devDetail && devDetail !== "unloaded" ? ` · ${esc(devDetail)}` : ""}</span>`);
+        } else if (inRam) {
+          list.push(`<span class="badge accent" title="真实物理位置: ${esc(devDetail || "cpu:ram")}">内存常驻${devDetail && devDetail !== "unloaded" ? ` · ${esc(devDetail)}` : ""}</span>`);
+        } else {
           list.push(meta.disk_ready ? `<span class="badge accent">磁盘就绪</span>` : `<span class="badge">待挂载权重</span>`);
         }
         badgesEl.innerHTML = list.join("");
@@ -2400,11 +2502,14 @@
           <div class="timer-mono">${fmtDuration((Date.now() - run.startedAt) / 1000)}</div>
           <div class="row-inline">
             <span class="badge warn" data-live-status>${esc(run.status)}</span>
-            ${run.taskId ? `<span class="badge mono">${esc(run.taskId)}</span>` : ""}
+            ${run.taskId ? `<button type="button" class="btn sm tonal" id="btnOpenLiveTaskDetail">查看过程详情 (${esc(run.taskId)})</button>` : ""}
           </div>
           <div class="empty-desc">正在云端 GPU 推理中，首次冷启动加载模型耗时略长，热驻留后秒级响应。</div>
         </div>
       `;
+      if ($("btnOpenLiveTaskDetail") && run.taskId) {
+        $("btnOpenLiveTaskDetail").addEventListener("click", () => openTaskDetailModal(run.taskId));
+      }
       return;
     }
 
@@ -2413,11 +2518,14 @@
         <div class="result-surface">
           <div class="result-bar">
             <span class="badge err">执行失败</span>
-            ${run.taskId ? `<span class="meta-chip">${esc(run.taskId)}</span>` : ""}
+            ${run.taskId ? `<button type="button" class="btn sm tonal" id="btnOpenErrTaskDetail">查看错误与过程详情 (${esc(run.taskId)})</button>` : ""}
           </div>
           <div class="err-banner">${esc(run.error)}</div>
         </div>
       `;
+      if ($("btnOpenErrTaskDetail") && run.taskId) {
+        $("btnOpenErrTaskDetail").addEventListener("click", () => openTaskDetailModal(run.taskId));
+      }
       return;
     }
 
@@ -2547,7 +2655,14 @@
       `;
     }
 
-    root.innerHTML = `<div class="result-surface">${html}<details class="adv-group"><summary><span>完整响应 JSON</span>${advToggleLabel()}</summary><pre class="code-pre" style="max-height:260px">${esc(JSON.stringify(d, null, 2))}</pre></details></div>`;
+    const taskDetailChip = run.taskId
+      ? `<div style="display:flex;justify-content:flex-end"><button type="button" class="btn sm tonal" id="btnOpenCurrentTaskDetail">查看任务执行详情 (${esc(run.taskId)})</button></div>`
+      : "";
+    root.innerHTML = `<div class="result-surface">${html}${taskDetailChip}${renderMarkdownJsonBox("完整响应 JSON", d, { collapsible: true, collapsed: true })}</div>`;
+    bindMarkdownCodeBlocks(root);
+    if ($("btnOpenCurrentTaskDetail") && run.taskId) {
+      $("btnOpenCurrentTaskDetail").addEventListener("click", () => openTaskDetailModal(run.taskId));
+    }
 
     root.querySelectorAll("[data-pipe-h3]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -2566,7 +2681,7 @@
     if ($("btnAlJson")) $("btnAlJson").addEventListener("click", () => downloadTextFile("alignment.json", JSON.stringify(d, null, 2)));
   }
 
-  /* ================= 任务队列 ================= */
+  /* ================= 任务队列与高质感任务详情弹窗 ================= */
   async function refreshTasks() {
     try {
       const qs = new URLSearchParams({ limit: "100" });
@@ -2589,25 +2704,27 @@
     }
 
     tbody.innerHTML = appState.tasksList.map((t) => {
-      const badgeCls = t.status === "succeeded" ? "ok" : t.status === "failed" ? "err" : "warn";
+      const st = statusMeta(t.status);
       const spec = MODELS[t.model];
+      const modeTag = t.mode === "sync"
+        ? `<span class="task-mode-tag sync">同步</span>`
+        : `<span class="task-mode-tag">异步</span>`;
       const modelCell = spec
-        ? `<div class="row-inline"><img class="vendor-logo" style="width:18px;height:18px" src="${esc(spec.logo)}" alt="" /><span>${esc(spec.shortName)}</span></div>`
-        : esc(t.model);
+        ? `<div class="row-inline"><img class="vendor-logo" style="width:18px;height:18px" src="${esc(spec.logo)}" alt="" /><span>${esc(spec.shortName)}</span>${modeTag}</div>`
+        : `<div class="row-inline"><span>${esc(t.model)}</span>${modeTag}</div>`;
       const summary = Object.entries(t.params_summary || {}).slice(0, 3).map(([k, v]) => `${k}=${v}`).join(" · ");
       const canDel = t.status === "succeeded" || t.status === "failed";
       return `
         <tr>
-          <td class="mono">${esc(t.task_id)}</td>
+          <td><button type="button" class="task-id-link" data-open-detail="${esc(t.task_id)}" title="点击查看任务详情">${esc(t.task_id)}</button></td>
           <td>${modelCell}</td>
-          <td><span class="badge ${badgeCls}">${esc(t.status)}</span></td>
-          <td class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(summary)}</td>
+          <td><span class="badge ${st.cls}">${esc(st.label)}</span></td>
+          <td class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(summary)}">${esc(summary || "--")}</td>
           <td class="mono">${t.elapsed_sec != null ? `${t.elapsed_sec}s` : "--"}</td>
           <td class="mono">${fmtTime(t.created_at)}</td>
           <td>
             <div class="row-inline">
-              ${t.status === "succeeded" ? `<button type="button" class="btn sm tonal" data-view-task="${esc(t.task_id)}">查看</button>` : ""}
-              ${t.status === "failed" ? `<button type="button" class="btn sm" data-view-err="${esc(t.task_id)}">查看报错</button>` : ""}
+              <button type="button" class="btn sm tonal" data-open-detail="${esc(t.task_id)}">详情</button>
               ${canDel ? `<button type="button" class="btn sm danger-ghost" data-del-task="${esc(t.task_id)}">删除</button>` : ""}
             </div>
           </td>
@@ -2615,32 +2732,17 @@
       `;
     }).join("");
 
-    tbody.querySelectorAll("[data-view-task]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const task = appState.tasksList.find((x) => x.task_id === btn.dataset.viewTask);
-        if (!task || !MODELS[task.model]) return;
-        appState.runs[task.model] = { status: "succeeded", startedAt: Date.now(), taskId: task.task_id, data: task.result, rawText: null, rawFormat: null, error: null };
-        navigate(task.model, true);
-      });
-    });
-
-    tbody.querySelectorAll("[data-view-err]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const task = appState.tasksList.find((x) => x.task_id === btn.dataset.viewErr);
-        if (!task || !MODELS[task.model]) return;
-        const errMsg = task.error
-          ? `[${task.error.code || "error"}] ${task.error.message || "任务执行失败"}${task.error.details ? `\n${JSON.stringify(task.error.details, null, 2)}` : ""}`
-          : "任务执行失败（无详细错误信息）";
-        appState.runs[task.model] = { status: "failed", startedAt: Date.now(), taskId: task.task_id, data: null, rawText: null, rawFormat: null, error: errMsg };
-        navigate(task.model, true);
-      });
+    tbody.querySelectorAll("[data-open-detail]").forEach((btn) => {
+      btn.addEventListener("click", () => openTaskDetailModal(btn.dataset.openDetail));
     });
 
     tbody.querySelectorAll("[data-del-task]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        const tid = btn.dataset.delTask;
         try {
-          const r = await fetch(`${appState.origin}/api/v1/tasks/${btn.dataset.delTask}`, { method: "DELETE", headers: authHeaders() });
+          const r = await fetch(`${appState.origin}/api/v1/tasks/${tid}`, { method: "DELETE", headers: authHeaders() });
           if (!r.ok) throw new Error(await parseErrorResponse(r));
+          if (appState.modalTaskId === tid) closeTaskDetailModal();
           toast("已删除任务", "ok");
           refreshTasks();
           refreshAllStatus();
@@ -2649,6 +2751,518 @@
         }
       });
     });
+  }
+
+  function stopTaskModalPolling() {
+    if (appState.modalPollTimer) {
+      clearInterval(appState.modalPollTimer);
+      appState.modalPollTimer = null;
+    }
+    const pill = $("taskModalLivePill");
+    if (pill) pill.classList.add("hidden");
+  }
+
+  function closeTaskDetailModal() {
+    stopTaskModalPolling();
+    const modal = $("taskDetailModal");
+    if (modal) {
+      modal.querySelectorAll("video, audio").forEach((m) => {
+        try { m.pause(); } catch {}
+      });
+      modal.classList.add("hidden");
+    }
+    appState.modalTaskId = null;
+    appState.modalTaskData = null;
+  }
+
+  async function openTaskDetailModal(taskId) {
+    if (!taskId) return;
+    stopTaskModalPolling();
+    appState.modalTaskId = taskId;
+    const modal = $("taskDetailModal");
+    modal.classList.remove("hidden");
+    const bodyEl = $("taskModalBody");
+    if (bodyEl) bodyEl.scrollTop = 0;
+
+    const cached = appState.tasksList.find((x) => x.task_id === taskId);
+    if (cached) {
+      appState.modalTaskData = cached;
+      renderTaskDetailModal(cached);
+    } else {
+      $("taskModalHeaderLeft").innerHTML = `
+        <div class="task-modal-title-row">
+          <span class="task-modal-title" id="taskModalTitle">任务详情</span>
+          <span class="badge mono">${esc(taskId)}</span>
+        </div>
+      `;
+      $("taskModalBody").innerHTML = `
+        <div class="modal-running-box">
+          <div class="gemini-loader-bar"></div>
+          <div style="font-size:13.5px;color:var(--text-muted)">正在拉取任务执行过程与生成记录...</div>
+        </div>
+      `;
+      $("taskModalFoot").innerHTML = `
+        <span></span>
+        <button type="button" class="btn sm" id="btnModalFootClose">关闭</button>
+      `;
+      if ($("btnModalFootClose")) $("btnModalFootClose").addEventListener("click", closeTaskDetailModal);
+    }
+
+    await fetchAndRenderTaskModal(taskId);
+  }
+
+  async function fetchAndRenderTaskModal(taskId, silent = false) {
+    if (!taskId || appState.modalTaskId !== taskId) return;
+    try {
+      const r = await fetch(`${appState.origin}/api/v1/tasks/${encodeURIComponent(taskId)}`, {
+        headers: authHeaders(),
+      });
+      if (!r.ok) throw new Error(await parseErrorResponse(r));
+      const task = await r.json();
+      if (appState.modalTaskId !== taskId) return;
+      appState.modalTaskData = task;
+      const idx = appState.tasksList.findIndex((x) => x.task_id === taskId);
+      if (idx >= 0) appState.tasksList[idx] = task;
+      renderTaskDetailModal(task);
+
+      const active = task.status === "queued" || task.status === "running";
+      const livePill = $("taskModalLivePill");
+      if (active) {
+        if (livePill) livePill.classList.remove("hidden");
+        if (!appState.modalPollTimer) {
+          appState.modalPollTimer = setInterval(() => {
+            if (!document.hidden && appState.modalTaskId === taskId) {
+              fetchAndRenderTaskModal(taskId, true);
+            }
+          }, 2000);
+        }
+      } else {
+        stopTaskModalPolling();
+        if (appState.route === "tasks") renderTasksTable();
+      }
+    } catch (err) {
+      stopTaskModalPolling();
+      if (!silent) {
+        $("taskModalBody").innerHTML = `<div class="err-banner">加载任务详情失败：${esc(err.message)}</div>`;
+      }
+    }
+  }
+
+  function buildTaskMediaPreviewHtml(task) {
+    const st = task.status;
+    if (st === "queued" || st === "running") {
+      const runningText = st === "queued"
+        ? "任务正在单卡推理队列中等待调度，获得执行权后将自动推进并实时更新下方时间线。"
+        : "模型正在云端 GPU 推理执行中，完成后将自动在此直接呈现生成视频/图像与全部输出记录。";
+      return `
+        <div class="modal-section">
+          <div class="modal-section-head">
+            <span class="modal-section-title">实时执行状态</span>
+            <span class="badge warn">${st === "queued" ? "排队等待" : "GPU 推理中"}</span>
+          </div>
+          <div class="modal-running-box">
+            <div class="gemini-loader-bar"></div>
+            <div class="timer-mono">${task.elapsed_sec != null ? `${task.elapsed_sec}s` : "--"}</div>
+            <div style="font-size:13px;color:var(--text-muted);max-width:520px">${runningText}</div>
+          </div>
+        </div>
+      `;
+    }
+
+    if (st === "failed") {
+      const err = task.error || {};
+      const code = err.code || "execution_error";
+      const message = err.message || "任务执行失败（无详细错误消息）";
+      return `
+        <div class="modal-section">
+          <div class="modal-section-head">
+            <span class="modal-section-title">执行报错信息</span>
+            <span class="badge err mono">${esc(code)}</span>
+          </div>
+          <div class="err-banner">[${esc(code)}] ${esc(message)}</div>
+          ${err.details ? renderMarkdownJsonBox("错误堆栈与细节", err.details) : ""}
+        </div>
+      `;
+    }
+
+    const d = task.result || {};
+    let previewBody = "";
+
+    // 1. MiniMax-H3 或任何带视频 URL 的产物直接内嵌播放
+    const isVideoResult = task.model === "minimax_h3" || (typeof d.url === "string" && /\.(mp4|webm)(\?|$)/i.test(d.url));
+    if (isVideoResult && d.url) {
+      const videoSrc = resolveMediaUrl(d.url);
+      const fmt = (d.output_format || "mp4").toUpperCase();
+      previewBody = `
+        <div class="result-bar">
+          <div class="row-inline">
+            ${d.width && d.height ? `<span class="meta-chip">${d.width}×${d.height}</span>` : ""}
+            ${d.frame_length ? `<span class="meta-chip">${d.frame_length} 帧 · ${d.fps || 24}fps</span>` : ""}
+            ${d.duration_sec != null ? `<span class="meta-chip">${d.duration_sec}s</span>` : ""}
+            ${d.steps ? `<span class="meta-chip">${d.steps} 步</span>` : ""}
+            ${d.seed != null ? `<span class="meta-chip">seed ${d.seed}</span>` : ""}
+            ${d.enable_audio != null ? `<span class="meta-chip">${d.enable_audio ? "含原生音频" : "无音频"}</span>` : ""}
+          </div>
+          <div class="row-inline">
+            <a class="btn sm" href="${esc(videoSrc)}" target="_blank" rel="noopener">新窗口打开</a>
+            <a class="btn sm primary" href="${esc(videoSrc)}" target="_blank" rel="noopener" download="${esc(d.filename || `video.${fmt.toLowerCase()}`)}">下载 ${esc(fmt)}</a>
+          </div>
+        </div>
+        <video class="modal-preview-video" controls playsinline preload="metadata" src="${esc(videoSrc)}"></video>
+      `;
+    } else if (task.model === "flux3_klein" && Array.isArray(d.images) && d.images.length) {
+      previewBody = `
+        <div class="result-bar">
+          <div class="row-inline">
+            <span class="meta-chip">共 ${d.images.length} 张</span>
+            ${d.num_inference_steps ? `<span class="meta-chip">${d.num_inference_steps} steps</span>` : ""}
+            ${d.reference_count != null ? `<span class="meta-chip">参考图 ${d.reference_count} 张</span>` : ""}
+          </div>
+        </div>
+        <div class="image-grid">
+          ${d.images.map((im) => {
+            const imgSrc = resolveMediaUrl(im.url);
+            return `
+              <div class="image-tile">
+                <img src="${esc(imgSrc)}" alt="${esc(im.filename || "")}" />
+                <div class="image-tile-bar">
+                  <span class="mono">${im.width}×${im.height} · seed ${im.seed}</span>
+                  <div class="row-inline">
+                    <button type="button" class="btn sm tonal" data-modal-pipe-h3="${esc(imgSrc)}">送 H3 首帧</button>
+                    <a class="btn sm primary" href="${esc(imgSrc)}" target="_blank" rel="noopener" download="${esc(im.filename || "image.png")}">下载</a>
+                  </div>
+                </div>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      `;
+    } else if (task.model === "bs_roformer" && Array.isArray(d.stems) && d.stems.length) {
+      previewBody = `
+        <div class="result-bar">
+          <div class="row-inline">
+            <span class="meta-chip">${esc((d.output_format || "wav").toUpperCase())}</span>
+            ${d.sample_rate ? `<span class="meta-chip">${d.sample_rate} Hz</span>` : ""}
+            <span class="meta-chip">共 ${d.stems.length} 轨</span>
+          </div>
+        </div>
+        ${d.stems.map((s) => {
+          const audioSrc = resolveMediaUrl(s.url);
+          return `
+            <div class="stem-card">
+              <div class="field-head">
+                <span class="field-label">${esc(s.stem)}</span>
+                <a class="btn sm primary" href="${esc(audioSrc)}" target="_blank" rel="noopener" download="${esc(s.filename || "stem.wav")}">下载音轨</a>
+              </div>
+              <audio controls src="${esc(audioSrc)}"></audio>
+            </div>
+          `;
+        }).join("")}
+      `;
+    } else if (task.model === "hy_mt3") {
+      const list = Array.isArray(d.translations) ? d.translations : [];
+      const textOut = list.length <= 1 ? (d.translated_text ?? list[0] ?? "") : list.join("\n");
+      previewBody = `
+        <div class="result-bar">
+          <div class="row-inline">
+            <span class="meta-chip">${esc(d.source_lang || "自动检测")} · 目标 ${esc(d.target_lang || "--")}</span>
+            <span class="meta-chip">共 ${d.count || list.length || 1} 条</span>
+          </div>
+          <button type="button" class="btn sm primary" data-modal-copy-text="1">复制译文</button>
+        </div>
+        ${list.length > 1
+          ? `<div class="doc-card"><div class="table-scroll"><table class="data-table"><thead><tr><th style="width:48px">#</th><th>译文</th></tr></thead><tbody>${list.map((t, i) => `<tr><td class="mono">${i + 1}</td><td>${esc(t)}</td></tr>`).join("")}</tbody></table></div></div>`
+          : `<div class="text-result-box">${esc(textOut)}</div>`}
+      `;
+    } else if (task.model === "qwen3_asr" || task.model === "qwen3_aligner") {
+      const chips = task.model === "qwen3_asr" ? (d.timestamps || []) : (d.alignments || []);
+      previewBody = `
+        <div class="result-bar">
+          <div class="row-inline">
+            <span class="meta-chip">${esc(d.language || d.requested_language || "auto")}</span>
+            ${d.granularity ? `<span class="meta-chip">${esc(d.granularity)}</span>` : ""}
+            ${chips.length ? `<span class="meta-chip">${chips.length} 个时间单元</span>` : ""}
+          </div>
+          <div class="row-inline">
+            ${d.srt ? `<button type="button" class="btn sm" data-modal-dl-srt="1">导出 SRT</button>` : ""}
+            ${d.vtt ? `<button type="button" class="btn sm" data-modal-dl-vtt="1">导出 VTT</button>` : ""}
+            <button type="button" class="btn sm primary" data-modal-copy-text="1">复制文本</button>
+          </div>
+        </div>
+        <div class="text-result-box">${esc(d.text || "")}</div>
+        ${chips.length ? `<div class="ts-chips">${chips.slice(0, 120).map((t) => `<span class="ts-chip"><span>${esc(t.text)}</span><span class="ts-time">${Number(t.start_time).toFixed(2)}–${Number(t.end_time ?? t.start_time).toFixed(2)}s</span></span>`).join("")}${chips.length > 120 ? `<span class="meta-chip">其余 ${chips.length - 120} 项见下方 JSON</span>` : ""}</div>` : ""}
+      `;
+    }
+
+    if (!previewBody) return "";
+    return `
+      <div class="modal-section">
+        <div class="modal-section-head">
+          <span class="modal-section-title">生成产物预览</span>
+          <span class="badge ok">已落盘就绪</span>
+        </div>
+        <div class="modal-preview-shell">${previewBody}</div>
+      </div>
+    `;
+  }
+
+  function renderTaskDetailModal(task) {
+    const spec = MODELS[task.model];
+    const st = statusMeta(task.status);
+    const modeLabel = task.mode === "sync" ? "同步调用" : "异步队列";
+
+    $("taskModalHeaderLeft").innerHTML = `
+      <span class="task-modal-avatar">
+        ${spec ? `<img class="vendor-logo" style="width:26px;height:26px" src="${esc(spec.logo)}" alt="" />` : `<span class="mono">AI</span>`}
+      </span>
+      <div style="min-width:0">
+        <div class="task-modal-title-row">
+          <span class="task-modal-title" id="taskModalTitle">${esc(spec ? spec.shortName : task.model)}</span>
+          <span class="badge ${st.cls}">${esc(st.label)}</span>
+          <span class="task-mode-tag ${task.mode === "sync" ? "sync" : ""}">${esc(modeLabel)}</span>
+        </div>
+        <div class="task-modal-sub">
+          <button type="button" class="copy-id-chip" id="btnCopyModalTaskId" title="点击复制 Task ID">ID: ${esc(task.task_id)}</button>
+          <span>创建于 ${fmtTime(task.created_at)}</span>
+          ${task.finished_at ? `<span>· 完成于 ${fmtTime(task.finished_at)}</span>` : ""}
+        </div>
+      </div>
+    `;
+
+    // 4 格摘要卡：接口端点 / 耗时 / 显存变化 / 内存变化
+    const snapBefore = (task.vram_snapshot && task.vram_snapshot.before) || null;
+    const snapAfter = (task.vram_snapshot && task.vram_snapshot.after) || null;
+    const ep = task.endpoint || (spec ? `POST ${spec.endpoint}` : "--");
+
+    let vramVal = "无 CUDA 显存";
+    let vramSub = "本地 CPU 环境";
+    if (snapBefore && Number(snapBefore.vram_total_gb || 0) > 0) {
+      const b = Number(snapBefore.vram_used_gb || 0).toFixed(2);
+      const tot = Number(snapBefore.vram_total_gb || 0).toFixed(1);
+      if (snapAfter) {
+        const a = Number(snapAfter.vram_used_gb || 0).toFixed(2);
+        vramVal = `${b} → ${a} GB`;
+      } else {
+        vramVal = `${b} / ${tot} GB`;
+      }
+      vramSub = `${snapBefore.gpu_name || "GPU"} · 总计 ${tot} GB`;
+    }
+
+    let ramVal = "--";
+    let ramSub = "暂无内存快照";
+    if (snapBefore && Number(snapBefore.ram_total_gb || 0) > 0) {
+      const b = Number(snapBefore.ram_used_gb || 0).toFixed(2);
+      const tot = Number(snapBefore.ram_total_gb || 0).toFixed(1);
+      if (snapAfter) {
+        const a = Number(snapAfter.ram_used_gb || 0).toFixed(2);
+        ramVal = `${b} → ${a} GB`;
+      } else {
+        ramVal = `${b} / ${tot} GB`;
+      }
+      const resAfter = (snapAfter && snapAfter.resident_model) || snapBefore.resident_model;
+      ramSub = `总计 ${tot} GB${resAfter && MODELS[resAfter] ? ` · 显存驻留 ${MODELS[resAfter].railName}` : ""}`;
+    }
+
+    const waitSec = task.started_at && task.created_at
+      ? Math.max(0, task.started_at - task.created_at).toFixed(2)
+      : null;
+    const kpiHtml = `
+      <div class="modal-kpi-grid">
+        <div class="modal-kpi-card">
+          <div class="modal-kpi-label">请求接口</div>
+          <div class="modal-kpi-val mono" title="${esc(ep)}">${esc(ep)}</div>
+          <div class="modal-kpi-sub">${esc(modeLabel)} · ${esc(spec ? spec.vendor : task.model)}</div>
+        </div>
+        <div class="modal-kpi-card">
+          <div class="modal-kpi-label">执行耗时</div>
+          <div class="modal-kpi-val mono">${task.elapsed_sec != null ? `${task.elapsed_sec} s` : "--"}</div>
+          <div class="modal-kpi-sub">${waitSec !== null ? `排队 ${waitSec}s · ` : ""}起 ${fmtTime(task.started_at)}</div>
+        </div>
+        <div class="modal-kpi-card">
+          <div class="modal-kpi-label">显存变化 (VRAM)</div>
+          <div class="modal-kpi-val mono">${esc(vramVal)}</div>
+          <div class="modal-kpi-sub" title="${esc(vramSub)}">${esc(vramSub)}</div>
+        </div>
+        <div class="modal-kpi-card">
+          <div class="modal-kpi-label">内存变化 (RAM)</div>
+          <div class="modal-kpi-val mono">${esc(ramVal)}</div>
+          <div class="modal-kpi-sub" title="${esc(ramSub)}">${esc(ramSub)}</div>
+        </div>
+      </div>
+    `;
+
+    // 产物预览（视频/图片/音频/译文/时间戳/报错）
+    const previewHtml = buildTaskMediaPreviewHtml(task);
+
+    // 纵向执行过程时间线
+    const events = Array.isArray(task.timeline) && task.timeline.length
+      ? task.timeline
+      : [
+          {
+            ts: task.created_at,
+            elapsed_sec: 0,
+            stage: "任务创建",
+            status: "info",
+            message: `任务已创建（状态：${st.label}）`,
+          },
+        ];
+    const timelineHtml = `
+      <div class="modal-section">
+        <div class="modal-section-head">
+          <span class="modal-section-title">请求执行过程记录</span>
+          <span class="badge">${events.length} 个阶段节点</span>
+        </div>
+        <div class="timeline-card">
+          <ul class="timeline-list">
+            ${events.map((ev) => `
+              <li class="timeline-item">
+                <span class="timeline-dot ${esc(ev.status || "info")}"></span>
+                <div class="timeline-row-top">
+                  <span class="timeline-stage">${esc(ev.stage || "执行节点")}</span>
+                  <span class="timeline-meta">
+                    <span class="timeline-delta">+${Number(ev.elapsed_sec || 0).toFixed(2)}s</span>
+                    <span>${fmtTime(ev.ts)}</span>
+                  </span>
+                </div>
+                <div class="timeline-msg">${esc(ev.message || "")}</div>
+              </li>
+            `).join("")}
+          </ul>
+        </div>
+      </div>
+    `;
+
+    // 请求完整参数（Markdown 规范 json 代码框）
+    const reqObj = task.request_details && Object.keys(task.request_details).length
+      ? task.request_details
+      : (task.params_summary || {});
+    const reqJsonHtml = `
+      <div class="modal-section">
+        <div class="modal-section-head">
+          <span class="modal-section-title">请求所有参数细节</span>
+        </div>
+        ${renderMarkdownJsonBox("请求参数 (Request Payload)", reqObj, { collapsible: true, collapsed: false })}
+      </div>
+    `;
+
+    // 生成所有细节记录（Markdown 规范 json 代码框）
+    let outJsonHtml = "";
+    if (task.result && Object.keys(task.result).length) {
+      outJsonHtml = `
+        <div class="modal-section">
+          <div class="modal-section-head">
+            <span class="modal-section-title">生成结果完整记录</span>
+          </div>
+          ${renderMarkdownJsonBox("响应数据 (Response Result)", task.result, { collapsible: true, collapsed: false })}
+        </div>
+      `;
+    } else if (task.error) {
+      outJsonHtml = `
+        <div class="modal-section">
+          <div class="modal-section-head">
+            <span class="modal-section-title">错误对象完整记录</span>
+          </div>
+          ${renderMarkdownJsonBox("错误响应 (Error Payload)", task.error, { collapsible: true, collapsed: false })}
+        </div>
+      `;
+    }
+
+    const snapJsonHtml = task.vram_snapshot && Object.keys(task.vram_snapshot).length
+      ? `
+        <div class="modal-section">
+          ${renderMarkdownJsonBox("执行前后显存与内存快照 (Resource Snapshot)", task.vram_snapshot, { collapsible: true, collapsed: true })}
+        </div>
+      `
+      : "";
+
+    const bodyEl = $("taskModalBody");
+    bodyEl.innerHTML = `${kpiHtml}${previewHtml}${timelineHtml}${reqJsonHtml}${outJsonHtml}${snapJsonHtml}`;
+    bindMarkdownCodeBlocks(bodyEl);
+
+    // 弹窗内部交互绑定
+    if ($("btnCopyModalTaskId")) {
+      $("btnCopyModalTaskId").addEventListener("click", () => copyText(task.task_id));
+    }
+    bodyEl.querySelectorAll("[data-modal-pipe-h3]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        appState.forms.minimax_h3.first_frame = {
+          mode: "url",
+          url: btn.dataset.modalPipeH3,
+          base64: "",
+          file: null,
+          previewUrl: "",
+        };
+        closeTaskDetailModal();
+        navigate("minimax_h3", true);
+        toast("已填入 MiniMax-H3 首帧", "ok");
+      });
+    });
+    const copyTxtBtn = bodyEl.querySelector("[data-modal-copy-text]");
+    if (copyTxtBtn && task.result) {
+      copyTxtBtn.addEventListener("click", () => {
+        const d = task.result;
+        const txt = d.translated_text ?? (Array.isArray(d.translations) ? d.translations.join("\n") : (d.text || ""));
+        copyText(txt);
+      });
+    }
+    const dlSrtBtn = bodyEl.querySelector("[data-modal-dl-srt]");
+    if (dlSrtBtn && task.result && task.result.srt) {
+      dlSrtBtn.addEventListener("click", () => downloadTextFile(`${task.model}_${task.task_id}.srt`, task.result.srt));
+    }
+    const dlVttBtn = bodyEl.querySelector("[data-modal-dl-vtt]");
+    if (dlVttBtn && task.result && task.result.vtt) {
+      dlVttBtn.addEventListener("click", () => downloadTextFile(`${task.model}_${task.task_id}.vtt`, task.result.vtt));
+    }
+
+    // 底部操作栏
+    const pollUrl = task.poll_url || `${appState.origin}/api/v1/tasks/${task.task_id}`;
+    const canOpenWs = Boolean(MODELS[task.model] && (task.status === "succeeded" || task.status === "failed"));
+    $("taskModalFoot").innerHTML = `
+      <div class="row-inline" style="min-width:0">
+        <span class="mono" style="font-size:12px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:440px" title="${esc(pollUrl)}">${esc(pollUrl)}</span>
+        <button type="button" class="btn sm ghost" id="btnCopyModalPollUrl">复制查询链接</button>
+      </div>
+      <div class="row-inline">
+        ${canOpenWs ? `<button type="button" class="btn sm tonal" id="btnModalOpenWorkspace">载入工作台</button>` : ""}
+        <button type="button" class="btn sm primary" id="btnModalFootClose">关闭</button>
+      </div>
+    `;
+    if ($("btnCopyModalPollUrl")) {
+      $("btnCopyModalPollUrl").addEventListener("click", () => copyText(pollUrl));
+    }
+    if ($("btnModalFootClose")) {
+      $("btnModalFootClose").addEventListener("click", closeTaskDetailModal);
+    }
+    if ($("btnModalOpenWorkspace")) {
+      $("btnModalOpenWorkspace").addEventListener("click", () => {
+        if (task.status === "succeeded") {
+          appState.runs[task.model] = {
+            status: "succeeded",
+            startedAt: Date.now(),
+            taskId: task.task_id,
+            data: task.result,
+            rawText: null,
+            rawFormat: null,
+            error: null,
+          };
+        } else {
+          const errMsg = task.error
+            ? `[${task.error.code || "error"}] ${task.error.message || "任务执行失败"}${task.error.details ? `\n${JSON.stringify(task.error.details, null, 2)}` : ""}`
+            : "任务执行失败";
+          appState.runs[task.model] = {
+            status: "failed",
+            startedAt: Date.now(),
+            taskId: task.task_id,
+            data: null,
+            rawText: null,
+            rawFormat: null,
+            error: errMsg,
+          };
+        }
+        closeTaskDetailModal();
+        navigate(task.model, true);
+      });
+    }
   }
 
   /* ================= Tab 与全局绑定 ================= */
@@ -2729,8 +3343,21 @@
 
     $("btnRefreshTasks").addEventListener("click", refreshTasks);
 
+    $("btnCloseTaskModal").addEventListener("click", closeTaskDetailModal);
+    $("btnRefreshTaskModal").addEventListener("click", () => {
+      if (appState.modalTaskId) fetchAndRenderTaskModal(appState.modalTaskId, false);
+    });
+    $("taskDetailModal").addEventListener("click", (e) => {
+      if (e.target === $("taskDetailModal")) closeTaskDetailModal();
+    });
+
     document.addEventListener("keydown", (e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && MODELS[appState.route]) {
+      if (e.key === "Escape" && appState.modalTaskId) {
+        e.preventDefault();
+        closeTaskDetailModal();
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && MODELS[appState.route] && !appState.modalTaskId) {
         e.preventDefault();
         runCurrentModel();
       }

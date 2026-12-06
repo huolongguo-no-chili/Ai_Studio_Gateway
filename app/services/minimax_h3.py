@@ -17,6 +17,7 @@ from PIL import Image
 from app.auth import build_file_url
 from app.config import settings
 from app.core.media import cleanup_temp_files, resolve_media_source
+from app.core.task_manager import task_manager
 from app.core.vram_manager import free_ram_memory, vram_manager
 from app.errors import GatewayError
 from app.schemas.minimax_h3 import MiniMaxH3Request
@@ -30,13 +31,31 @@ class MiniMaxH3Service:
     def __init__(self) -> None:
         self._comfy_proc: Optional[subprocess.Popen[Any]] = None
         self._models_warmed: bool = False
+        self._location: str = "unloaded"  # unloaded | vram | ram
         vram_manager.register_model(
             model_id="minimax_h3",
             loader=self.preload,
             unloader=self.unload,
             ram_loader=self.load_to_ram,
             ram_unloader=self.unload_ram,
+            state_probe=self.probe_state,
         )
+
+    def probe_state(self) -> Dict[str, Any]:
+        """真实探测 ComfyUI 进程存活与 MiniMax-H3 权重物理位置。"""
+        if self._location == "unloaded":
+            return {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
+        proc_dead = self._comfy_proc is not None and self._comfy_proc.poll() is not None
+        if proc_dead or not self._is_comfy_alive():
+            self._comfy_proc = None
+            self._models_warmed = False
+            self._location = "unloaded"
+            return {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
+        if self._location == "vram" and self._models_warmed:
+            return {"in_vram": True, "in_ram": False, "device_detail": "comfyui:vram"}
+        if self._location == "ram" and self._models_warmed:
+            return {"in_vram": False, "in_ram": True, "device_detail": "comfyui:ram"}
+        return {"in_vram": False, "in_ram": False, "device_detail": "comfyui:idle"}
 
     def _is_comfy_alive(self) -> bool:
         try:
@@ -220,6 +239,7 @@ class MiniMaxH3Service:
                         status_code=500,
                     )
                 self._models_warmed = True
+                self._location = "vram"
                 logger.info("MiniMax-H3 权重已真实加载至 ComfyUI 显存/内存缓存")
                 return
 
@@ -239,12 +259,14 @@ class MiniMaxH3Service:
     def preload(self) -> None:
         """预热启动 ComfyUI 并真正将 MiniMax-H3 权重加载入 GPU 显存。"""
         self.ensure_ready_only()
-        if not self._models_warmed:
+        if not self._models_warmed or self._location != "vram":
             self._warmup_models_in_comfy()
+        self._location = "vram"
 
     def unload(self) -> None:
         """通知 ComfyUI 释放全部已加载 GPU 模型与显存缓存（保留 ComfyUI 引擎进程待命）。"""
         self._models_warmed = False
+        self._location = "unloaded"
         if not self._is_comfy_alive():
             return
         try:
@@ -253,6 +275,7 @@ class MiniMaxH3Service:
                 json={"unload_models": True, "free_memory": True},
                 timeout=15,
             )
+            time.sleep(0.8)
         except requests.RequestException as exc:
             logger.warning("调用 ComfyUI /free 失败: %s", exc)
 
@@ -269,8 +292,10 @@ class MiniMaxH3Service:
                     json={"unload_models": True, "free_memory": False},
                     timeout=15,
                 )
+                time.sleep(1.2)
             except requests.RequestException as exc:
                 logger.warning("ComfyUI 撤回系统内存失败: %s", exc)
+        self._location = "ram"
         logger.info("MiniMax-H3 已转入系统内存缓存，GPU 显存已清空")
 
     def unload_ram(self) -> None:
@@ -288,6 +313,7 @@ class MiniMaxH3Service:
                 except Exception:
                     pass
             logger.info("无头 ComfyUI 进程已终止，系统内存已彻底归还")
+        self._location = "unloaded"
         free_ram_memory()
 
     def _get_node_inputs(self, node_name: str) -> Dict[str, Any]:
@@ -427,7 +453,15 @@ class MiniMaxH3Service:
             steps = req.resolved_steps()
             seed = req.seed if req.seed is not None else int(time.time() * 1000) % (2**48)
 
+            mode_desc = "首尾帧过渡" if (first_src and last_src) else ("首帧图生视频" if first_src else "纯文生视频")
+            task_manager.add_event(
+                task_id,
+                "解析参数",
+                f"{mode_desc} · {width}×{height} · {frame_length} 帧 ({req.fps}fps) · {steps} 步 · seed={seed}",
+            )
+
             with vram_manager.acquire("minimax_h3", auto_load=False):
+                task_manager.add_event(task_id, "引擎就绪", "已获得 GPU 调度权，检查云盘软链接与本地 ComfyUI 服务")
                 self.ensure_ready_only()
                 h3_node_inputs = self._get_node_inputs("MiniMaxH3ImageToVideo")
                 cv_node_inputs = self._get_node_inputs("CreateVideo")
@@ -570,6 +604,11 @@ class MiniMaxH3Service:
                         status_code=500,
                     )
                 prompt_id = resp.json()["prompt_id"]
+                task_manager.add_event(
+                    task_id,
+                    "提交工作流",
+                    f"已向 ComfyUI 提交 {len(wf)} 节点工作流 (prompt_id={prompt_id[:10]}…) · 采样器={req.sampler_name}/{req.scheduler} · Turbo={'开' if req.use_turbo_lora else '关'} · 音频={'开' if req.enable_audio else '关'}",
+                )
 
                 deadline = time.monotonic() + settings.minimax_timeout_sec
                 consecutive_err = 0
@@ -620,12 +659,18 @@ class MiniMaxH3Service:
 
                 src_video = self._resolve_output_video(hist_entry, task_id)
                 self._models_warmed = True
+                self._location = "vram"
                 if not src_video:
                     raise GatewayError(
                         code="video_output_missing",
                         message="ComfyUI 执行完成但未找到输出视频文件",
                         status_code=500,
                     )
+                task_manager.add_event(
+                    task_id,
+                    "封装视频",
+                    f"ComfyUI 渲染完成，正在校验并输出 {req.output_format.upper()} 视频文件",
+                )
                 final_name = self._transcode_if_needed(
                     src_video=src_video,
                     target_format=req.output_format,

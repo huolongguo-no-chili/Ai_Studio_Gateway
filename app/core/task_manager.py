@@ -1,9 +1,10 @@
-"""统一异步任务队列与状态管理器。"""
+"""统一任务队列与全链路过程记录管理器（同时追踪异步队列与同步调用）。"""
 
 from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -17,21 +18,101 @@ from app.errors import GatewayError
 
 logger = logging.getLogger("gateway.tasks")
 
+_DATA_URI_RE = re.compile(r"^data:([^;,]+);base64,(.+)$", re.DOTALL)
+_RAW_B64_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
+
+
+def sanitize_request_details(obj: Any, _depth: int = 0) -> Any:
+    """
+    递归清洗请求参数以便完整展示在任务详情中：
+    - 保留全部业务超参、文件名与结构；
+    - 自动将 Base64 / Data-URI 二进制媒体载荷脱敏为体积摘要，避免撑爆响应体积；
+    - 对极长文本适度折叠并标注总字数。
+    """
+    if _depth > 8:
+        return str(obj)[:200]
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return obj
+    if isinstance(obj, str):
+        m = _DATA_URI_RE.match(obj)
+        if m:
+            mime = m.group(1)
+            raw_b64 = m.group(2)
+            approx_kb = round(len(raw_b64) * 3 / 4 / 1024, 1)
+            return f"<data-uri {mime} · base64 约 {approx_kb} KB>"
+        if len(obj) > 512 and _RAW_B64_RE.match(obj[:512]):
+            approx_kb = round(len(obj) * 3 / 4 / 1024, 1)
+            return f"<base64 数据 · 约 {approx_kb} KB>"
+        if len(obj) > 2000:
+            return f"{obj[:1500]}...（共 {len(obj)} 字符，已折叠）"
+        return obj
+    if isinstance(obj, dict):
+        return {
+            str(k): sanitize_request_details(v, _depth + 1)
+            for k, v in obj.items()
+        }
+    if isinstance(obj, (list, tuple)):
+        items = [sanitize_request_details(v, _depth + 1) for v in obj[:60]]
+        if len(obj) > 60:
+            items.append(f"...（其余 {len(obj) - 60} 项已省略）")
+        return items
+    return str(obj)[:300]
+
+
+def _capture_resource_snapshot() -> Dict[str, Any]:
+    """轻量采集当前 GPU 显存与系统内存指标快照（不阻塞、不抛异常）。"""
+    try:
+        from app.core.vram_manager import vram_manager
+
+        gpu = vram_manager.get_gpu_stats(force=False)
+        ram = vram_manager.get_ram_stats(force=False)
+        return {
+            "ts": round(time.time(), 3),
+            "gpu_name": gpu.get("gpu_name"),
+            "vram_used_gb": gpu.get("vram_used_gb", 0.0),
+            "vram_total_gb": gpu.get("vram_total_gb", 0.0),
+            "ram_used_gb": ram.get("ram_used_gb", 0.0),
+            "ram_total_gb": ram.get("ram_total_gb", 0.0),
+            "resident_model": vram_manager.resident_model,
+            "ram_models": vram_manager.ram_models,
+        }
+    except Exception:
+        return {}
+
 
 @dataclass
 class TaskRecord:
-    """单个异步任务的完整生命周期记录。"""
+    """单个推理任务（异步或同步）的完整生命周期、请求参数与过程日志记录。"""
 
     task_id: str
     model: str
+    mode: str = "async"  # async | sync
+    endpoint: Optional[str] = None
     status: str = "queued"  # queued | running | succeeded | failed
     created_at: float = field(default_factory=time.time)
     started_at: Optional[float] = None
     finished_at: Optional[float] = None
     params_summary: Dict[str, Any] = field(default_factory=dict)
+    request_details: Dict[str, Any] = field(default_factory=dict)
+    timeline: List[Dict[str, Any]] = field(default_factory=list)
+    vram_snapshot: Dict[str, Any] = field(default_factory=dict)
     result: Optional[Dict[str, Any]] = None
     error: Optional[Dict[str, Any]] = None
     output_files: List[str] = field(default_factory=list)
+
+    def append_event(self, stage: str, message: str, status: str = "info") -> None:
+        if len(self.timeline) >= 120:
+            return
+        now = time.time()
+        self.timeline.append(
+            {
+                "ts": round(now, 3),
+                "elapsed_sec": round(max(0.0, now - self.created_at), 2),
+                "stage": stage,
+                "status": status,
+                "message": message,
+            }
+        )
 
     def to_dict(self, base_url: Optional[str] = None) -> Dict[str, Any]:
         elapsed_sec: Optional[float] = None
@@ -41,12 +122,17 @@ class TaskRecord:
         data: Dict[str, Any] = {
             "task_id": self.task_id,
             "model": self.model,
+            "mode": self.mode,
+            "endpoint": self.endpoint,
             "status": self.status,
             "created_at": round(self.created_at, 3),
             "started_at": round(self.started_at, 3) if self.started_at else None,
             "finished_at": round(self.finished_at, 3) if self.finished_at else None,
             "elapsed_sec": elapsed_sec,
             "params_summary": self.params_summary,
+            "request_details": self.request_details,
+            "timeline": list(self.timeline),
+            "vram_snapshot": dict(self.vram_snapshot),
             "result": self.result,
             "error": self.error,
         }
@@ -57,14 +143,14 @@ class TaskRecord:
 
 class TaskManager:
     """
-    基于单卡串行执行队列的异步任务管理器。
-    使用工作线程池执行后台推理任务，避免并发抢占导致不必要的显存抖动。
+    基于单卡串行执行队列的统一任务管理器。
+    - 异步请求按 FIFO 串行调度，显存零抖动；
+    - 同步请求同样自动生成审计记录与全过程时间线，方便在任务队列中统一回看。
     """
 
     def __init__(self, max_workers: int = 1) -> None:
         self._lock = threading.Lock()
         self._tasks: "OrderedDict[str, TaskRecord]" = OrderedDict()
-        # 单卡 GPU 推理队列：按 FIFO 串行调度，显存零抖动
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="gpu-worker"
         )
@@ -82,35 +168,77 @@ class TaskManager:
                 break
             self._tasks.pop(evict_id, None)
 
+    def add_event(
+        self,
+        task_id: Optional[str],
+        stage: str,
+        message: str,
+        status: str = "info",
+    ) -> None:
+        """线程安全地向指定任务追加执行过程事件。"""
+        if not task_id:
+            return
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if rec is not None:
+                rec.append_event(stage=stage, message=message, status=status)
+
     def submit(
         self,
         model: str,
         fn: Callable[[str], Dict[str, Any]],
         params_summary: Optional[Dict[str, Any]] = None,
         base_url: Optional[str] = None,
+        endpoint: Optional[str] = None,
+        request_details: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """提交异步任务并立即返回排队句柄。"""
         task_id = uuid.uuid4().hex[:12]
+        clean_details = sanitize_request_details(request_details or params_summary or {})
         record = TaskRecord(
             task_id=task_id,
             model=model,
+            mode="async",
+            endpoint=endpoint,
             status="queued",
             params_summary=params_summary or {},
+            request_details=clean_details if isinstance(clean_details, dict) else {"payload": clean_details},
+        )
+        record.append_event(
+            stage="接收请求",
+            status="info",
+            message=f"异步任务已入队，等待单卡调度执行（{endpoint or model}）",
         )
         with self._lock:
             self._tasks[task_id] = record
             self._prune_locked()
 
         def _runner() -> None:
+            before_snap = _capture_resource_snapshot()
             with self._lock:
                 rec = self._tasks.get(task_id)
                 if rec is None:
                     return
                 rec.status = "running"
                 rec.started_at = time.time()
+                if before_snap:
+                    rec.vram_snapshot["before"] = before_snap
+                wait_sec = round(max(0.0, rec.started_at - rec.created_at), 2)
+                v_info = (
+                    f"显存 {before_snap.get('vram_used_gb', 0)}/{before_snap.get('vram_total_gb', 0)} GB · "
+                    f"内存 {before_snap.get('ram_used_gb', 0)}/{before_snap.get('ram_total_gb', 0)} GB"
+                    if before_snap
+                    else ""
+                )
+                rec.append_event(
+                    stage="开始调度",
+                    status="info",
+                    message=f"已获取工作线程执行权（排队 {wait_sec}s）" + (f" · {v_info}" if v_info else ""),
+                )
             try:
                 result = fn(task_id)
                 output_files = self._extract_output_files(result)
+                after_snap = _capture_resource_snapshot()
                 with self._lock:
                     rec = self._tasks.get(task_id)
                     if rec is not None:
@@ -118,33 +246,159 @@ class TaskManager:
                         rec.finished_at = time.time()
                         rec.result = result
                         rec.output_files = output_files
+                        if after_snap:
+                            rec.vram_snapshot["after"] = after_snap
+                        run_sec = round(max(0.0, rec.finished_at - (rec.started_at or rec.created_at)), 2)
+                        tail = (
+                            f"产出 {len(output_files)} 个媒体文件"
+                            if output_files
+                            else "已生成结构化输出"
+                        )
+                        rec.append_event(
+                            stage="执行完成",
+                            status="ok",
+                            message=f"任务执行成功（推理耗时 {run_sec}s，{tail}）",
+                        )
             except GatewayError as exc:
                 logger.warning("任务 %s (%s) 业务失败: %s", task_id, model, exc.message)
+                after_snap = _capture_resource_snapshot()
                 with self._lock:
                     rec = self._tasks.get(task_id)
                     if rec is not None:
                         rec.status = "failed"
                         rec.finished_at = time.time()
+                        if after_snap:
+                            rec.vram_snapshot["after"] = after_snap
                         rec.error = {
                             "code": exc.code,
                             "message": exc.message,
                             "details": exc.details,
                         }
+                        rec.append_event(
+                            stage="执行失败",
+                            status="err",
+                            message=f"[{exc.code}] {exc.message}",
+                        )
             except Exception as exc:
                 logger.exception("任务 %s (%s) 异常失败", task_id, model)
+                after_snap = _capture_resource_snapshot()
                 with self._lock:
                     rec = self._tasks.get(task_id)
                     if rec is not None:
                         rec.status = "failed"
                         rec.finished_at = time.time()
+                        if after_snap:
+                            rec.vram_snapshot["after"] = after_snap
                         rec.error = {
                             "code": "execution_error",
                             "message": str(exc) or "推理任务执行失败",
                             "details": {"type": exc.__class__.__name__},
                         }
+                        rec.append_event(
+                            stage="异常中断",
+                            status="err",
+                            message=f"[{exc.__class__.__name__}] {str(exc) or '推理任务执行失败'}",
+                        )
 
         self._executor.submit(_runner)
         return record.to_dict(base_url=base_url)
+
+    def record_sync(
+        self,
+        model: str,
+        fn: Callable[[str], Dict[str, Any]],
+        params_summary: Optional[Dict[str, Any]] = None,
+        endpoint: Optional[str] = None,
+        request_details: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """执行同步推理请求并全程审计写入任务队列，不改变同步接口返回值或异常行为。"""
+        task_id = uuid.uuid4().hex[:12]
+        now = time.time()
+        clean_details = sanitize_request_details(request_details or params_summary or {})
+        before_snap = _capture_resource_snapshot()
+        record = TaskRecord(
+            task_id=task_id,
+            model=model,
+            mode="sync",
+            endpoint=endpoint,
+            status="running",
+            created_at=now,
+            started_at=now,
+            params_summary=params_summary or {},
+            request_details=clean_details if isinstance(clean_details, dict) else {"payload": clean_details},
+        )
+        if before_snap:
+            record.vram_snapshot["before"] = before_snap
+        record.append_event(
+            stage="同步请求",
+            status="info",
+            message=f"收到同步推理请求并立即开始执行（{endpoint or model}）",
+        )
+        with self._lock:
+            self._tasks[task_id] = record
+            self._prune_locked()
+
+        try:
+            result = fn(task_id)
+            output_files = self._extract_output_files(result)
+            after_snap = _capture_resource_snapshot()
+            with self._lock:
+                rec = self._tasks.get(task_id)
+                if rec is not None:
+                    rec.status = "succeeded"
+                    rec.finished_at = time.time()
+                    rec.result = result
+                    rec.output_files = output_files
+                    if after_snap:
+                        rec.vram_snapshot["after"] = after_snap
+                    run_sec = round(max(0.0, rec.finished_at - now), 2)
+                    tail = f"产出 {len(output_files)} 个媒体文件" if output_files else "已返回结构化响应"
+                    rec.append_event(
+                        stage="执行完成",
+                        status="ok",
+                        message=f"同步执行成功（耗时 {run_sec}s，{tail}）",
+                    )
+            return result
+        except GatewayError as exc:
+            after_snap = _capture_resource_snapshot()
+            with self._lock:
+                rec = self._tasks.get(task_id)
+                if rec is not None:
+                    rec.status = "failed"
+                    rec.finished_at = time.time()
+                    if after_snap:
+                        rec.vram_snapshot["after"] = after_snap
+                    rec.error = {
+                        "code": exc.code,
+                        "message": exc.message,
+                        "details": exc.details,
+                    }
+                    rec.append_event(
+                        stage="执行失败",
+                        status="err",
+                        message=f"[{exc.code}] {exc.message}",
+                    )
+            raise
+        except Exception as exc:
+            after_snap = _capture_resource_snapshot()
+            with self._lock:
+                rec = self._tasks.get(task_id)
+                if rec is not None:
+                    rec.status = "failed"
+                    rec.finished_at = time.time()
+                    if after_snap:
+                        rec.vram_snapshot["after"] = after_snap
+                    rec.error = {
+                        "code": "execution_error",
+                        "message": str(exc) or "同步推理执行失败",
+                        "details": {"type": exc.__class__.__name__},
+                    }
+                    rec.append_event(
+                        stage="异常中断",
+                        status="err",
+                        message=f"[{exc.__class__.__name__}] {str(exc) or '同步推理执行失败'}",
+                    )
+            raise
 
     @staticmethod
     def _extract_output_files(result: Optional[Dict[str, Any]]) -> List[str]:
@@ -163,7 +417,7 @@ class TaskManager:
         return files
 
     def get(self, task_id: str, base_url: Optional[str] = None) -> Dict[str, Any]:
-        """获取单个任务详情。"""
+        """获取单个任务详情（含完整请求参数、过程时间线与资源快照）。"""
         with self._lock:
             rec = self._tasks.get(task_id)
             if rec is None:

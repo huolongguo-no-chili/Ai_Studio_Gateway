@@ -44,8 +44,29 @@ async def create_alignment(request: Request, response: Response) -> Any:
             status_code=400,
         )
 
+    summary = {
+        "language": req.language,
+        "granularity": req.granularity,
+        "text_len": len(req.text),
+        "format": req.response_format,
+    }
+    request_details = {
+        **req.model_dump(exclude_none=True),
+        "_resolved": {
+            "uploaded_file": uploaded is not None,
+            "text_chars": len(req.text),
+        },
+    }
+
     if req.sync:
-        result = await run_in_threadpool(qwen3_asr_client.align, req, uploaded)
+        result = await run_in_threadpool(
+            task_manager.record_sync,
+            "qwen3_aligner",
+            lambda tid: qwen3_asr_client.align(req, uploaded, task_id=tid),
+            summary,
+            "POST /api/v1/qwen3-aligner/alignments",
+            request_details,
+        )
         if req.response_format == "srt":
             return PlainTextResponse(result["srt"])
         if req.response_format == "vtt":
@@ -54,15 +75,11 @@ async def create_alignment(request: Request, response: Response) -> Any:
 
     response.status_code = status.HTTP_202_ACCEPTED
     base_url = build_base_url(request)
-    summary = {
-        "language": req.language,
-        "granularity": req.granularity,
-        "text_len": len(req.text),
-        "format": req.response_format,
-    }
     return task_manager.submit(
         model="qwen3_aligner",
-        fn=lambda _tid: qwen3_asr_client.align(req, uploaded),
+        fn=lambda tid: qwen3_asr_client.align(req, uploaded, task_id=tid),
         params_summary=summary,
         base_url=base_url,
+        endpoint="POST /api/v1/qwen3-aligner/alignments",
+        request_details=request_details,
     )

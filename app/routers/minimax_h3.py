@@ -48,6 +48,17 @@ async def create_minimax_video(request: Request) -> Dict[str, Any]:
         "audio": req.enable_audio,
         "format": req.output_format,
     }
+    request_details = {
+        **req.model_dump(exclude_none=True),
+        "_resolved": {
+            "width": req.resolved_width(),
+            "height": req.resolved_height(),
+            "frame_length": req.resolved_frame_length(),
+            "steps": req.resolved_steps(),
+            "first_frame_uploaded": bool(first_file),
+            "last_frame_uploaded": bool(last_file),
+        },
+    }
 
     return task_manager.submit(
         model="minimax_h3",
@@ -60,4 +71,6 @@ async def create_minimax_video(request: Request) -> Dict[str, Any]:
         ),
         params_summary=summary,
         base_url=base_url,
+        endpoint="POST /api/v1/minimax-h3/generations",
+        request_details=request_details,
     )

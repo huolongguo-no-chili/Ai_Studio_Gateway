@@ -115,6 +115,7 @@ class ModelStatusItem(BaseModel):
     resident: bool
     in_vram: bool
     in_ram: bool
+    device_detail: str = "unloaded"
     model_dir: str
     missing_files: List[str] = Field(default_factory=list)
 
@@ -125,15 +126,28 @@ class ModelsListResponse(BaseModel):
     models: List[ModelStatusItem]
 
 
+class TaskTimelineEvent(BaseModel):
+    ts: float
+    elapsed_sec: float = 0.0
+    stage: str
+    status: Literal["info", "ok", "warn", "err"] = "info"
+    message: str
+
+
 class TaskInfoResponse(BaseModel):
     task_id: str
     model: str
+    mode: Literal["async", "sync"] = "async"
+    endpoint: Optional[str] = None
     status: Literal["queued", "running", "succeeded", "failed"]
     created_at: float
     started_at: Optional[float] = None
     finished_at: Optional[float] = None
     elapsed_sec: Optional[float] = None
     params_summary: Dict[str, Any] = Field(default_factory=dict)
+    request_details: Dict[str, Any] = Field(default_factory=dict)
+    timeline: List[TaskTimelineEvent] = Field(default_factory=list)
+    vram_snapshot: Dict[str, Any] = Field(default_factory=dict)
     result: Optional[Dict[str, Any]] = None
     error: Optional[ErrorDetail] = None
     poll_url: Optional[str] = None

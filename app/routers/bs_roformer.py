@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import uuid
 from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, Request, Response, status
@@ -45,24 +44,35 @@ async def create_separation(request: Request, response: Response) -> Dict[str, A
         )
 
     base_url = build_base_url(request)
-
-    if req.sync:
-        sync_id = uuid.uuid4().hex[:12]
-        return await run_in_threadpool(
-            bs_roformer_service.separate,
-            sync_id,
-            req,
-            base_url,
-            uploaded,
-        )
-
-    response.status_code = status.HTTP_202_ACCEPTED
     summary = {
         "format": req.output_format,
         "sample_rate": req.sample_rate,
         "single_stem": req.output_single_stem or "both",
         "overlap": req.mdxc_params.overlap,
     }
+    request_details = {
+        **req.model_dump(exclude_none=True),
+        "_resolved": {
+            "uploaded_file": uploaded is not None,
+        },
+    }
+
+    if req.sync:
+        return await run_in_threadpool(
+            task_manager.record_sync,
+            "bs_roformer",
+            lambda tid: bs_roformer_service.separate(
+                task_id=tid,
+                req=req,
+                base_url=base_url,
+                uploaded_file=uploaded,
+            ),
+            summary,
+            "POST /api/v1/bs-roformer/separations",
+            request_details,
+        )
+
+    response.status_code = status.HTTP_202_ACCEPTED
     return task_manager.submit(
         model="bs_roformer",
         fn=lambda tid: bs_roformer_service.separate(
@@ -73,4 +83,6 @@ async def create_separation(request: Request, response: Response) -> Dict[str, A
         ),
         params_summary=summary,
         base_url=base_url,
+        endpoint="POST /api/v1/bs-roformer/separations",
+        request_details=request_details,
     )
