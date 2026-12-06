@@ -16,7 +16,11 @@ description: 通过本机 google-colab-cli 与 scripts/colab_remote.sh 远程操
      1. 先执行只读查询：`./scripts/colab_remote.sh usage` 与 `./scripts/colab_remote.sh sessions`（确认当前剩余计算单元与是否已有存活会话，避免重复开卡）；
      2. 向用户完整展示下方「**Colab GPU 能力与费用参考清单**」，明确标注各卡显存、系统内存、预估费率（CU/hr）及对本项目 6 模型的实际运行能力；
      3. 明确请用户确认：**① 选择哪款显卡（如 `L4` / `G4` / `A100` / `H100` / `T4`）**、**② 是否需要顺便 `git push` 最新代码**；
-     4. 收到用户明确回复确认后，才允许执行 `./scripts/colab_remote.sh new <GPU>` -> 拉起 `drivemount` 请用户授权挂盘 -> 自动执行 `setup` / `deploy` 并交付控制台与 API 链接。
+     4. 收到用户明确回复确认后，立即执行 `./scripts/colab_remote.sh new <GPU>` 进入**持续申请模式**直到成功拿到卡，随后依次完成云盘挂载（`drivemount`）-> `setup` / `deploy` -> `health` 验收并交付控制台与 API 链接。
+   - **持续抢卡原则（严禁轻易放弃停止）**：
+     - Colab 的 `L4` / `G4` / `A100` / `H100` 申请本就常因机房繁忙返回 `HTTP 503` 或 `ReadTimeout`。用户一旦确认开卡，**严禁试 1~2 次就停止打断用户**。
+     - `./scripts/colab_remote.sh new <GPU>` 默认内置持续轮询重试（`COLAB_NEW_MAX_ATTEMPTS=0`，每轮间隔 `8s`），并在每轮申请前先静默检查服务端是否已有在线运行时（若有则自动 `attach` 接管，确保绝不重复多开计费）；仅在遇到 `401/403/412/400` 等硬错误或用户明确叫停时中止。
+     - 长时间持续抢卡时应合理设置长等待通知，不频繁打断用户，拿到卡后第一时间推进后续部署。
    - 只读检查（`whoami`、`usage`、`sessions`、`status`、`health`、`logs`）以及在用户授权下对既有会话热更新部署（`deploy`/`restart`）可直接执行。
 
 ### Colab GPU 能力与费用参考清单（开卡前必展示）
@@ -50,8 +54,8 @@ description: 通过本机 google-colab-cli 与 scripts/colab_remote.sh 远程操
 | 查看账号与配额 | `./scripts/colab_remote.sh usage` | 检查当前账号剩余计算单元与消耗速率 |
 | 查看云端活跃会话 | `./scripts/colab_remote.sh sessions` | 列出全部在线 Colab 运行时（确认是否已有存活会话） |
 | 查看当前会话状态 | `./scripts/colab_remote.sh status` | 查看显卡型号、空闲/繁忙状态 |
-| 申请 GPU 会话（需确认） | `./scripts/colab_remote.sh new L4` | 支持 `T4`/`L4`/`G4`/`A100`/`H100`（注：上游 CLI 0.8.1 对高配卡 `L4`/`G4`/`A100` 存在 30s 返回 `503` 缺陷 #282/#292/#273，若遇 503 请走下方 `attach` 接管网页开机实例） |
-| 接管网页已开 GPU 运行时 | `./scripts/colab_remote.sh attach` | 用户在 Colab 网页点一下连接 `L4`/`G4`/`A100` 并挂盘后，直接将该实例绑定为本地 `gateway` 会话，后续全由 CLI 自动操控 |
+| 申请 GPU 会话（需确认，持续重试） | `./scripts/colab_remote.sh new L4` | 默认持续轮询重试直到分配成功（支持 `T4`/`L4`/`G4`/`A100`/`H100`），每轮前自动防重检查，可用 `COLAB_NEW_MAX_ATTEMPTS` / `COLAB_NEW_RETRY_INTERVAL` 调节 |
+| 接管已有云端 GPU 运行时 | `./scripts/colab_remote.sh attach` | 若服务端已有活跃运行时（如网页端已连上或超时后实际分配成功），直接接管绑定为本地 `gateway` 会话 |
 | 挂载云盘（用户本人执行） | `./scripts/colab_remote.sh drivemount` | 将 Google Drive 挂至 `/content/drive` |
 | 网页附着同一 VM | `./scripts/colab_remote.sh url` | 打印附着现有运行时的浏览器链接，不另开卡 |
 | 初始化全套依赖 | `./scripts/colab_remote.sh setup` | 拉库并运行 `scripts/setup_colab.sh`（内置 `--timeout 0`） |

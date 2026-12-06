@@ -53,8 +53,8 @@ AI Studio Gateway — Google Colab CLI 远程运维脚本
   sessions                列出云端全部活跃 Colab 会话
   status [会话名]          查看指定会话的显卡与运行状态
   url [会话名]             打印可附着同一 VM 的 Colab 网页链接（不另开新卡）
-  new [GPU型号]           通过 CLI 申请新会话（注：上游 0.8.1 对 L4/G4/A100 存在 503 Bug，建议网页开高配卡后用 attach 接管）
-  attach [会话名] [端点]   接管已在 Colab 网页开好的活跃 GPU 运行时（绕开上游 CLI new 高配卡 503 缺陷）
+  new [GPU型号]           持续重试申请指定 GPU 会话直到分配成功（默认 L4；遇 503/超时自动轮询重试，每轮前防重检查）
+  attach [会话名] [端点]   接管已在云端运行的 Colab GPU 实例并绑定为本地会话
   drivemount [挂载路径]    交互式挂载 Google Drive 到 /content/drive（需本人终端运行）
   setup                   拉取仓库并执行 scripts/setup_colab.sh 初始化全部环境
   deploy                  拉取最新代码并重启网关与 Cloudflare 公网隧道，输出访问链接
@@ -64,6 +64,59 @@ AI Studio Gateway — Google Colab CLI 远程运维脚本
   tunnel [本地端口]        通过 SSH ProxyCommand 将远端 ${REMOTE_PORT} 端口映射到本地（默认 8000）
   stop [会话名]            停止并释放远程 GPU 会话（停止计费）
 EOF
+}
+
+cmd_new() {
+  local gpu="${1:-${COLAB_GPU}}"
+  local max_attempts="${COLAB_NEW_MAX_ATTEMPTS:-0}"     # 0 表示持续重试直到申请成功
+  local retry_interval="${COLAB_NEW_RETRY_INTERVAL:-8}" # 每次失败后的重试间隔（秒）
+  local attempt=0
+
+  while true; do
+    attempt=$((attempt + 1))
+
+    # 每轮申请前先做防重检查：若服务端已有在线实例（如上一轮超时但实际已建成功，或网页端已连上），直接接管避免多开计费
+    if cmd_attach "${COLAB_SESSION}" "" >/dev/null 2>&1; then
+      echo "[$(date +%H:%M:%S)] 检测到云端已有活跃运行时，已自动接管并绑定为会话 '${COLAB_SESSION}'（防止重复开卡）。"
+      "${COLAB}" status -s "${COLAB_SESSION}" || true
+      return 0
+    fi
+
+    if [[ "${max_attempts}" -gt 0 ]]; then
+      echo "[$(date +%H:%M:%S)] 第 ${attempt}/${max_attempts} 次申请 ${gpu}（会话 ${COLAB_SESSION}）..."
+    else
+      echo "[$(date +%H:%M:%S)] 第 ${attempt} 次申请 ${gpu}（会话 ${COLAB_SESSION}，持续重试模式）..."
+    fi
+
+    local out=""
+    local rc=0
+    set +e
+    out="$(COLAB_CLI_ASSIGN_RETRIES=0 "${COLAB}" new -s "${COLAB_SESSION}" --gpu "${gpu}" 2>&1)"
+    rc=$?
+    set -e
+
+    if [[ "${rc}" -eq 0 ]]; then
+      echo "${out}"
+      echo "[$(date +%H:%M:%S)] [OK] 第 ${attempt} 次申请成功，${gpu} 运行时已就绪！"
+      return 0
+    fi
+
+    echo "${out}" >&2
+
+    # 识别明确不可重试的硬错误（鉴权失败、配额上限、账号无该卡权限）立即中止，避免无效空转
+    if echo "${out}" | grep -qiE "401|403|unauthorized|TooManyAssignments|412|rejected accelerator|no quota or entitlement"; then
+      echo "[$(date +%H:%M:%S)] [中止] 检测到鉴权/配额/权限类硬错误，停止重试，请先处理原因。" >&2
+      return "${rc}"
+    fi
+
+    if [[ "${max_attempts}" -gt 0 && "${attempt}" -ge "${max_attempts}" ]]; then
+      echo "[$(date +%H:%M:%S)] [结束] 已达到最大重试次数 (${max_attempts})，仍未分配到 ${gpu}。" >&2
+      return "${rc}"
+    fi
+
+    echo "[$(date +%H:%M:%S)] 本轮未分配成功（503/超时/机房繁忙），${retry_interval}s 后自动发起下一轮申请..."
+    sleep "${retry_interval}"
+  done
 }
 
 cmd_attach() {
@@ -356,10 +409,7 @@ case "${1:-help}" in
     "${COLAB}" url -s "${2:-${COLAB_SESSION}}"
     ;;
   new)
-    gpu="${2:-${COLAB_GPU}}"
-    COLAB_CLI_ASSIGN_RETRIES="${COLAB_CLI_ASSIGN_RETRIES:-1}" \
-      COLAB_CLI_RETRY_BACKOFF="${COLAB_CLI_RETRY_BACKOFF:-5}" \
-      "${COLAB}" new -s "${COLAB_SESSION}" --gpu "${gpu}"
+    cmd_new "${2:-${COLAB_GPU}}"
     ;;
   attach)
     cmd_attach "${2:-${COLAB_SESSION}}" "${3:-}"

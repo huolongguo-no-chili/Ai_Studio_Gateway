@@ -112,12 +112,16 @@ scripts/
 
 本项目已接入官方 `google-colab-cli`（`/Users/soul/.local/bin/colab`）并配套封装了 [scripts/colab_remote.sh](scripts/colab_remote.sh) 与项目级 Skill [.agents/skills/colab-operator/SKILL.md](.agents/skills/colab-operator/SKILL.md)，可免开网页直接部署与诊断云端 GPU 网关：
 
-1. **计算单元防误耗与开卡强制确认流程（铁律）**：
+1. **计算单元防误耗与开卡标准流程（铁律）**：
    - 严禁 Agent 在**未经用户明确确认**的情况下执行 `new`（创建新计费 GPU 会话）、切换显卡型号或 `stop`（销毁现有运行时）。
    - **每次准备开卡（或换卡）前必须严格走标准确认流程**：
      1. 先执行只读查询 `./scripts/colab_remote.sh usage` 与 `sessions`，核实剩余计算单元及是否已有存活运行时；
      2. 向用户展示完整的 **Colab GPU 能力与费用对比清单**（包含 `T4` / `L4` / `G4` / `A100` / `H100` 的显存、内存、预估每小时计算单元费率与对本项目 6 模型的运行能力）；
-     3. 必须等待用户**明确选定显卡并确认开卡**后，方可执行 `new`，并按序完成云盘挂载（`drivemount`）与 `setup` / `deploy`。
+     3. 必须等待用户**明确选定显卡并确认开卡**后，方可执行开卡。
+   - **确认开卡后必须持续重试申请（严禁遇 503/超时轻易中止）**：
+     - Colab 高配 GPU（`L4` / `G4` / `A100` / `H100`）动态资源池申请本身经常出现 `HTTP 503`、`ReadTimeout` 或机房暂时繁忙。
+     - 一旦用户已明确确认目标显卡，Agent **不得试 1~2 次失败就自动停止或反复打断用户**；必须直接通过 `./scripts/colab_remote.sh new <GPU>` 进入持续重试模式（默认 `COLAB_NEW_MAX_ATTEMPTS=0` 持续轮询，每轮前自动检测服务端防重复开卡，若已有实例则自动 `attach` 接管），仅在遇到鉴权/配额/无权限等硬错误（`401`/`403`/`412`/`400`）或用户明确叫停时才终止。
+     - 拿到卡后一气呵成衔接云盘挂载（`drivemount`）与 `setup` / `deploy` / `health` 验收。
    - 只读诊断命令（`whoami`、`usage`、`sessions`、`status`、`health`、`logs`）及经用户确认的热更新（`deploy`、`restart`）可直接执行。
 2. **禁止在无 TTY 终端运行交互命令**：
    - `colab drivemount`、`colab repl`、`colab auth`、裸 `colab ssh` 均依赖终端交互，必须交由用户本人在本地终端执行（首次 OAuth2 授权与 Google Drive 挂载均由用户亲自完成）。
