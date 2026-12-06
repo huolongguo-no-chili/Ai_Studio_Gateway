@@ -44,7 +44,8 @@ logging.basicConfig(
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     settings.ensure_runtime_dirs()
     yield
-    vram_manager.unload(None)
+    # 优雅退出时释放全部 GPU 显存、RAM 常驻模型及 ComfyUI / ASR 隔离守护子进程，防止残留孤儿进程
+    vram_manager.unload_ram(None)
     task_manager.shutdown()
 
 

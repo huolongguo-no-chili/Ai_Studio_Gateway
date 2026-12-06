@@ -70,7 +70,8 @@ fi
 uv pip install --python "${ASR_VENV}/bin/python" -q qwen-asr soundfile
 
 echo "[5/5] 安装 Cloudflare Tunnel 客户端..."
-if [ ! -f "/content/cloudflared" ]; then
+if [ ! -s "/content/cloudflared" ] || [ ! -x "/content/cloudflared" ]; then
+  rm -f /content/cloudflared
   wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /content/cloudflared
   chmod +x /content/cloudflared
 fi

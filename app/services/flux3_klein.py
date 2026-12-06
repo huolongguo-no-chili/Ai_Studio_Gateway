@@ -146,6 +146,7 @@ class Flux3KleinService:
         self._pipe: Any = None
         self._manager: Any = None
         self._gpu_enabled: bool = False
+        self._offload_mode: bool = False
         vram_manager.register_model(
             model_id="flux3_klein",
             loader=self.load,
@@ -155,12 +156,21 @@ class Flux3KleinService:
             state_probe=self.probe_state,
         )
 
+    @staticmethod
+    def _should_use_cpu_offload() -> bool:
+        """22.5GB L4 启用 auto_cpu_offload 防 OOM；>=36GB 大显存卡（A100/G4）全量常驻 GPU 提速。"""
+        gpu = vram_manager.get_gpu_stats(force=False)
+        if not gpu.get("cuda_available"):
+            return False
+        return float(gpu.get("vram_total_gb") or 0.0) < 36.0
+
     def probe_state(self) -> Dict[str, Any]:
-        """真实探测 FLUX.3 Pipeline 是否在内存中存活以及是否激活 GPU 调度。"""
+        """真实探测 FLUX.3 Pipeline 是否在内存中存活以及当前 GPU 驻留/动态卸载策略。"""
         if self._pipe is None:
             return {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
         if self._gpu_enabled:
-            return {"in_vram": True, "in_ram": False, "device_detail": "cuda:auto_offload"}
+            detail = "cuda:offload(RAM→GPU)" if self._offload_mode else "cuda:full"
+            return {"in_vram": True, "in_ram": False, "device_detail": detail}
         return {"in_vram": False, "in_ram": True, "device_detail": "cpu:ram"}
 
     def _build_pipeline(self, enable_cuda_offload: bool) -> None:
@@ -209,7 +219,8 @@ class Flux3KleinService:
 
             mgr = ComponentsManager()
             use_cuda = bool(enable_cuda_offload and torch.cuda.is_available())
-            if use_cuda:
+            use_offload = bool(use_cuda and self._should_use_cpu_offload())
+            if use_offload:
                 mgr.enable_auto_cpu_offload(device="cuda")
 
             pipe = blocks.init_pipeline(flux_dir, components_manager=mgr)
@@ -218,12 +229,19 @@ class Flux3KleinService:
             )
             pipe.update_components(transformer=transformer, vae=vae)
 
+            if use_cuda and not use_offload:
+                for attr in ("transformer", "vae", "text_encoder"):
+                    comp = getattr(pipe, attr, None)
+                    if comp is not None and hasattr(comp, "to"):
+                        comp.to("cuda")
+
             self._pipe = pipe
             self._manager = mgr
             self._gpu_enabled = use_cuda
+            self._offload_mode = use_offload
             logger.info(
                 "FLUX.3 Image Klein 加载完成 (%s)",
-                "GPU auto_cpu_offload" if use_cuda else "CPU RAM 常驻",
+                "GPU auto_cpu_offload" if use_offload else ("GPU 全量显存驻留" if use_cuda else "CPU RAM 常驻"),
             )
         except Exception:
             self.unload()
@@ -234,10 +252,20 @@ class Flux3KleinService:
         import torch
 
         if self._pipe is not None:
-            if not self._gpu_enabled and torch.cuda.is_available() and self._manager is not None:
-                self._manager.enable_auto_cpu_offload(device="cuda")
+            if not self._gpu_enabled and torch.cuda.is_available():
+                use_offload = self._should_use_cpu_offload()
+                if use_offload and self._manager is not None:
+                    self._manager.enable_auto_cpu_offload(device="cuda")
+                    self._offload_mode = True
+                    logger.info("FLUX.3 Image Klein 已从系统内存激活 GPU 动态卸载调度")
+                else:
+                    for attr in ("transformer", "vae", "text_encoder"):
+                        comp = getattr(self._pipe, attr, None)
+                        if comp is not None and hasattr(comp, "to"):
+                            comp.to("cuda")
+                    self._offload_mode = False
+                    logger.info("FLUX.3 Image Klein 已从系统内存全量迁入 GPU 显存")
                 self._gpu_enabled = True
-                logger.info("FLUX.3 Image Klein 已从系统内存激活 GPU 显存调度")
             return
         self._build_pipeline(enable_cuda_offload=True)
 
@@ -258,6 +286,7 @@ class Flux3KleinService:
                     except Exception:
                         pass
             self._gpu_enabled = False
+            self._offload_mode = False
             free_cuda_memory()
             logger.info("FLUX.3 Image Klein 已撤回至系统内存 (RAM)，GPU 显存已清空")
             return
@@ -274,6 +303,7 @@ class Flux3KleinService:
         self._pipe = None
         self._manager = None
         self._gpu_enabled = False
+        self._offload_mode = False
         free_cuda_memory()
         free_ram_memory()
 

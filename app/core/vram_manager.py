@@ -8,6 +8,7 @@ import logging
 import os
 import platform
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -54,6 +55,56 @@ def free_cuda_memory() -> None:
         torch.cuda.empty_cache()
         if hasattr(torch.cuda, "ipc_collect"):
             torch.cuda.ipc_collect()
+
+
+def _read_nvidia_smi_stats() -> Optional[Dict[str, Any]]:
+    """
+    通过 nvidia-smi 直接读取物理 GPU 型号、显存与实时算力利用率：
+    - 避免在主网关进程提前初始化 PyTorch CUDA Context（可省出 ~0.5-0.65 GB 显存）；
+    - 准确统计 ComfyUI 与 Python 3.12 ASR 守护子进程的整卡物理显存总占用。
+    """
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return None
+    try:
+        out = subprocess.check_output(
+            [
+                smi,
+                "--query-gpu=name,memory.used,memory.free,memory.total,utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=2,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if not out:
+            return None
+        first_line = out.splitlines()[0]
+        parts = [p.strip() for p in first_line.split(",")]
+        if len(parts) < 5:
+            return None
+        name = parts[0] or "NVIDIA GPU"
+        used_mib = float(parts[1])
+        free_mib = float(parts[2])
+        total_mib = float(parts[3])
+        gpu_util = float(parts[4]) if parts[4].replace(".", "", 1).isdigit() else 0.0
+        if total_mib <= 0:
+            return None
+        used_gb = round(used_mib / 1024.0, 2)
+        free_gb = round(free_mib / 1024.0, 2)
+        total_gb = round(total_mib / 1024.0, 2)
+        vram_pct = round((used_mib / total_mib) * 100.0, 1)
+        return {
+            "cuda_available": True,
+            "gpu_name": name,
+            "vram_used_gb": used_gb,
+            "vram_free_gb": free_gb,
+            "vram_total_gb": total_gb,
+            "vram_utilization_pct": vram_pct,
+            "gpu_utilization_pct": round(gpu_util, 1),
+        }
+    except Exception:
+        return None
 
 
 def _read_linux_meminfo() -> Optional[Dict[str, float]]:
@@ -131,6 +182,7 @@ class VRAMManager:
         self._ram_loaders: Dict[str, Callable[[], None]] = {}
         self._ram_unloaders: Dict[str, Callable[[], None]] = {}
         self._probes: Dict[str, Callable[[], Dict[str, Any]]] = {}
+        self._subservice_probes: Dict[str, Callable[[], str]] = {}
         self._op_lock = threading.Lock()
         self._resource_op: Dict[str, Any] = {
             "op_id": None,
@@ -146,7 +198,22 @@ class VRAMManager:
         self._stats_lock = threading.Lock()
         self._gpu_cache: Optional[tuple[float, Dict[str, Any]]] = None
         self._ram_cache: Optional[tuple[float, Dict[str, Any]]] = None
+        self._disk_cache: Optional[tuple[float, Dict[str, Any]]] = None
         self._stats_ttl: float = 1.5
+        self._disk_ttl: float = 10.0
+
+    def register_subservice(self, name: str, probe: Callable[[], str]) -> None:
+        """注册底层守护子服务存活探针（如 comfyui、asr_daemon）。"""
+        self._subservice_probes[name] = probe
+
+    def get_subservices_status(self) -> Dict[str, str]:
+        out: Dict[str, str] = {}
+        for name, probe in self._subservice_probes.items():
+            try:
+                out[name] = str(probe() or "stopped")
+            except Exception:
+                out[name] = "error"
+        return out
 
     def register_model(
         self,
@@ -384,8 +451,8 @@ class VRAMManager:
                         "unloaded_model": None,
                         "resident_model": self._resident_model,
                         "ram_models": self.ram_models,
-                        "vram": self.get_gpu_stats(),
-                        "ram": self.get_ram_stats(),
+                        "vram": self.get_gpu_stats(force=True),
+                        "ram": self.get_ram_stats(force=True),
                     }
                 unloaded = self._unload_current_vram_locked(
                     target_model=None, keep_in_ram=keep_in_ram
@@ -394,8 +461,8 @@ class VRAMManager:
                     "unloaded_model": unloaded,
                     "resident_model": self._resident_model,
                     "ram_models": self.ram_models,
-                    "vram": self.get_gpu_stats(),
-                    "ram": self.get_ram_stats(),
+                    "vram": self.get_gpu_stats(force=True),
+                    "ram": self.get_ram_stats(force=True),
                 }
 
             unloaded = self._unload_current_vram_locked(
@@ -414,8 +481,8 @@ class VRAMManager:
                 "unloaded_model": unloaded,
                 "resident_model": self._resident_model,
                 "ram_models": self.ram_models,
-                "vram": self.get_gpu_stats(),
-                "ram": self.get_ram_stats(),
+                "vram": self.get_gpu_stats(force=True),
+                "ram": self.get_ram_stats(force=True),
             }
 
     def preload_ram(self, model_id: str) -> Dict[str, Any]:
@@ -499,8 +566,8 @@ class VRAMManager:
                     "unloaded_ram_models": released,
                     "resident_model": self._resident_model,
                     "ram_models": self.ram_models,
-                    "vram": self.get_gpu_stats(),
-                    "ram": self.get_ram_stats(),
+                    "vram": self.get_gpu_stats(force=True),
+                    "ram": self.get_ram_stats(force=True),
                 }
 
             # 清空全部系统内存占用（含所有 RAM 常驻模型及所有后台模型对象/进程）
@@ -527,14 +594,15 @@ class VRAMManager:
                 "unloaded_ram_models": released,
                 "resident_model": self._resident_model,
                 "ram_models": self.ram_models,
-                "vram": self.get_gpu_stats(),
-                "ram": self.get_ram_stats(),
+                "vram": self.get_gpu_stats(force=True),
+                "ram": self.get_ram_stats(force=True),
             }
 
     def _invalidate_stats_cache(self) -> None:
         with self._stats_lock:
             self._gpu_cache = None
             self._ram_cache = None
+            self._disk_cache = None
 
     def get_resource_op(self) -> Dict[str, Any]:
         with self._op_lock:
@@ -649,43 +717,78 @@ class VRAMManager:
         }
 
     def get_gpu_stats(self, force: bool = False) -> Dict[str, Any]:
-        """实时查询 GPU 型号与显存使用指标（带 1.5s 微缓存避免高频抖动）。"""
+        """实时查询 GPU 型号、显存与算力利用率（优先走零显存开销的 nvidia-smi，带 1.5s 微缓存）。"""
         now = time.monotonic()
         if not force:
             with self._stats_lock:
                 if self._gpu_cache is not None and (now - self._gpu_cache[0]) < self._stats_ttl:
                     return dict(self._gpu_cache[1])
 
-        res: Dict[str, Any] = {
-            "cuda_available": False,
-            "gpu_name": "CPU (No CUDA)",
-            "vram_used_gb": 0.0,
-            "vram_free_gb": 0.0,
-            "vram_total_gb": 0.0,
-            "vram_utilization_pct": 0.0,
-        }
-        torch = _try_import_torch()
-        if torch is not None and torch.cuda.is_available():
-            try:
-                free_b, total_b = torch.cuda.mem_get_info()
-                used_b = max(0, total_b - free_b)
-                total_gb = round(total_b / (1024**3), 2)
-                free_gb = round(free_b / (1024**3), 2)
-                used_gb = round(used_b / (1024**3), 2)
-                util_pct = round((used_b / total_b) * 100.0, 1) if total_b > 0 else 0.0
-                res = {
-                    "cuda_available": True,
-                    "gpu_name": torch.cuda.get_device_name(0),
-                    "vram_used_gb": used_gb,
-                    "vram_free_gb": free_gb,
-                    "vram_total_gb": total_gb,
-                    "vram_utilization_pct": util_pct,
-                }
-            except Exception as exc:
-                logger.warning("读取 CUDA 显存信息失败: %s", exc)
+        res = _read_nvidia_smi_stats()
+        if res is None:
+            res = {
+                "cuda_available": False,
+                "gpu_name": "CPU (No CUDA)",
+                "vram_used_gb": 0.0,
+                "vram_free_gb": 0.0,
+                "vram_total_gb": 0.0,
+                "vram_utilization_pct": 0.0,
+                "gpu_utilization_pct": 0.0,
+            }
+            torch = _try_import_torch()
+            if torch is not None and torch.cuda.is_available():
+                try:
+                    free_b, total_b = torch.cuda.mem_get_info()
+                    used_b = max(0, total_b - free_b)
+                    total_gb = round(total_b / (1024**3), 2)
+                    free_gb = round(free_b / (1024**3), 2)
+                    used_gb = round(used_b / (1024**3), 2)
+                    util_pct = round((used_b / total_b) * 100.0, 1) if total_b > 0 else 0.0
+                    res = {
+                        "cuda_available": True,
+                        "gpu_name": torch.cuda.get_device_name(0),
+                        "vram_used_gb": used_gb,
+                        "vram_free_gb": free_gb,
+                        "vram_total_gb": total_gb,
+                        "vram_utilization_pct": util_pct,
+                        "gpu_utilization_pct": 0.0,
+                    }
+                except Exception as exc:
+                    logger.warning("读取 CUDA 显存信息失败: %s", exc)
 
         with self._stats_lock:
             self._gpu_cache = (now, res)
+        return dict(res)
+
+    def get_disk_stats(self, force: bool = False) -> Dict[str, Any]:
+        """实时查询本地工作区/临时盘可用空间（带 10s 轻量缓存，避免频繁 stat Google Drive FUSE）。"""
+        now = time.monotonic()
+        if not force:
+            with self._stats_lock:
+                if self._disk_cache is not None and (now - self._disk_cache[0]) < self._disk_ttl:
+                    return dict(self._disk_cache[1])
+
+        res: Dict[str, Any] = {
+            "disk_used_gb": 0.0,
+            "disk_free_gb": 0.0,
+            "disk_total_gb": 0.0,
+            "disk_utilization_pct": 0.0,
+        }
+        target_path = "/content" if os.path.exists("/content") else str(settings.tmp_dir if settings.tmp_dir.exists() else "/")
+        try:
+            du = shutil.disk_usage(target_path)
+            if du.total > 0:
+                res = {
+                    "disk_used_gb": round(du.used / (1024**3), 2),
+                    "disk_free_gb": round(du.free / (1024**3), 2),
+                    "disk_total_gb": round(du.total / (1024**3), 2),
+                    "disk_utilization_pct": round((du.used / du.total) * 100.0, 1),
+                }
+        except Exception:
+            pass
+
+        with self._stats_lock:
+            self._disk_cache = (now, res)
         return dict(res)
 
     def get_ram_stats(self, force: bool = False) -> Dict[str, Any]:
@@ -728,15 +831,18 @@ class VRAMManager:
         self.reconcile_all_states()
         gpu = self.get_gpu_stats(force=force)
         ram = self.get_ram_stats(force=force)
+        disk = self.get_disk_stats(force=force)
         return {
             **gpu,
             **ram,
+            **disk,
             "resident_model": self._resident_model,
             "resident_since": self._resident_since,
             "ram_models": self.ram_models,
             "busy": self._busy,
             "active_model": self._active_model,
             "resource_op": self.get_resource_op(),
+            "subservices": self.get_subservices_status(),
         }
 
 

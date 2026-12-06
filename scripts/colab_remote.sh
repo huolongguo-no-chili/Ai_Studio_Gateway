@@ -218,6 +218,7 @@ cmd_deploy() {
 import os
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 import requests
@@ -243,18 +244,20 @@ if do_pull:
     head = subprocess.check_output(["git", "log", "-1", "--oneline"], cwd=str(remote_dir), text=True).strip()
     print(f"[代码版本] {head}", flush=True)
 
-# 停止旧网关与旧隧道
+# 停止旧网关、旧隧道及可能遗留的隔离守护/ComfyUI 孤儿进程，杜绝重启后幽灵显存与内存占用
 subprocess.run(["pkill", "-f", "uvicorn app.main:app"], check=False)
 subprocess.run(["pkill", "-f", "/content/cloudflared"], check=False)
-time.sleep(1)
+subprocess.run(["pkill", "-f", "app/workers/asr_daemon.py"], check=False)
+subprocess.run(["pkill", "-f", "main.py --listen 127.0.0.1 --port 8188"], check=False)
+time.sleep(1.5)
 
-# 脱离当前内核会话静默拉起 uvicorn（确保 exec 退出后持续后台常驻）
+# 脱离当前内核会话静默拉起 uvicorn（使用当前 sys.executable 确保依赖一致，exec 退出后持续常驻）
 env = os.environ.copy()
 env["API_KEY"] = api_key
 api_log_path = Path("/content/api_server.log")
 with open(api_log_path, "wb") as api_log:
     api_proc = subprocess.Popen(
-        ["uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port)],
+        [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port)],
         cwd=str(remote_dir),
         env=env,
         stdin=subprocess.DEVNULL,
@@ -285,7 +288,7 @@ print(f"[OK] Uvicorn 网关已就绪 (PID={api_proc.pid}, port={port})", flush=T
 cf_bin = Path("/content/cloudflared")
 cf_log_path = Path("/content/cloudflared.log")
 pub_url = None
-if cf_bin.exists():
+if cf_bin.exists() and cf_bin.stat().st_size > 0:
     with open(cf_log_path, "wb") as cf_log:
         subprocess.Popen(
             [str(cf_bin), "tunnel", "--url", f"http://127.0.0.1:{port}"],

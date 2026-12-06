@@ -60,17 +60,18 @@ def sanitize_request_details(obj: Any, _depth: int = 0) -> Any:
 
 
 def _capture_resource_snapshot() -> Dict[str, Any]:
-    """轻量采集当前 GPU 显存与系统内存指标快照（不阻塞、不抛异常）。"""
+    """实时采集当前 GPU 显存、算力利用率与系统内存快照（跳过微缓存确保前后对比精确）。"""
     try:
         from app.core.vram_manager import vram_manager
 
-        gpu = vram_manager.get_gpu_stats(force=False)
-        ram = vram_manager.get_ram_stats(force=False)
+        gpu = vram_manager.get_gpu_stats(force=True)
+        ram = vram_manager.get_ram_stats(force=True)
         return {
             "ts": round(time.time(), 3),
             "gpu_name": gpu.get("gpu_name"),
             "vram_used_gb": gpu.get("vram_used_gb", 0.0),
             "vram_total_gb": gpu.get("vram_total_gb", 0.0),
+            "gpu_utilization_pct": gpu.get("gpu_utilization_pct", 0.0),
             "ram_used_gb": ram.get("ram_used_gb", 0.0),
             "ram_total_gb": ram.get("ram_total_gb", 0.0),
             "resident_model": vram_manager.resident_model,

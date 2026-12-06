@@ -32,6 +32,9 @@ class MiniMaxH3Service:
         self._comfy_proc: Optional[subprocess.Popen[Any]] = None
         self._models_warmed: bool = False
         self._location: str = "unloaded"  # unloaded | vram | ram
+        self._probe_cache: Optional[tuple[float, Dict[str, Any]]] = None
+        self._probe_ttl: float = 1.5
+        self._last_comfy_alive: bool = False
         vram_manager.register_model(
             model_id="minimax_h3",
             loader=self.preload,
@@ -40,6 +43,17 @@ class MiniMaxH3Service:
             ram_unloader=self.unload_ram,
             state_probe=self.probe_state,
         )
+        vram_manager.register_subservice("comfyui", self.service_status)
+
+    def _invalidate_probe_cache(self) -> None:
+        self._probe_cache = None
+
+    def service_status(self) -> str:
+        """返回无头 ComfyUI 子服务运行状态：running | busy | stopped。"""
+        proc_alive = self._comfy_proc is not None and self._comfy_proc.poll() is None
+        if proc_alive:
+            return "running" if self._last_comfy_alive else "busy"
+        return "running" if self._last_comfy_alive else "stopped"
 
     def _get_comfy_system_stats(self) -> Optional[Dict[str, Any]]:
         """查询 ComfyUI /system_stats 实时运行与显存占用数据。"""
@@ -67,39 +81,80 @@ class MiniMaxH3Service:
         used_b = torch_total if torch_total > 0 else max(0.0, vram_total - vram_free)
         return round(used_b / (1024**3), 2), round(vram_total / (1024**3), 2)
 
-    def probe_state(self) -> Dict[str, Any]:
+    def probe_state(self, force: bool = False) -> Dict[str, Any]:
         """
         真实探测 ComfyUI 进程存活与 MiniMax-H3 权重物理位置：
-        - 读取 ComfyUI /system_stats 的实际 torch 显存占用，避免 22GB 卡在 VAEDecode 阶段
-          自动把 UNET 挪回 CPU RAM 后前端还误显“显存驻留”。
+        - 带 1.5s 防重微缓存，避免 health 与 models 并行请求双打 /system_stats；
+        - 严格区分“子进程已退出”与“子进程存活但推理高峰 /system_stats 瞬时超时”，
+          绝不在进程存活时误清 _comfy_proc 句柄导致僵尸进程或状态跳变。
         """
-        if self._location == "unloaded":
-            return {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
+        now = time.monotonic()
+        if not force and self._probe_cache is not None and (now - self._probe_cache[0]) < self._probe_ttl:
+            return dict(self._probe_cache[1])
+
+        proc_alive = self._comfy_proc is not None and self._comfy_proc.poll() is None
         proc_dead = self._comfy_proc is not None and self._comfy_proc.poll() is not None
-        stats = None if proc_dead else self._get_comfy_system_stats()
-        if proc_dead or stats is None:
+
+        if proc_dead:
             self._comfy_proc = None
             self._models_warmed = False
             self._location = "unloaded"
-            return {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
+            self._last_comfy_alive = False
+            res = {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
+            self._probe_cache = (now, res)
+            return dict(res)
+
+        if self._location == "unloaded" and not proc_alive:
+            self._last_comfy_alive = False
+            res = {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
+            self._probe_cache = (now, res)
+            return dict(res)
+
+        stats = self._get_comfy_system_stats()
+        if stats is None:
+            self._last_comfy_alive = False
+            if proc_alive:
+                # 进程仍在运行（如重度 VAEDecode 瞬时阻塞 HTTP），保留句柄与当前状态并如实标记 busy
+                if self._location == "vram" and self._models_warmed:
+                    res = {"in_vram": True, "in_ram": False, "device_detail": "comfyui:busy(vram)"}
+                elif self._location == "ram" and self._models_warmed:
+                    res = {"in_vram": False, "in_ram": True, "device_detail": "comfyui:busy(ram)"}
+                else:
+                    res = {"in_vram": False, "in_ram": False, "device_detail": "comfyui:starting"}
+                self._probe_cache = (now, res)
+                return dict(res)
+            self._models_warmed = False
+            self._location = "unloaded"
+            res = {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
+            self._probe_cache = (now, res)
+            return dict(res)
+
+        self._last_comfy_alive = True
         if not self._models_warmed:
-            return {"in_vram": False, "in_ram": False, "device_detail": "comfyui:idle"}
+            res = {"in_vram": False, "in_ram": False, "device_detail": "comfyui:idle"}
+            self._probe_cache = (now, res)
+            return dict(res)
 
         comfy_vram_gb, dev_total_gb = self._extract_comfy_vram_gb(stats)
         if self._location == "vram":
             # 有独立显卡且 ComfyUI 实际持有的模型显存低于 3.0 GB 时，说明主 UNET 已被 ComfyUI 移回 CPU RAM 缓存
             if dev_total_gb > 0 and comfy_vram_gb < 3.0:
                 self._location = "ram"
-                return {
+                res = {
                     "in_vram": False,
                     "in_ram": True,
                     "device_detail": f"comfyui:ram_cache (vram {comfy_vram_gb:.1f}G)",
                 }
-            detail = f"comfyui:vram ({comfy_vram_gb:.1f}G)" if comfy_vram_gb > 0 else "comfyui:vram"
-            return {"in_vram": True, "in_ram": False, "device_detail": detail}
-        if self._location == "ram":
-            return {"in_vram": False, "in_ram": True, "device_detail": "comfyui:ram_cache"}
-        return {"in_vram": False, "in_ram": False, "device_detail": "comfyui:idle"}
+            else:
+                detail = f"comfyui:vram ({comfy_vram_gb:.1f}G)" if comfy_vram_gb > 0 else "comfyui:vram"
+                res = {"in_vram": True, "in_ram": False, "device_detail": detail}
+        elif self._location == "ram":
+            res = {"in_vram": False, "in_ram": True, "device_detail": "comfyui:ram_cache"}
+        else:
+            res = {"in_vram": False, "in_ram": False, "device_detail": "comfyui:idle"}
+
+        self._probe_cache = (now, res)
+        return dict(res)
 
     def _is_comfy_alive(self) -> bool:
         return self._get_comfy_system_stats() is not None
@@ -310,11 +365,13 @@ class MiniMaxH3Service:
         if not self._models_warmed or self._location != "vram":
             self._warmup_models_in_comfy()
         self._location = "vram"
+        self._invalidate_probe_cache()
 
     def unload(self) -> None:
         """通知 ComfyUI 释放全部已加载 GPU 模型与显存缓存（保留 ComfyUI 引擎进程待命）。"""
         self._models_warmed = False
         self._location = "unloaded"
+        self._invalidate_probe_cache()
         if not self._is_comfy_alive():
             return
         try:
@@ -344,6 +401,7 @@ class MiniMaxH3Service:
             except requests.RequestException as exc:
                 logger.warning("ComfyUI 撤回系统内存失败: %s", exc)
         self._location = "ram"
+        self._invalidate_probe_cache()
         logger.info("MiniMax-H3 已转入系统内存缓存，GPU 显存已清空")
 
     def unload_ram(self) -> None:
@@ -362,6 +420,8 @@ class MiniMaxH3Service:
                     pass
             logger.info("无头 ComfyUI 进程已终止，系统内存已彻底归还")
         self._location = "unloaded"
+        self._last_comfy_alive = False
+        self._invalidate_probe_cache()
         free_ram_memory()
 
     def _get_node_inputs(self, node_name: str) -> Dict[str, Any]:
@@ -708,8 +768,9 @@ class MiniMaxH3Service:
                 src_video = self._resolve_output_video(hist_entry, task_id)
                 self._models_warmed = True
                 self._location = "vram"
+                self._invalidate_probe_cache()
                 # 立即根据 ComfyUI 真实显存占用同步状态（若 22GB 卡在 VAEDecode 阶段将 UNET 移回 RAM 缓存，如实标记）
-                post_state = self.probe_state()
+                post_state = self.probe_state(force=True)
                 if post_state["in_ram"] and not post_state["in_vram"]:
                     task_manager.add_event(
                         task_id,
