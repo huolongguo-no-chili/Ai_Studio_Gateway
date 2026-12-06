@@ -112,8 +112,12 @@ scripts/
 
 本项目已接入官方 `google-colab-cli`（`/Users/soul/.local/bin/colab`）并配套封装了 [scripts/colab_remote.sh](scripts/colab_remote.sh) 与项目级 Skill [.agents/skills/colab-operator/SKILL.md](.agents/skills/colab-operator/SKILL.md)，可免开网页直接部署与诊断云端 GPU 网关：
 
-1. **计算单元防误耗铁律**：
-   - 严禁 Agent 在**未经用户明确确认**的情况下执行 `new`（创建新计费 GPU 会话）、切换高价显卡（`A100` / `H100` / `G4`）或 `stop`（销毁现有运行时）。
+1. **计算单元防误耗与开卡强制确认流程（铁律）**：
+   - 严禁 Agent 在**未经用户明确确认**的情况下执行 `new`（创建新计费 GPU 会话）、切换显卡型号或 `stop`（销毁现有运行时）。
+   - **每次准备开卡（或换卡）前必须严格走标准确认流程**：
+     1. 先执行只读查询 `./scripts/colab_remote.sh usage` 与 `sessions`，核实剩余计算单元及是否已有存活运行时；
+     2. 向用户展示完整的 **Colab GPU 能力与费用对比清单**（包含 `T4` / `L4` / `G4` / `A100` / `H100` 的显存、内存、预估每小时计算单元费率与对本项目 6 模型的运行能力）；
+     3. 必须等待用户**明确选定显卡并确认开卡**后，方可执行 `new`，并按序完成云盘挂载（`drivemount`）与 `setup` / `deploy`。
    - 只读诊断命令（`whoami`、`usage`、`sessions`、`status`、`health`、`logs`）及经用户确认的热更新（`deploy`、`restart`）可直接执行。
 2. **禁止在无 TTY 终端运行交互命令**：
    - `colab drivemount`、`colab repl`、`colab auth`、裸 `colab ssh` 均依赖终端交互，必须交由用户本人在本地终端执行（首次 OAuth2 授权与 Google Drive 挂载均由用户亲自完成）。

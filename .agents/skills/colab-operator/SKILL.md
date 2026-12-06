@@ -7,16 +7,33 @@ description: 通过本机 google-colab-cli 与 scripts/colab_remote.sh 远程操
 
 本技能指导 AI Agent 在反重力（Antigravity）中通过已安装的 `google-colab-cli`（`/Users/soul/.local/bin/colab`）和仓库脚本 `scripts/colab_remote.sh`，安全、无网页地操控远端 Google Colab GPU 会话。
 
-## 1. 费用与安全红线（最高优先级）
+## 1. 费用与开卡强制确认流程（最高优先级）
 
-1. **禁止未经用户确认擅自开卡、换卡或销毁会话**：
-   - `colab new` / `./scripts/colab_remote.sh new` 会分配计费 GPU（消耗 Colab Pro+ 计算单元）；
+1. **任何开卡 / 换卡 / 销毁会话，必须先获用户明确确认**：
+   - `colab new` / `./scripts/colab_remote.sh new` 会分配按连接时长计费的 GPU（即使空闲也会持续消耗 Colab Pro+ 计算单元）；
    - `colab stop` 会直接销毁云端运行时与临时目录 `/content`；
-   - **以上涉及创建、切换显卡型号（尤其 `A100`/`H100`/`G4`）或销毁会话的操作，执行前必须先获得用户明确确认**。
+   - **每次准备开卡或切换显卡前，Agent 必须严格按以下 4 步流程执行，严禁跳过确认直接开卡**：
+     1. 先执行只读查询：`./scripts/colab_remote.sh usage` 与 `./scripts/colab_remote.sh sessions`（确认当前剩余计算单元与是否已有存活会话，避免重复开卡）；
+     2. 向用户完整展示下方「**Colab GPU 能力与费用参考清单**」，明确标注各卡显存、系统内存、预估费率（CU/hr）及对本项目 6 模型的实际运行能力；
+     3. 明确请用户确认：**① 选择哪款显卡（如 `L4` / `G4` / `A100` / `H100` / `T4`）**、**② 是否需要顺便 `git push` 最新代码**；
+     4. 收到用户明确回复确认后，才允许执行 `./scripts/colab_remote.sh new <GPU>` -> 拉起 `drivemount` 请用户授权挂盘 -> 自动执行 `setup` / `deploy` 并交付控制台与 API 链接。
    - 只读检查（`whoami`、`usage`、`sessions`、`status`、`health`、`logs`）以及在用户授权下对既有会话热更新部署（`deploy`/`restart`）可直接执行。
+
+### Colab GPU 能力与费用参考清单（开卡前必展示）
+
+> 计费基准：Colab 按**运行时连接时长**计费（空闲也会扣费），实际费率随地区库存动态浮动，参考单价约 `\$0.10 / CU`，精确实时消耗速率以开机后 `colab usage` 为准。
+
+| 显卡 (`--gpu`) | 物理显存 (VRAM) | 典型系统内存 (RAM) | 参考费率 (CU/小时) | 本项目 6 模型实测适配能力 | 推荐场景 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`L4`** | **22.5 GB** | **53 GB** | **~2.7 – 4.0**（本账号实测约 `2.73/hr`） | **6 模型全跑通**：Hy-MT3 / ASR / Aligner / BS-RoFormer 极速；FLUX.3 走 `auto_cpu_offload` 稳跑；MiniMax-H3 稳出视频，但在 `VAEDecode` 峰值自动将 UNET 保护性暂存进 RAM（`comfyui:ram_cache`） | 日常开发联调、长时在线网关、综合性价比最高 |
+| **`G4`** (RTX PRO 6000) | **96 GB** | 高内存档 (80GB+) | **~6.5 – 11.0**（Pro+ 优先，动态浮动） | **旗舰大显存**：自动开启 ComfyUI `--highvram` 锁显存不卸；MiniMax-H3 768p 长视频与 FLUX.3 2K/4K 零 offload 丝滑直出 | 高频视频渲染、追求全程锁显存不卸、性价比优于 H100 |
+| **`A100`** | **40 GB / 80 GB** | **~84 GB** | **~5.3 – 15.0**（视 40G/80G 与高内存动态变化） | **6 模型全速稳跑**：自动开启 `--highvram` 锁显存不卸，视频与生图速度显著快于 L4 | 高速稳定生产出图/出视频、大批量翻译与对齐 |
+| **`H100`** | **80 GB** | 高内存档 | **~15.0 – 18.0** | **极限推理速度**：FP8/BF16 最快，自动开启 `--highvram`，费率最高且配额紧俏 | 仅限极高吞吐压测或紧急大批量渲染 |
+| **`T4`** | **15 – 16 GB** | 13 GB / 51 GB | **~1.0 – 1.7** | **仅轻模型**：可跑 Qwen3-ASR / Aligner / BS-RoFormer；**跑不动** MiniMax-H3、FLUX.3、Hy-MT3-7B（易 OOM） | 纯音频转写 / 对齐 / 分离且追求最低费率 |
+
 2. **禁止从非交互 Agent 终端运行交互式 TTY 命令**：
    - `colab drivemount`、`colab repl`、`colab auth` 以及不带 `-- <cmd>` 的裸 `colab ssh` 都会等待终端交互输入而挂起或误开新卡。
-   - 当需要首次 OAuth 登录或挂载 Google Drive（`/content/drive`）时，必须将单行命令发给用户在自己的终端里执行。
+   - 当需要首次 OAuth 登录或挂载 Google Drive（`/content/drive`）时，须将链接交给用户确认并协助传入授权码（或由用户在本地终端自行执行）。
 
 ## 2. 认证与环境说明
 
