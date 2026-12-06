@@ -34,15 +34,24 @@ class VramUnloadRequest(BaseModel):
         default=None,
         description="卸载显存后是否保留在系统内存（None 时自动遵循该模型是否已手动入驻 RAM）",
     )
+    async_mode: bool = Field(
+        default=False, description="是否以非阻塞后台模式执行（前端推荐 true 避免隧道超时）"
+    )
 
 
 class VramPreloadRequest(BaseModel):
     model: ModelIdLiteral = Field(..., description="需要预热加载到 GPU 显存的模型 ID")
+    async_mode: bool = Field(
+        default=False, description="是否以非阻塞后台模式执行（前端推荐 true 避免隧道超时）"
+    )
 
 
 class RamPreloadRequest(BaseModel):
     model: ModelIdLiteral = Field(
         ..., description="需要加载（或从显存撤回）至系统内存（CPU RAM）常驻的模型 ID"
+    )
+    async_mode: bool = Field(
+        default=False, description="是否以非阻塞后台模式执行（前端推荐 true 避免隧道超时）"
     )
 
 
@@ -50,6 +59,21 @@ class RamUnloadRequest(BaseModel):
     model: Optional[ModelIdLiteral] = Field(
         default=None, description="指定卸载系统内存的模型 ID，留空则清空全部常驻 RAM 模型并压缩系统堆"
     )
+    async_mode: bool = Field(
+        default=False, description="是否以非阻塞后台模式执行（前端推荐 true 避免隧道超时）"
+    )
+
+
+class ResourceOpStatus(BaseModel):
+    op_id: Optional[str] = None
+    status: Literal["idle", "running", "succeeded", "failed"] = "idle"
+    action: Optional[str] = None
+    model: Optional[str] = None
+    started_at: Optional[float] = None
+    finished_at: Optional[float] = None
+    elapsed_sec: Optional[float] = None
+    message: Optional[str] = None
+    error: Optional[str] = None
 
 
 class SystemHealthResponse(BaseModel):
@@ -71,6 +95,7 @@ class SystemHealthResponse(BaseModel):
     ram_models: List[str] = Field(default_factory=list)
     busy: bool = False
     active_model: Optional[str] = None
+    resource_op: Optional[ResourceOpStatus] = None
     queue_length: int
     running_tasks: int
     total_tasks: int

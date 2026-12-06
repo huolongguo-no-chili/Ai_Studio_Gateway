@@ -745,6 +745,22 @@ a {
   border-color: #f4c7c3;
   color: var(--err);
 }
+.res-btn.busy-op {
+  background: var(--warn-bg);
+  border-color: #f5d68b;
+  color: var(--warn);
+  font-weight: 600;
+  opacity: 1 !important;
+  cursor: wait;
+}
+.res-btn.unready {
+  color: var(--text-muted);
+  border-style: dashed;
+}
+.res-btn.unready:hover {
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+}
 
 /* ================= Google AI Studio 模型工作台 ================= */
 .workspace-shell {

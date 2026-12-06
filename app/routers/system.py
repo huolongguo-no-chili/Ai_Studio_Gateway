@@ -7,7 +7,7 @@ import os
 import time
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 
@@ -34,9 +34,11 @@ router = APIRouter(prefix="/api/v1", tags=["System"])
 
 
 @router.get("/system/health", response_model=SystemHealthResponse)
-async def system_health() -> Dict[str, Any]:
-    """查询 GPU 显存、系统内存（RAM）、驻留模型与任务队列实时状态。"""
-    snap = vram_manager.get_status_snapshot()
+async def system_health(
+    refresh: bool = Query(default=False, description="是否跳过微缓存强制读取实时显存/内存"),
+) -> Dict[str, Any]:
+    """查询 GPU 显存、系统内存（RAM）、驻留模型、后台装卸进度与任务队列实时状态。"""
+    snap = await run_in_threadpool(vram_manager.get_status_snapshot, refresh)
     q = task_manager.queue_metrics()
     return {
         "status": "ok",
@@ -57,21 +59,20 @@ async def system_health() -> Dict[str, Any]:
         "ram_models": snap["ram_models"],
         "busy": snap["busy"],
         "active_model": snap["active_model"],
+        "resource_op": snap["resource_op"],
         "queue_length": q["queued"],
         "running_tasks": q["running"],
         "total_tasks": q["total"],
     }
 
 
-@router.get("/system/models", response_model=ModelsListResponse)
-async def list_models() -> Dict[str, Any]:
-    """返回全部 6 个模型的元数据、磁盘落盘状态与显存/内存驻留状态。"""
+def _collect_models_list(force_disk_refresh: bool) -> Dict[str, Any]:
     resident = vram_manager.resident_model
     ram_models = vram_manager.ram_models
     ram_set = set(ram_models)
     items: List[ModelStatusItem] = []
     for model_id, spec in settings.model_specs.items():
-        disk = settings.check_model_disk_status(model_id)
+        disk = settings.check_model_disk_status(model_id, force=force_disk_refresh)
         in_vram = resident == model_id
         in_ram = model_id in ram_set
         items.append(
@@ -96,30 +97,56 @@ async def list_models() -> Dict[str, Any]:
     return {"resident_model": resident, "ram_models": ram_models, "models": items}
 
 
+@router.get("/system/models", response_model=ModelsListResponse)
+async def list_models(
+    refresh: bool = Query(default=False, description="是否跳过 60s 磁盘缓存重新扫描云盘权重"),
+) -> Dict[str, Any]:
+    """返回全部 6 个模型的元数据、磁盘落盘状态与显存/内存驻留状态（不阻塞主事件循环）。"""
+    return await run_in_threadpool(_collect_models_list, refresh)
+
+
 @router.post("/system/vram/unload", dependencies=[Depends(verify_api_key)])
-async def vram_unload(req: Optional[VramUnloadRequest] = None) -> Dict[str, Any]:
+async def vram_unload(
+    response: Response, req: Optional[VramUnloadRequest] = None
+) -> Dict[str, Any]:
     """手动卸载指定模型的 GPU 显存，或释放全部 GPU 显存。"""
     target = req.model if req is not None else None
     keep_in_ram = req.keep_in_ram if req is not None else None
+    if req is not None and req.async_mode:
+        response.status_code = status.HTTP_202_ACCEPTED
+        return await run_in_threadpool(
+            vram_manager.start_async_op, "unload_vram", target, keep_in_ram
+        )
     return await run_in_threadpool(vram_manager.unload, target, keep_in_ram)
 
 
 @router.post("/system/vram/preload", dependencies=[Depends(verify_api_key)])
-async def vram_preload(req: VramPreloadRequest) -> Dict[str, Any]:
+async def vram_preload(req: VramPreloadRequest, response: Response) -> Dict[str, Any]:
     """手动预热加载指定模型至 GPU 显存。"""
+    if req.async_mode:
+        response.status_code = status.HTTP_202_ACCEPTED
+        return await run_in_threadpool(vram_manager.start_async_op, "preload_vram", req.model)
     return await run_in_threadpool(vram_manager.preload, req.model)
 
 
 @router.post("/system/ram/preload", dependencies=[Depends(verify_api_key)])
-async def ram_preload(req: RamPreloadRequest) -> Dict[str, Any]:
+async def ram_preload(req: RamPreloadRequest, response: Response) -> Dict[str, Any]:
     """手动将指定模型入驻（或从 GPU 显存撤回至）系统内存（CPU RAM，0 显存占用）。"""
+    if req.async_mode:
+        response.status_code = status.HTTP_202_ACCEPTED
+        return await run_in_threadpool(vram_manager.start_async_op, "preload_ram", req.model)
     return await run_in_threadpool(vram_manager.preload_ram, req.model)
 
 
 @router.post("/system/ram/unload", dependencies=[Depends(verify_api_key)])
-async def ram_unload(req: Optional[RamUnloadRequest] = None) -> Dict[str, Any]:
+async def ram_unload(
+    response: Response, req: Optional[RamUnloadRequest] = None
+) -> Dict[str, Any]:
     """手动卸载指定模型的系统内存（RAM），或清空全部系统内存缓存并归还操作系统。"""
     target = req.model if req is not None else None
+    if req is not None and req.async_mode:
+        response.status_code = status.HTTP_202_ACCEPTED
+        return await run_in_threadpool(vram_manager.start_async_op, "unload_ram", target)
     return await run_in_threadpool(vram_manager.unload_ram, target)
 
 
