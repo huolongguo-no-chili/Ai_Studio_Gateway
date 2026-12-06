@@ -50,7 +50,8 @@ description: 通过本机 google-colab-cli 与 scripts/colab_remote.sh 远程操
 | 查看账号与配额 | `./scripts/colab_remote.sh usage` | 检查当前账号剩余计算单元与消耗速率 |
 | 查看云端活跃会话 | `./scripts/colab_remote.sh sessions` | 列出全部在线 Colab 运行时（确认是否已有存活会话） |
 | 查看当前会话状态 | `./scripts/colab_remote.sh status` | 查看显卡型号、空闲/繁忙状态 |
-| 申请 GPU 会话（需确认） | `./scripts/colab_remote.sh new L4` | 支持 `T4`/`L4`/`G4`/`A100`/`H100` |
+| 申请 GPU 会话（需确认） | `./scripts/colab_remote.sh new L4` | 支持 `T4`/`L4`/`G4`/`A100`/`H100`（注：上游 CLI 0.8.1 对高配卡 `L4`/`G4`/`A100` 存在 30s 返回 `503` 缺陷 #282/#292/#273，若遇 503 请走下方 `attach` 接管网页开机实例） |
+| 接管网页已开 GPU 运行时 | `./scripts/colab_remote.sh attach` | 用户在 Colab 网页点一下连接 `L4`/`G4`/`A100` 并挂盘后，直接将该实例绑定为本地 `gateway` 会话，后续全由 CLI 自动操控 |
 | 挂载云盘（用户本人执行） | `./scripts/colab_remote.sh drivemount` | 将 Google Drive 挂至 `/content/drive` |
 | 网页附着同一 VM | `./scripts/colab_remote.sh url` | 打印附着现有运行时的浏览器链接，不另开卡 |
 | 初始化全套依赖 | `./scripts/colab_remote.sh setup` | 拉库并运行 `scripts/setup_colab.sh`（内置 `--timeout 0`） |
