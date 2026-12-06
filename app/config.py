@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 
 @dataclass(frozen=True)
@@ -170,6 +172,10 @@ class Settings:
             ),
         }
 
+        self._disk_cache_lock = threading.Lock()
+        self._disk_cache: Dict[str, Tuple[float, Dict[str, object]]] = {}
+        self._disk_cache_ttl: float = 60.0
+
     def ensure_runtime_dirs(self) -> None:
         """创建运行时所需的输出和临时目录；在无权访问云盘的本地开发机上自动回退。"""
         try:
@@ -179,8 +185,20 @@ class Settings:
             self.output_dir.mkdir(parents=True, exist_ok=True)
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
 
-    def check_model_disk_status(self, model_id: str) -> Dict[str, object]:
-        """校验指定模型在磁盘上的就绪状态与缺失文件。"""
+    def invalidate_disk_cache(self) -> None:
+        """清空模型磁盘检查缓存，强制下次重新扫描云盘路径。"""
+        with self._disk_cache_lock:
+            self._disk_cache.clear()
+
+    def check_model_disk_status(self, model_id: str, force: bool = False) -> Dict[str, object]:
+        """校验指定模型在磁盘上的就绪状态与缺失文件（带 60s 缓存，避免阻塞 Google Drive FUSE）。"""
+        now = time.monotonic()
+        if not force:
+            with self._disk_cache_lock:
+                cached = self._disk_cache.get(model_id)
+                if cached is not None and (now - cached[0]) < self._disk_cache_ttl:
+                    return dict(cached[1])
+
         spec = self.model_specs[model_id]
         missing: List[str] = []
         if not spec.directory.exists():
@@ -189,11 +207,14 @@ class Settings:
             for rel in spec.required_files:
                 if not (spec.directory / rel).exists():
                     missing.append(rel)
-        return {
+        result: Dict[str, object] = {
             "disk_ready": len(missing) == 0,
             "model_dir": str(spec.directory),
             "missing_files": missing,
         }
+        with self._disk_cache_lock:
+            self._disk_cache[model_id] = (now, result)
+        return dict(result)
 
 
 settings = Settings()

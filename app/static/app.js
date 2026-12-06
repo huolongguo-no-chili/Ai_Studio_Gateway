@@ -141,6 +141,10 @@
     health: null,
     modelsMeta: {},
     tasksList: [],
+    resourceOp: null,
+    lastNotifiedOpId: null,
+    opPollTimer: null,
+    statusInFlight: false,
     forms: defaultFormState(),
     runs: {},
   };
@@ -417,18 +421,22 @@
     }
   }
 
-  /* ================= 健康与模型状态 ================= */
-  async function refreshAllStatus(showToast = false) {
+  /* ================= 健康与模型状态（防并发重入 + 自动跟踪后台装卸进度） ================= */
+  async function refreshAllStatus(showToast = false, forceDiskRefresh = false) {
+    if (appState.statusInFlight && !showToast) return;
+    appState.statusInFlight = true;
     const t0 = performance.now();
+    const qs = forceDiskRefresh ? "?refresh=true" : "";
     try {
       const [hRes, mRes] = await Promise.all([
-        fetch(`${appState.origin}/api/v1/system/health`),
-        fetch(`${appState.origin}/api/v1/system/models`),
+        fetch(`${appState.origin}/api/v1/system/health${qs}`),
+        fetch(`${appState.origin}/api/v1/system/models${qs}`),
       ]);
       if (!hRes.ok) throw new Error(`HTTP ${hRes.status}`);
       const health = await hRes.json();
       const latency = Math.round(performance.now() - t0);
       appState.health = health;
+      appState.resourceOp = health.resource_op || null;
 
       if (mRes.ok) {
         const mData = await mRes.json();
@@ -437,6 +445,7 @@
         appState.modelsMeta = map;
       }
 
+      handleResourceOpTransition(appState.resourceOp);
       updateHeaderTelemetry(health);
       renderSidebarModels();
       renderOverview(health, latency);
@@ -446,12 +455,47 @@
       $("healthDot").className = "dot err";
       $("topStatusLabel").textContent = "节点离线";
       if (showToast) toast(`连接失败: ${err.message}`, "err");
+    } finally {
+      appState.statusInFlight = false;
+    }
+  }
+
+  function handleResourceOpTransition(op) {
+    if (!op || !op.op_id) return;
+    if (op.status === "running") {
+      ensureResourceOpPolling();
+      return;
+    }
+    stopResourceOpPolling();
+    if (appState.lastNotifiedOpId !== op.op_id && (op.status === "succeeded" || op.status === "failed")) {
+      appState.lastNotifiedOpId = op.op_id;
+      if (op.status === "succeeded") {
+        toast(op.message || "资源操作已完成", "ok");
+      } else {
+        toast(`${op.message || "资源操作失败"}：${op.error || "请检查后端日志"}`, "err");
+      }
+    }
+  }
+
+  function ensureResourceOpPolling() {
+    if (appState.opPollTimer) return;
+    appState.opPollTimer = setInterval(() => {
+      if (!document.hidden) refreshAllStatus(false, false);
+    }, 2000);
+  }
+
+  function stopResourceOpPolling() {
+    if (appState.opPollTimer) {
+      clearInterval(appState.opPollTimer);
+      appState.opPollTimer = null;
     }
   }
 
   function updateHeaderTelemetry(h) {
     $("appVersion").textContent = `v${h.version || "3.0"}`;
-    $("healthDot").className = h.busy ? "dot warn" : "dot ok";
+    const op = h.resource_op;
+    const opRunning = Boolean(op && op.status === "running");
+    $("healthDot").className = (h.busy || opRunning) ? "dot warn" : "dot ok";
 
     const vTotal = Number(h.vram_total_gb || 0);
     const vUsed = Number(h.vram_used_gb || 0);
@@ -461,15 +505,20 @@
       ? MODELS[h.resident_model].railName
       : "";
 
-    const ramChunk = rTotal > 0
-      ? ` <span class="status-sep">·</span> 内存 <span class="mono">${rUsed.toFixed(1)}/${rTotal.toFixed(0)}G</span>`
-      : "";
-
-    if (h.cuda_available && vTotal > 0) {
-      const gpuShort = (h.gpu_name || "GPU").replace(/^NVIDIA\s+/i, "");
-      $("topStatusLabel").innerHTML = `${esc(gpuShort)} <span class="status-sep">·</span> 显存 <span class="mono">${vUsed.toFixed(1)}/${vTotal.toFixed(0)}G</span>${ramChunk}${resName ? ` <span class="status-sep">·</span> <span class="status-resident-tag">${esc(resName)}</span>` : ""}`;
+    if (opRunning) {
+      const sec = Math.floor(Number(op.elapsed_sec || 0));
+      $("topStatusLabel").innerHTML = `<span class="status-resident-tag">${esc(op.message || "处理中")} (${sec}s)</span>`;
     } else {
-      $("topStatusLabel").innerHTML = `本地模式${ramChunk}${resName ? ` <span class="status-sep">·</span> <span class="status-resident-tag">${esc(resName)}</span>` : ""}`;
+      const ramChunk = rTotal > 0
+        ? ` <span class="status-sep">·</span> 内存 <span class="mono">${rUsed.toFixed(1)}/${rTotal.toFixed(0)}G</span>`
+        : "";
+
+      if (h.cuda_available && vTotal > 0) {
+        const gpuShort = (h.gpu_name || "GPU").replace(/^NVIDIA\s+/i, "");
+        $("topStatusLabel").innerHTML = `${esc(gpuShort)} <span class="status-sep">·</span> 显存 <span class="mono">${vUsed.toFixed(1)}/${vTotal.toFixed(0)}G</span>${ramChunk}${resName ? ` <span class="status-sep">·</span> <span class="status-resident-tag">${esc(resName)}</span>` : ""}`;
+      } else {
+        $("topStatusLabel").innerHTML = `本地模式${ramChunk}${resName ? ` <span class="status-sep">·</span> <span class="status-resident-tag">${esc(resName)}</span>` : ""}`;
+      }
     }
 
     const activeCount = (h.queue_length || 0) + (h.running_tasks || 0);
@@ -478,21 +527,43 @@
     badge.classList.toggle("show", activeCount > 0);
   }
 
-  /* 通用：生成单模型的「显存」与「内存」分开独立控制按钮组 */
+  /* 通用：生成单模型的「显存」与「内存」分开独立控制按钮组（实时反映后台操作秒表，绝不被轮询冲掉） */
   function buildModelResourceControlsHtml(id, meta) {
     const inVram = Boolean(meta && (meta.in_vram || meta.resident));
     const inRam = Boolean(meta && meta.in_ram);
     const diskReady = Boolean(meta && meta.disk_ready);
-    const vramDisabled = !inVram && !diskReady ? "disabled" : "";
-    const ramDisabled = !inRam && !diskReady ? "disabled" : "";
+    const op = appState.resourceOp;
+    const opRunning = Boolean(op && op.status === "running");
+    const opSec = opRunning ? Math.floor(Number(op.elapsed_sec || 0)) : 0;
 
-    const vramBtn = inVram
-      ? `<button type="button" class="res-btn active-vram" data-unload-vram="${id}" title="从 GPU 显存卸载释放">卸载显存</button>`
-      : `<button type="button" class="res-btn" data-preload-vram="${id}" ${vramDisabled} title="${diskReady ? "加载到 GPU 显存热待命（自动卸载旧显存模型）" : "需在 Colab 挂载模型权重后加载"}">加载显存</button>`;
+    const isThisVramLoad = opRunning && op.action === "preload_vram" && op.model === id;
+    const isThisVramUnload = opRunning && op.action === "unload_vram" && (op.model === id || op.model === null);
+    const isThisRamLoad = opRunning && op.action === "preload_ram" && op.model === id;
+    const isThisRamUnload = opRunning && op.action === "unload_ram" && (op.model === id || op.model === null);
 
-    const ramBtn = inRam
-      ? `<button type="button" class="res-btn active-ram" data-unload-ram="${id}" title="从系统内存彻底卸载并归还操作系统">卸载内存</button>`
-      : `<button type="button" class="res-btn" data-preload-ram="${id}" ${ramDisabled} title="${diskReady ? "入驻（或从显存撤回至）系统内存 RAM，0 显存占用" : "需在 Colab 挂载模型权重后入驻"}">入驻内存</button>`;
+    let vramBtn = "";
+    if (isThisVramLoad) {
+      vramBtn = `<button type="button" class="res-btn busy-op" disabled>加载显存 ${opSec}s...</button>`;
+    } else if (isThisVramUnload) {
+      vramBtn = `<button type="button" class="res-btn busy-op" disabled>卸载显存 ${opSec}s...</button>`;
+    } else if (inVram) {
+      vramBtn = `<button type="button" class="res-btn active-vram" data-unload-vram="${id}" ${opRunning ? "disabled" : ""} title="从 GPU 显存卸载释放">卸载显存</button>`;
+    } else {
+      const cls = diskReady ? "res-btn" : "res-btn unready";
+      vramBtn = `<button type="button" class="${cls}" data-preload-vram="${id}" ${opRunning ? "disabled" : ""} title="${diskReady ? "后台加载到 GPU 显存热待命（自动卸载旧显存模型）" : "当前环境未检测到该模型权重，点击查看缺失详情"}">加载显存</button>`;
+    }
+
+    let ramBtn = "";
+    if (isThisRamLoad) {
+      ramBtn = `<button type="button" class="res-btn busy-op" disabled>入驻内存 ${opSec}s...</button>`;
+    } else if (isThisRamUnload) {
+      ramBtn = `<button type="button" class="res-btn busy-op" disabled>卸载内存 ${opSec}s...</button>`;
+    } else if (inRam) {
+      ramBtn = `<button type="button" class="res-btn active-ram" data-unload-ram="${id}" ${opRunning ? "disabled" : ""} title="从系统内存彻底卸载并归还操作系统">卸载内存</button>`;
+    } else {
+      const cls = diskReady ? "res-btn" : "res-btn unready";
+      ramBtn = `<button type="button" class="${cls}" data-preload-ram="${id}" ${opRunning ? "disabled" : ""} title="${diskReady ? "后台入驻（或从显存撤回至）系统内存 RAM，0 显存占用" : "当前环境未检测到该模型权重，点击查看缺失详情"}">入驻内存</button>`;
+    }
 
     return `${vramBtn}${ramBtn}`;
   }
@@ -535,14 +606,21 @@
       ? `已用 ${rPct.toFixed(1)}% · 常驻：${ramNames}`
       : `已用 ${rPct.toFixed(1)}% · 无模型常驻内存`;
 
+    const op = h.resource_op;
+    const opRunning = Boolean(op && op.status === "running");
     $("ovResident").textContent = h.resident_model && MODELS[h.resident_model]
       ? MODELS[h.resident_model].shortName
       : "显存空闲";
-    $("ovBusy").textContent = h.busy
+    $("ovBusy").textContent = opRunning
+      ? `后台执行中：${op.message || ""} (${Math.floor(Number(op.elapsed_sec || 0))}s)`
+      : h.busy
       ? `推理中: ${h.active_model || ""}`
       : `服务在线 · 响应 ${latency} ms`;
     $("ovQueue").textContent = String((h.queue_length || 0) + (h.running_tasks || 0));
     $("ovRunning").textContent = `排队 ${h.queue_length || 0} · 运行 ${h.running_tasks || 0}`;
+
+    $("btnUnloadOverview").disabled = opRunning;
+    $("btnUnloadRamOverview").disabled = opRunning;
 
     const grid = $("overviewModelsGrid");
     grid.innerHTML = MODEL_ORDER.map((id) => {
@@ -598,82 +676,69 @@
     bindResourceControlEvents(grid);
   }
 
-  async function unloadVram(modelId = null, btn = null) {
-    const oldText = btn ? btn.textContent : "";
-    if (btn) { btn.disabled = true; btn.textContent = "卸载中..."; }
-    try {
-      const resp = await fetch(`${appState.origin}/api/v1/system/vram/unload`, {
-        method: "POST",
-        headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify(modelId ? { model: modelId } : {}),
-      });
-      if (!resp.ok) throw new Error(await parseErrorResponse(resp));
-      const label = modelId && MODELS[modelId] ? `${MODELS[modelId].shortName} 显存已卸载` : "全部 GPU 显存已释放";
-      toast(label, "ok");
-      await refreshAllStatus();
-    } catch (err) {
-      toast(err.message, "err");
-      if (btn) { btn.disabled = false; btn.textContent = oldText; }
-    }
+  function warnIfModelUnready(modelId) {
+    const meta = appState.modelsMeta[modelId];
+    if (meta && meta.disk_ready) return false;
+    const name = MODELS[modelId] ? MODELS[modelId].shortName : modelId;
+    const missing = meta && Array.isArray(meta.missing_files) && meta.missing_files.length
+      ? `（缺少：${meta.missing_files[0]}）`
+      : "（当前为本地预览环境或未挂载 Google 云盘）";
+    toast(`${name} 权重未就绪${missing}`, "err");
+    return true;
   }
 
-  async function preloadModel(modelId, btn = null) {
-    const oldText = btn ? btn.textContent : "";
-    if (btn) { btn.disabled = true; btn.textContent = "加载中..."; }
-    toast(`正在加载 ${MODELS[modelId].shortName} 至 GPU 显存...`);
+  async function triggerAsyncResourceOp(endpoint, body, startTip) {
     try {
-      const resp = await fetch(`${appState.origin}/api/v1/system/vram/preload`, {
+      const resp = await fetch(`${appState.origin}${endpoint}`, {
         method: "POST",
         headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ model: modelId }),
+        body: JSON.stringify({ ...body, async_mode: true }),
       });
       if (!resp.ok) throw new Error(await parseErrorResponse(resp));
       const data = await resp.json();
-      toast(`${MODELS[modelId].shortName} 已入驻显存 (${data.elapsed_sec}s)`, "ok");
-      await refreshAllStatus();
+      if (data.resource_op) {
+        appState.resourceOp = data.resource_op;
+        if (appState.health) appState.health.resource_op = data.resource_op;
+        ensureResourceOpPolling();
+      }
+      toast(startTip);
+      await refreshAllStatus(false, false);
     } catch (err) {
       toast(err.message, "err");
-      if (btn) { btn.disabled = false; btn.textContent = oldText; }
+      await refreshAllStatus(false, false);
     }
   }
 
-  async function preloadRamModel(modelId, btn = null) {
-    const oldText = btn ? btn.textContent : "";
-    if (btn) { btn.disabled = true; btn.textContent = "入驻中..."; }
-    toast(`正在将 ${MODELS[modelId].shortName} 入驻系统内存 (RAM)...`);
-    try {
-      const resp = await fetch(`${appState.origin}/api/v1/system/ram/preload`, {
-        method: "POST",
-        headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ model: modelId }),
-      });
-      if (!resp.ok) throw new Error(await parseErrorResponse(resp));
-      const data = await resp.json();
-      toast(`${MODELS[modelId].shortName} 已常驻系统内存 (${data.elapsed_sec}s)，不占显存`, "ok");
-      await refreshAllStatus();
-    } catch (err) {
-      toast(err.message, "err");
-      if (btn) { btn.disabled = false; btn.textContent = oldText; }
-    }
+  async function unloadVram(modelId = null) {
+    const tip = modelId && MODELS[modelId]
+      ? `正在卸载 ${MODELS[modelId].shortName} 显存...`
+      : "正在清空全部 GPU 显存...";
+    await triggerAsyncResourceOp("/api/v1/system/vram/unload", modelId ? { model: modelId } : {}, tip);
   }
 
-  async function unloadRam(modelId = null, btn = null) {
-    const oldText = btn ? btn.textContent : "";
-    if (btn) { btn.disabled = true; btn.textContent = "卸载中..."; }
-    try {
-      const resp = await fetch(`${appState.origin}/api/v1/system/ram/unload`, {
-        method: "POST",
-        headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify(modelId ? { model: modelId } : {}),
-      });
-      if (!resp.ok) throw new Error(await parseErrorResponse(resp));
-      const label = modelId && MODELS[modelId] ? `${MODELS[modelId].shortName} 系统内存已彻底卸载` : "全部系统内存缓存已释放并归还操作系统";
-      toast(label, "ok");
-      await refreshAllStatus();
-    } catch (err) {
-      toast(err.message, "err");
-      if (btn) { btn.disabled = false; btn.textContent = oldText; }
-    }
+  async function preloadModel(modelId) {
+    if (warnIfModelUnready(modelId)) return;
+    await triggerAsyncResourceOp(
+      "/api/v1/system/vram/preload",
+      { model: modelId },
+      `已在后台开始加载 ${MODELS[modelId].shortName} 至 GPU 显存（从云盘读大权重需 20~90 秒，请看按钮秒表）`,
+    );
+  }
+
+  async function preloadRamModel(modelId) {
+    if (warnIfModelUnready(modelId)) return;
+    await triggerAsyncResourceOp(
+      "/api/v1/system/ram/preload",
+      { model: modelId },
+      `已在后台开始将 ${MODELS[modelId].shortName} 入驻系统内存（不占 GPU 显存）`,
+    );
+  }
+
+  async function unloadRam(modelId = null) {
+    const tip = modelId && MODELS[modelId]
+      ? `正在彻底卸载 ${MODELS[modelId].shortName} 系统内存...`
+      : "正在清空全部系统内存缓存并归还操作系统...";
+    await triggerAsyncResourceOp("/api/v1/system/ram/unload", modelId ? { model: modelId } : {}, tip);
   }
 
   /* ================= 附件芯片与现代上传组件（完整覆盖 File / URL / Base64） ================= */
@@ -2603,9 +2668,9 @@
       el.type = el.type === "password" ? "text" : "password";
     });
 
-    $("btnUnloadOverview").addEventListener("click", (e) => unloadVram(null, e.currentTarget));
-    $("btnUnloadRamOverview").addEventListener("click", (e) => unloadRam(null, e.currentTarget));
-    $("btnRefreshOverview").addEventListener("click", () => refreshAllStatus(true));
+    $("btnUnloadOverview").addEventListener("click", () => unloadVram(null));
+    $("btnUnloadRamOverview").addEventListener("click", () => unloadRam(null));
+    $("btnRefreshOverview").addEventListener("click", () => refreshAllStatus(true, true));
     $("btnCopyOrigin").addEventListener("click", () => copyText(appState.origin));
 
     document.querySelectorAll(".sidebar .nav-item[data-route]").forEach((btn) => {
@@ -2661,9 +2726,10 @@
   initAuth();
   renderSidebarModels();
   bindGlobalEvents();
-  refreshAllStatus();
+  refreshAllStatus(false, true);
   setInterval(() => {
-    refreshAllStatus(false);
+    if (document.hidden) return;
+    refreshAllStatus(false, false);
     if (appState.route === "tasks") refreshTasks();
   }, 15000);
 })();

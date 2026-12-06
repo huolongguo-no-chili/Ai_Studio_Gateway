@@ -11,6 +11,7 @@ import re
 import subprocess
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
@@ -129,6 +130,22 @@ class VRAMManager:
         self._unloaders: Dict[str, Callable[[], None]] = {}
         self._ram_loaders: Dict[str, Callable[[], None]] = {}
         self._ram_unloaders: Dict[str, Callable[[], None]] = {}
+        self._op_lock = threading.Lock()
+        self._resource_op: Dict[str, Any] = {
+            "op_id": None,
+            "status": "idle",
+            "action": None,
+            "model": None,
+            "started_at": None,
+            "finished_at": None,
+            "elapsed_sec": None,
+            "message": None,
+            "error": None,
+        }
+        self._stats_lock = threading.Lock()
+        self._gpu_cache: Optional[tuple[float, Dict[str, Any]]] = None
+        self._ram_cache: Optional[tuple[float, Dict[str, Any]]] = None
+        self._stats_ttl: float = 1.5
 
     def register_model(
         self,
@@ -437,8 +454,139 @@ class VRAMManager:
                 "ram": self.get_ram_stats(),
             }
 
-    def get_gpu_stats(self) -> Dict[str, Any]:
-        """实时查询 GPU 型号与显存使用指标。"""
+    def _invalidate_stats_cache(self) -> None:
+        with self._stats_lock:
+            self._gpu_cache = None
+            self._ram_cache = None
+
+    def get_resource_op(self) -> Dict[str, Any]:
+        with self._op_lock:
+            op = dict(self._resource_op)
+        if op.get("status") == "running" and op.get("started_at"):
+            op["elapsed_sec"] = round(max(0.0, time.time() - float(op["started_at"])), 1)
+        return op
+
+    def start_async_op(
+        self,
+        action: str,
+        model_id: Optional[str] = None,
+        keep_in_ram: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """以非阻塞后台线程执行显存/内存装卸，10ms 返回，彻底避免代理超时与重复点击死锁。"""
+        if model_id is not None:
+            self._validate_model_id(model_id)
+        if action in ("preload_vram", "preload_ram"):
+            assert model_id is not None
+            self._ensure_disk_ready(model_id)
+
+        action_labels = {
+            "preload_vram": "加载显存",
+            "unload_vram": "卸载显存",
+            "preload_ram": "入驻系统内存",
+            "unload_ram": "卸载系统内存",
+        }
+        label = action_labels.get(action, action)
+        model_name = settings.model_specs[model_id].name if model_id else "全部模型"
+
+        with self._op_lock:
+            if self._resource_op.get("status") == "running":
+                cur_msg = self._resource_op.get("message") or "资源调度操作"
+                raise GatewayError(
+                    code="resource_op_busy",
+                    message=f"后台正在执行「{cur_msg}」，请等待完成后再操作",
+                    status_code=409,
+                    details=dict(self._resource_op),
+                )
+            if self._busy:
+                active = self._active_model or "模型"
+                raise GatewayError(
+                    code="gpu_busy",
+                    message=f"当前正在执行 {active} 推理或加载，请稍候再操作",
+                    status_code=409,
+                )
+
+            op_id = f"op_{uuid.uuid4().hex[:10]}"
+            self._resource_op = {
+                "op_id": op_id,
+                "status": "running",
+                "action": action,
+                "model": model_id,
+                "started_at": time.time(),
+                "finished_at": None,
+                "elapsed_sec": 0.0,
+                "message": f"{model_name} · {label}",
+                "error": None,
+            }
+            snapshot = dict(self._resource_op)
+
+        def _worker() -> None:
+            t0 = time.perf_counter()
+            try:
+                if action == "preload_vram":
+                    assert model_id is not None
+                    self.preload(model_id)
+                elif action == "unload_vram":
+                    self.unload(model_id, keep_in_ram=keep_in_ram)
+                elif action == "preload_ram":
+                    assert model_id is not None
+                    self.preload_ram(model_id)
+                elif action == "unload_ram":
+                    self.unload_ram(model_id)
+                else:
+                    raise GatewayError("invalid_action", f"未知资源操作: {action}", status_code=400)
+
+                elapsed = round(time.perf_counter() - t0, 2)
+                self._invalidate_stats_cache()
+                with self._op_lock:
+                    self._resource_op.update(
+                        {
+                            "status": "succeeded",
+                            "finished_at": time.time(),
+                            "elapsed_sec": elapsed,
+                            "message": f"{model_name} {label}完成 ({elapsed}s)",
+                            "error": None,
+                        }
+                    )
+            except Exception as exc:
+                elapsed = round(time.perf_counter() - t0, 2)
+                err_msg = exc.message if isinstance(exc, GatewayError) else str(exc)
+                logger.exception("后台资源操作失败 (%s, %s): %s", action, model_id, err_msg)
+                self._invalidate_stats_cache()
+                with self._op_lock:
+                    self._resource_op.update(
+                        {
+                            "status": "failed",
+                            "finished_at": time.time(),
+                            "elapsed_sec": elapsed,
+                            "message": f"{model_name} {label}失败",
+                            "error": err_msg[:500],
+                        }
+                    )
+
+        threading.Thread(target=_worker, daemon=True, name=f"res-{op_id}").start()
+        return {
+            "accepted": True,
+            "resource_op": snapshot,
+            "resident_model": self._resident_model,
+            "ram_models": self.ram_models,
+        }
+
+    def get_gpu_stats(self, force: bool = False) -> Dict[str, Any]:
+        """实时查询 GPU 型号与显存使用指标（带 1.5s 微缓存避免高频抖动）。"""
+        now = time.monotonic()
+        if not force:
+            with self._stats_lock:
+                if self._gpu_cache is not None and (now - self._gpu_cache[0]) < self._stats_ttl:
+                    return dict(self._gpu_cache[1])
+
+        res: Dict[str, Any] = {
+            "cuda_available": False,
+            "gpu_name": "CPU (No CUDA)",
+            "vram_used_gb": 0.0,
+            "vram_free_gb": 0.0,
+            "vram_total_gb": 0.0,
+            "vram_utilization_pct": 0.0,
+        }
         torch = _try_import_torch()
         if torch is not None and torch.cuda.is_available():
             try:
@@ -448,7 +596,7 @@ class VRAMManager:
                 free_gb = round(free_b / (1024**3), 2)
                 used_gb = round(used_b / (1024**3), 2)
                 util_pct = round((used_b / total_b) * 100.0, 1) if total_b > 0 else 0.0
-                return {
+                res = {
                     "cuda_available": True,
                     "gpu_name": torch.cuda.get_device_name(0),
                     "vram_used_gb": used_gb,
@@ -459,47 +607,49 @@ class VRAMManager:
             except Exception as exc:
                 logger.warning("读取 CUDA 显存信息失败: %s", exc)
 
-        return {
-            "cuda_available": False,
-            "gpu_name": "CPU (No CUDA)",
-            "vram_used_gb": 0.0,
-            "vram_free_gb": 0.0,
-            "vram_total_gb": 0.0,
-            "vram_utilization_pct": 0.0,
-        }
+        with self._stats_lock:
+            self._gpu_cache = (now, res)
+        return dict(res)
 
-    def get_ram_stats(self) -> Dict[str, Any]:
-        """实时查询系统内存（CPU RAM）总量、已用与可用指标。"""
-        linux_stats = _read_linux_meminfo()
-        if linux_stats is not None:
-            return linux_stats
-        try:
-            import psutil  # type: ignore
+    def get_ram_stats(self, force: bool = False) -> Dict[str, Any]:
+        """实时查询系统内存（CPU RAM）总量、已用与可用指标（带 1.5s 微缓存）。"""
+        now = time.monotonic()
+        if not force:
+            with self._stats_lock:
+                if self._ram_cache is not None and (now - self._ram_cache[0]) < self._stats_ttl:
+                    return dict(self._ram_cache[1])
 
-            vm = psutil.virtual_memory()
-            used_b = max(0, vm.total - vm.available)
-            return {
-                "ram_used_gb": round(used_b / (1024**3), 2),
-                "ram_free_gb": round(vm.available / (1024**3), 2),
-                "ram_total_gb": round(vm.total / (1024**3), 2),
-                "ram_utilization_pct": round(float(vm.percent), 1),
+        res: Optional[Dict[str, Any]] = _read_linux_meminfo()
+        if res is None:
+            try:
+                import psutil  # type: ignore
+
+                vm = psutil.virtual_memory()
+                used_b = max(0, vm.total - vm.available)
+                res = {
+                    "ram_used_gb": round(used_b / (1024**3), 2),
+                    "ram_free_gb": round(vm.available / (1024**3), 2),
+                    "ram_total_gb": round(vm.total / (1024**3), 2),
+                    "ram_utilization_pct": round(float(vm.percent), 1),
+                }
+            except Exception:
+                res = _read_macos_meminfo()
+        if res is None:
+            res = {
+                "ram_used_gb": 0.0,
+                "ram_free_gb": 0.0,
+                "ram_total_gb": 0.0,
+                "ram_utilization_pct": 0.0,
             }
-        except Exception:
-            pass
-        mac_stats = _read_macos_meminfo()
-        if mac_stats is not None:
-            return mac_stats
-        return {
-            "ram_used_gb": 0.0,
-            "ram_free_gb": 0.0,
-            "ram_total_gb": 0.0,
-            "ram_utilization_pct": 0.0,
-        }
 
-    def get_status_snapshot(self) -> Dict[str, Any]:
+        with self._stats_lock:
+            self._ram_cache = (now, res)
+        return dict(res)
+
+    def get_status_snapshot(self, force: bool = False) -> Dict[str, Any]:
         """返回用于健康检查与前端双层状态条的实时快照。"""
-        gpu = self.get_gpu_stats()
-        ram = self.get_ram_stats()
+        gpu = self.get_gpu_stats(force=force)
+        ram = self.get_ram_stats(force=force)
         return {
             **gpu,
             **ram,
@@ -508,6 +658,7 @@ class VRAMManager:
             "ram_models": self.ram_models,
             "busy": self._busy,
             "active_model": self._active_model,
+            "resource_op": self.get_resource_op(),
         }
 
 
