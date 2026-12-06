@@ -6,14 +6,14 @@
 
 默认根目录 `AI_STUDIO_DRIVE_DIR=/content/drive/MyDrive/AI_Studio`：
 
-| 模型 ID | 目录 | 强制约束 |
-| :--- | :--- | :--- |
-| `minimax_h3` | `models/minimax_h3/` | 固定 `fl2va` 5 件套（见 `app/config.py`），走本地无头 ComfyUI `127.0.0.1:8188`。 |
-| `flux3_klein` | `models/flux3_klein/` | 根目录单文件 `model.safetensors` + `ae.safetensors`；保留 `app/services/flux3_klein.py` 内置 `convert_flux2_vae_state_dict`；移除 `prompt_upsampler`，开启 `enable_auto_cpu_offload`。 |
-| `hy_mt3` | `models/hy_mt3/Hy-MT3-7B/` | 支持单条/批量、术语表、上下文与 `plain/srt/json/html/markdown` 结构锁定。 |
-| `qwen3_asr` | `models/qwen3_asr/` | 隔离运行在 `/content/asr_venv/bin/python`（Python 3.12）常驻守护进程 `app/workers/asr_daemon.py`，禁合并主环境。 |
-| `qwen3_aligner` | `models/qwen3_aligner/` | 复用上述 Python 3.12 守护进程，严格校验官方 11 语言，绝不重跑 ASR 改写原词。 |
-| `bs_roformer` | `models/separation/` | `model_bs_roformer_ep_317_sdr_12.9755.{ckpt,yaml}`；`Separator` 参数须按 `inspect.signature` 过滤；入驻内存须纯 CPU 加载。 |
+| 模型 ID           | 目录                         | 强制约束                                                                                                                                                                 |
+|:--------------- |:-------------------------- |:-------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `minimax_h3`    | `models/minimax_h3/`       | 固定 `fl2va` 5 件套（见 `app/config.py`），走本地无头 ComfyUI `127.0.0.1:8188`。                                                                                                   |
+| `flux3_klein`   | `models/flux3_klein/`      | 根目录单文件 `model.safetensors` + `ae.safetensors`；保留 `app/services/flux3_klein.py` 内置 `convert_flux2_vae_state_dict`；移除 `prompt_upsampler`，开启 `enable_auto_cpu_offload`。 |
+| `hy_mt3`        | `models/hy_mt3/Hy-MT3-7B/` | 支持单条/批量、术语表、上下文与 `plain/srt/json/html/markdown` 结构锁定。                                                                                                                |
+| `qwen3_asr`     | `models/qwen3_asr/`        | 隔离运行在 `/content/asr_venv/bin/python`（Python 3.12）常驻守护进程 `app/workers/asr_daemon.py`，禁合并主环境。                                                                          |
+| `qwen3_aligner` | `models/qwen3_aligner/`    | 复用上述 Python 3.12 守护进程，严格校验官方 11 语言，绝不重跑 ASR 改写原词。                                                                                                                    |
+| `bs_roformer`   | `models/separation/`       | `model_bs_roformer_ep_317_sdr_12.9755.{ckpt,yaml}`；`Separator` 参数须按 `inspect.signature` 过滤；入驻内存须纯 CPU 加载。                                                            |
 
 ## 2. 显存 / 内存真实调度与防超时
 
@@ -34,7 +34,4 @@
   - **开卡/换卡/停卡必先经用户确认**：开卡前先查 `usage` 与 `sessions`，按 `型号 / 显存 / 内存 / 价格 / 适配能力` 展示全 GPU 清单，用户选定确认后再执行。
   - **确认后持续排队抢卡**：Colab 繁忙时会直接退回 `503`/超时作为隐式排队，确认目标卡后必须用 `./scripts/colab_remote.sh new <GPU>` 持续轮询直到拿到卡（每轮前自动防重复开卡），绝不试一两次就中止打断用户。
 
-## 5. 仓库特有验证与提交注意
-
-- 修改后仅通过命令行执行 `python3 -m py_compile ...`、`node --check app/static/specs.js app/static/app.js` 与自动化回归测试，**严禁主动调用浏览器工具或操作用户电脑**（前端界面由用户自行刷新确认）。
-- 本仓库位于外接盘，提交前检查 `git status`，严禁暂存 `._*`、`.DS_Store`、`*.log`；未获要求不主动 `git push`。
+# 
