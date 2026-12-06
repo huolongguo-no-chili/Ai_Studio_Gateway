@@ -53,7 +53,8 @@ AI Studio Gateway — Google Colab CLI 远程运维脚本
   sessions                列出云端全部活跃 Colab 会话
   status [会话名]          查看指定会话的显卡与运行状态
   url [会话名]             打印可附着同一 VM 的 Colab 网页链接（不另开新卡）
-  new [GPU型号]           创建新 GPU 会话（默认 ${COLAB_GPU}，可选 T4/L4/G4/A100/H100）
+  new [GPU型号]           通过 CLI 申请新会话（注：上游 0.8.1 对 L4/G4/A100 存在 503 Bug，建议网页开高配卡后用 attach 接管）
+  attach [会话名] [端点]   接管已在 Colab 网页开好的活跃 GPU 运行时（绕开上游 CLI new 高配卡 503 缺陷）
   drivemount [挂载路径]    交互式挂载 Google Drive 到 /content/drive（需本人终端运行）
   setup                   拉取仓库并执行 scripts/setup_colab.sh 初始化全部环境
   deploy                  拉取最新代码并重启网关与 Cloudflare 公网隧道，输出访问链接
@@ -63,6 +64,67 @@ AI Studio Gateway — Google Colab CLI 远程运维脚本
   tunnel [本地端口]        通过 SSH ProxyCommand 将远端 ${REMOTE_PORT} 端口映射到本地（默认 8000）
   stop [会话名]            停止并释放远程 GPU 会话（停止计费）
 EOF
+}
+
+cmd_attach() {
+  local target_session="${1:-${COLAB_SESSION}}"
+  local target_endpoint="${2:-}"
+  local colab_py=""
+  colab_py="$(dirname "$(realpath "${COLAB}" 2>/dev/null || echo "${COLAB}")")/python"
+  if [[ ! -x "${colab_py}" ]]; then
+    colab_py="${HOME}/.local/share/uv/tools/google-colab-cli/bin/python"
+  fi
+  if [[ ! -x "${colab_py}" ]]; then
+    echo "错误：未找到 google-colab-cli 内部 Python 环境: ${colab_py}" >&2
+    return 1
+  fi
+
+  "${colab_py}" - "${target_session}" "${target_endpoint}" <<'PY'
+import sys
+from colab_cli.common import state
+from colab_cli.state import SessionState
+
+session_name = sys.argv[1]
+want_ep = sys.argv[2].strip() if len(sys.argv) > 2 else ""
+
+assignments = state.client.list_assignments()
+if not assignments:
+    print("[colab] 云端当前没有运行中的 Colab 实例。请先在 https://colab.research.google.com/ 连接 GPU 后再执行 attach。", file=sys.stderr)
+    raise SystemExit(1)
+
+chosen = None
+if want_ep:
+    for a in assignments:
+        if a.endpoint == want_ep:
+            chosen = a
+            break
+    if chosen is None:
+        print(f"[colab] 未找到 endpoint={want_ep} 的在线实例。当前在线：{[a.endpoint for a in assignments]}", file=sys.stderr)
+        raise SystemExit(1)
+elif len(assignments) == 1:
+    chosen = assignments[0]
+else:
+    print("[colab] 检测到多个在线 Colab 实例，请指定 endpoint 作为第二个参数：", file=sys.stderr)
+    for a in assignments:
+        print(f"  - endpoint={a.endpoint}  accelerator={a.accelerator}  variant={a.variant}", file=sys.stderr)
+    raise SystemExit(1)
+
+info = chosen.runtime_proxy_info
+sess = SessionState(
+    name=session_name,
+    token=info.token,
+    url=info.url,
+    endpoint=chosen.endpoint,
+    token_expires_at=info.expires_at(),
+    variant=str(chosen.variant),
+    accelerator=str(chosen.accelerator),
+    machine_shape=str(getattr(chosen, "shape", "STANDARD")),
+)
+state.store.add(sess)
+print(f"[OK] 已接管云端运行时并绑定为会话 '{session_name}'")
+print(f"     Endpoint   : {chosen.endpoint}")
+print(f"     Accelerator: {chosen.accelerator} ({chosen.variant})")
+PY
 }
 
 cmd_setup() {
@@ -295,7 +357,12 @@ case "${1:-help}" in
     ;;
   new)
     gpu="${2:-${COLAB_GPU}}"
-    "${COLAB}" new -s "${COLAB_SESSION}" --gpu "${gpu}"
+    COLAB_CLI_ASSIGN_RETRIES="${COLAB_CLI_ASSIGN_RETRIES:-1}" \
+      COLAB_CLI_RETRY_BACKOFF="${COLAB_CLI_RETRY_BACKOFF:-5}" \
+      "${COLAB}" new -s "${COLAB_SESSION}" --gpu "${gpu}"
+    ;;
+  attach)
+    cmd_attach "${2:-${COLAB_SESSION}}" "${3:-}"
     ;;
   drivemount)
     "${COLAB}" drivemount -s "${COLAB_SESSION}" "${2:-/content/drive}"
