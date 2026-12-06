@@ -116,8 +116,8 @@ window.GATEWAY_SPECS = (() => {
 
   function resolveMiniMaxSize(aspectRatio, resolution, customSize, width, height) {
     if (customSize) {
-      const w = Math.max(256, Math.floor(Number(width || 864) / 32) * 32);
-      const h = Math.max(256, Math.floor(Number(height || 480) / 32) * 32);
+      const w = Math.max(256, Math.min(1920, Math.floor(Number(width || 864) / 32) * 32));
+      const h = Math.max(256, Math.min(1920, Math.floor(Number(height || 480) / 32) * 32));
       return [w, h];
     }
     return MINIMAX_RESOLUTION_MAP[`${aspectRatio}|${resolution}`] || [864, 480];
@@ -125,8 +125,8 @@ window.GATEWAY_SPECS = (() => {
 
   function resolveFlux3Size(aspectRatio, resolution, customSize, width, height) {
     if (customSize) {
-      const w = Math.max(256, Math.floor(Number(width || 1024) / 16) * 16);
-      const h = Math.max(256, Math.floor(Number(height || 1024) / 16) * 16);
+      const w = Math.max(256, Math.min(4096, Math.floor(Number(width || 1024) / 16) * 16));
+      const h = Math.max(256, Math.min(4096, Math.floor(Number(height || 1024) / 16) * 16));
       return [w, h];
     }
     return FLUX3_RESOLUTION_MAP[`${aspectRatio}|${resolution}`] || [1024, 1024];
@@ -164,7 +164,7 @@ window.GATEWAY_SPECS = (() => {
         ["use_turbo_lora", "主要", "bool", "true", "启用官方 4 步 Turbo 加速 LoRA（关闭则自动切回 20 步标准模式）"],
         ["enable_audio", "主要", "bool", "true", "解码 Audio VAE 并封装同步双声道音轨"],
         ["width / height", "次要", "int?", "null", "自定义输出像素（256..1920，自动对齐 32 倍数）；传入时覆盖 resolution + aspect_ratio"],
-        ["frame_length", "次要", "int?", "null", "精确生成帧数（5..720），自动向上对齐 17k + 5 时间网格，优先级高于 duration_sec"],
+        ["frame_length", "次要", "int?", "null", "精确生成帧数（5..720），自动对齐 17k + 5 时间网格（最大 719 帧），优先级高于 duration_sec"],
         ["fps", "次要", "float", "24.0", "输出封装帧率（8.0..60.0 fps）"],
         ["lora_strength", "次要", "float", "1.0", "Turbo LoRA 权重强度（0.0..1.5，仅 use_turbo_lora=true 生效）"],
         ["steps", "次要", "int?", "auto (4/20)", "采样步数（1..100），留空时 Turbo 默认 4 步、标准模式默认 20 步"],
@@ -210,7 +210,7 @@ window.GATEWAY_SPECS = (() => {
           type: "notes",
           items: [
             "原生图像条件严格为 first_frame（首帧）与 last_frame（尾帧），未传入时自动执行纯文生视频。",
-            "时间网格必须满足 17k + 5（如 73、90、107、124、141 帧），服务端自动向上对齐。",
+            "时间网格必须满足 17k + 5（如 73、90、107、124、141 帧，上限 719 帧），服务端自动对齐。",
             "蒸馏版模型采用 BasicGuider（guidance-free），不接受无效的 cfg 或 negative_prompt。",
           ],
         },
@@ -356,7 +356,7 @@ window.GATEWAY_SPECS = (() => {
         ["top_k", "次要", "int", "20", "Top-K 候选截断（0..100，0 表示不限）"],
         ["repetition_penalty", "次要", "float", "1.05", "重复惩罚系数（1.0..2.0，官方推荐 1.05）"],
         ["max_new_tokens", "次要", "int", "1024", "单条译文最大生成 Token 数（16..8192）"],
-        ["sync", "次要", "bool", "true", "true 同步返回；大批量字幕建议设为 false 走异步任务"],
+        ["sync", "次要", "bool", "true", "REST 默认 true 同步返回；Web 控制台默认关闭走异步队列防超时"],
       ],
       respParams: [
         ["translated_text", "string?", "单条翻译模式下的最终译文"],
@@ -412,7 +412,7 @@ window.GATEWAY_SPECS = (() => {
         ["context", "次要", "string?", "null", "领域热词、人名/专有名词或前文语境偏置（≤2000 字符，官方原生 context 参数）"],
         ["max_new_tokens", "次要", "int", "1024", "单段最大解码 Token 数（64..8192）"],
         ["max_inference_batch_size", "次要", "int", "32", "推理最大微批大小（1..128）"],
-        ["sync", "次要", "bool", "true", "true 同步返回；超长音视频可设为 false 走异步任务"],
+        ["sync", "次要", "bool", "true", "REST 默认 true 同步返回；Web 控制台默认关闭走异步队列防超时"],
       ],
       respParams: [
         ["language", "string?", "模型实际检出的语种"],
@@ -481,7 +481,7 @@ window.GATEWAY_SPECS = (() => {
         ["language", "主要", "enum", "Chinese", "对齐语言，严格校验官方 11 种支持语言"],
         ["granularity", "主要", "enum", "word", "时间轴粒度：word（原生词/字单元）| char（强制按字符等比细分）"],
         ["response_format", "主要", "enum", "json", "返回格式：json | srt | vtt"],
-        ["sync", "次要", "bool", "true", "true 同步返回；长音频可设为 false 走异步任务"],
+        ["sync", "次要", "bool", "true", "REST 默认 true 同步返回；Web 控制台默认关闭走异步队列防超时"],
       ],
       respParams: [
         ["alignments[]", "array", "毫秒级对齐单元数组 [{text, start_time, end_time}]"],

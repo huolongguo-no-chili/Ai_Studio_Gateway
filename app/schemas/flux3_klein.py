@@ -119,12 +119,12 @@ class Flux3KleinRequest(BaseModel):
 
     def resolved_width(self) -> int:
         if self.width is not None:
-            return max(256, (self.width // 16) * 16)
+            return max(256, min(4096, (self.width // 16) * 16))
         return FLUX3_RESOLUTION_MAP[(self.aspect_ratio, self.resolution)][0]
 
     def resolved_height(self) -> int:
         if self.height is not None:
-            return max(256, (self.height // 16) * 16)
+            return max(256, min(4096, (self.height // 16) * 16))
         return FLUX3_RESOLUTION_MAP[(self.aspect_ratio, self.resolution)][1]
 
 
