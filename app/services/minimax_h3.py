@@ -41,31 +41,71 @@ class MiniMaxH3Service:
             state_probe=self.probe_state,
         )
 
+    def _get_comfy_system_stats(self) -> Optional[Dict[str, Any]]:
+        """查询 ComfyUI /system_stats 实时运行与显存占用数据。"""
+        try:
+            resp = requests.get(f"{settings.comfy_url}/system_stats", timeout=2)
+            if resp.status_code == 200:
+                data = resp.json()
+                return data if isinstance(data, dict) else None
+        except requests.RequestException:
+            pass
+        return None
+
+    @staticmethod
+    def _extract_comfy_vram_gb(stats: Optional[Dict[str, Any]]) -> tuple[float, float]:
+        """从 ComfyUI /system_stats 提取 (torch已分配显存GB, 设备总显存GB)。"""
+        if not stats:
+            return 0.0, 0.0
+        devices = stats.get("devices")
+        if not isinstance(devices, list) or not devices:
+            return 0.0, 0.0
+        dev = devices[0] if isinstance(devices[0], dict) else {}
+        torch_total = float(dev.get("torch_vram_total") or 0)
+        vram_total = float(dev.get("vram_total") or 0)
+        vram_free = float(dev.get("vram_free") or 0)
+        used_b = torch_total if torch_total > 0 else max(0.0, vram_total - vram_free)
+        return round(used_b / (1024**3), 2), round(vram_total / (1024**3), 2)
+
     def probe_state(self) -> Dict[str, Any]:
-        """真实探测 ComfyUI 进程存活与 MiniMax-H3 权重物理位置。"""
+        """
+        真实探测 ComfyUI 进程存活与 MiniMax-H3 权重物理位置：
+        - 读取 ComfyUI /system_stats 的实际 torch 显存占用，避免 22GB 卡在 VAEDecode 阶段
+          自动把 UNET 挪回 CPU RAM 后前端还误显“显存驻留”。
+        """
         if self._location == "unloaded":
             return {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
         proc_dead = self._comfy_proc is not None and self._comfy_proc.poll() is not None
-        if proc_dead or not self._is_comfy_alive():
+        stats = None if proc_dead else self._get_comfy_system_stats()
+        if proc_dead or stats is None:
             self._comfy_proc = None
             self._models_warmed = False
             self._location = "unloaded"
             return {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
-        if self._location == "vram" and self._models_warmed:
-            return {"in_vram": True, "in_ram": False, "device_detail": "comfyui:vram"}
-        if self._location == "ram" and self._models_warmed:
-            return {"in_vram": False, "in_ram": True, "device_detail": "comfyui:ram"}
+        if not self._models_warmed:
+            return {"in_vram": False, "in_ram": False, "device_detail": "comfyui:idle"}
+
+        comfy_vram_gb, dev_total_gb = self._extract_comfy_vram_gb(stats)
+        if self._location == "vram":
+            # 有独立显卡且 ComfyUI 实际持有的模型显存低于 3.0 GB 时，说明主 UNET 已被 ComfyUI 移回 CPU RAM 缓存
+            if dev_total_gb > 0 and comfy_vram_gb < 3.0:
+                self._location = "ram"
+                return {
+                    "in_vram": False,
+                    "in_ram": True,
+                    "device_detail": f"comfyui:ram_cache (vram {comfy_vram_gb:.1f}G)",
+                }
+            detail = f"comfyui:vram ({comfy_vram_gb:.1f}G)" if comfy_vram_gb > 0 else "comfyui:vram"
+            return {"in_vram": True, "in_ram": False, "device_detail": detail}
+        if self._location == "ram":
+            return {"in_vram": False, "in_ram": True, "device_detail": "comfyui:ram_cache"}
         return {"in_vram": False, "in_ram": False, "device_detail": "comfyui:idle"}
 
     def _is_comfy_alive(self) -> bool:
-        try:
-            resp = requests.get(f"{settings.comfy_url}/system_stats", timeout=2)
-            return resp.status_code == 200
-        except requests.RequestException:
-            return False
+        return self._get_comfy_system_stats() is not None
 
     def ensure_comfy_running(self) -> None:
-        """确保无头 ComfyUI 服务运行在 127.0.0.1:8188。"""
+        """确保无头 ComfyUI 服务运行在 127.0.0.1:8188（大显存卡自动启用 --highvram 防卸载）。"""
         if self._is_comfy_alive():
             return
 
@@ -84,16 +124,24 @@ class MiniMaxH3Service:
             except OSError:
                 log_f = open("/tmp/comfyui.log", "a", encoding="utf-8")
 
+            cmd = [
+                "python3",
+                "main.py",
+                "--listen",
+                "127.0.0.1",
+                "--port",
+                "8188",
+                "--disable-auto-launch",
+            ]
+            # 仅在 >=36GB 大显存卡（A100 40G/80G、G4 96G）上启用 --highvram 强制常驻显存；
+            # 22.5GB L4 必须保留智能显存调度，避免 124 帧 VAEDecode 峰值阶段爆 CUDA OOM。
+            gpu = vram_manager.get_gpu_stats(force=False)
+            if gpu.get("cuda_available") and float(gpu.get("vram_total_gb") or 0) >= 36.0:
+                cmd.append("--highvram")
+                logger.info("检测到高显存 GPU (%.1fGB)，为 ComfyUI 自动启用 --highvram 常驻模式", gpu["vram_total_gb"])
+
             self._comfy_proc = subprocess.Popen(
-                [
-                    "python3",
-                    "main.py",
-                    "--listen",
-                    "127.0.0.1",
-                    "--port",
-                    "8188",
-                    "--disable-auto-launch",
-                ],
+                cmd,
                 cwd=str(settings.comfy_dir),
                 stdout=log_f,
                 stderr=subprocess.STDOUT,
@@ -660,6 +708,15 @@ class MiniMaxH3Service:
                 src_video = self._resolve_output_video(hist_entry, task_id)
                 self._models_warmed = True
                 self._location = "vram"
+                # 立即根据 ComfyUI 真实显存占用同步状态（若 22GB 卡在 VAEDecode 阶段将 UNET 移回 RAM 缓存，如实标记）
+                post_state = self.probe_state()
+                if post_state["in_ram"] and not post_state["in_vram"]:
+                    task_manager.add_event(
+                        task_id,
+                        "显存保护",
+                        f"视频解码峰值期间 ComfyUI 已自动将主权重移回系统内存缓存（{post_state['device_detail']}），下次生成可直接从内存秒回显存，免重读云盘",
+                        status="info",
+                    )
                 if not src_video:
                     raise GatewayError(
                         code="video_output_missing",
