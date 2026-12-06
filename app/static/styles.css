@@ -1498,13 +1498,17 @@ details.adv-group:not([open]) .adv-toggle-hint::before { content: "展开"; }
 
 .bbox-row {
   display: grid;
-  grid-template-columns: 78px 1fr auto;
+  grid-template-columns: 74px 90px 1fr auto;
   gap: 6px;
   align-items: center;
   padding: 10px;
   background: var(--bg-page);
   border: 1px solid var(--border-soft);
   border-radius: 12px;
+}
+.bbox-row .bbox-type {
+  padding: 0 8px;
+  font-size: 12px;
 }
 .bbox-row .bbox-desc { grid-column: 1 / -1; }
 

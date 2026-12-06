@@ -93,7 +93,7 @@
         audio: { mode: "file", url: "", base64: "", file: null, previewUrl: "" },
         language: "auto",
         context: "",
-        with_timestamps: true,
+        with_timestamps: false,
         max_new_tokens: 1024,
         max_inference_batch_size: 32,
         response_format: "json",
@@ -339,12 +339,19 @@
     return `HTTP ${resp.status}: ${txt.slice(0, 400)}`;
   }
 
-  function align32(v) { return Math.max(256, Math.floor(Number(v || 256) / 32) * 32); }
-  function align16(v) { return Math.max(256, Math.floor(Number(v || 256) / 16) * 16); }
+  function align32(v) { return Math.max(256, Math.min(1920, Math.floor(Number(v || 256) / 32) * 32)); }
+  function align16(v) { return Math.max(256, Math.min(4096, Math.floor(Number(v || 256) / 16) * 16)); }
   function align17k5(frames) {
-    const raw = Math.max(5, Math.round(frames));
-    const rem = (raw - 5) % 17;
-    return rem === 0 ? raw : raw + (17 - rem);
+    const clamped = Math.max(5, Math.min(719, Math.round(Number(frames || 5))));
+    const rem = (clamped - 5) % 17;
+    const aligned = rem === 0 ? clamped : clamped + (17 - rem);
+    return Math.min(719, aligned);
+  }
+  function parseLayoutBoxCoords(str) {
+    const nums = String(str || "").trim().split(/[,\s]+/).filter(Boolean).map(Number);
+    if (nums.length !== 4 || !nums.every((n) => Number.isInteger(n) && n >= 0 && n <= 1000)) return null;
+    if (nums[0] > nums[2] || nums[1] > nums[3]) return null;
+    return nums;
   }
 
   function advToggleLabel() {
@@ -1047,7 +1054,7 @@
     if (modelId === "minimax_h3") {
       return `
         ${renderComposerAttachChips(modelId)}
-        <textarea class="composer-textarea" rows="3" placeholder="描述你想生成的视频画面、镜头运动与声音..." data-bind="prompt">${esc(f.prompt)}</textarea>
+        <textarea class="composer-textarea" rows="3" maxlength="4000" placeholder="描述你想生成的视频画面、镜头运动与声音..." data-bind="prompt">${esc(f.prompt)}</textarea>
         <div class="composer-bar">
           <div class="composer-tools">
             <label class="tool-pill" title="上传 1 张图片作为图生视频首帧">
@@ -1066,7 +1073,7 @@
 
     return `
       ${renderComposerAttachChips(modelId)}
-      <textarea class="composer-textarea" rows="3" placeholder="描述你想生成的图像，或结合 <ref_image_0> 输入多图编辑指令..." data-bind="prompt">${esc(f.prompt)}</textarea>
+      <textarea class="composer-textarea" rows="3" maxlength="8000" placeholder="描述你想生成的图像，或结合 <ref_image_0> 输入多图编辑指令..." data-bind="prompt">${esc(f.prompt)}</textarea>
       <div class="composer-bar">
         <div class="composer-tools">
           <label class="tool-pill" title="上传最多 10 张本地参考图，顺序映射 <ref_image_0>..<ref_image_9>">
@@ -1089,9 +1096,7 @@
       const effFrames = f.lengthMode === "frames"
         ? align17k5(f.frame_length)
         : align17k5(Number(f.duration_sec || 5) * fpsVal);
-      const effSec = f.lengthMode === "frames"
-        ? (effFrames / fpsVal).toFixed(1)
-        : String(f.duration_sec);
+      const effSec = Number((effFrames / fpsVal).toFixed(2));
       const durPresets = [3, 5, 8, 10];
 
       return `
@@ -1145,8 +1150,8 @@
               </div>
               ${
                 f.lengthMode === "duration"
-                  ? renderSliderField("自定义秒数", "duration_sec", f.duration_sec, 1, 15, 0.5, "float")
-                  : renderSliderField("精确帧数", "frame_length", f.frame_length, 5, 345, 17, "int")
+                  ? renderSliderField("自定义秒数", "duration_sec", f.duration_sec, 0.5, 30, 0.5, "float", "支持 0.5..30 秒；日常建议 3–10 秒更省显存。")
+                  : renderSliderField("精确帧数", "frame_length", f.frame_length, 5, 719, 17, "int", "按 17k+5 网格步进（合法上限 719 帧）。")
               }
             </div>
             ${renderCompactImageUploader("首帧（URL / Base64 备用）", "默认可在左下角直接点上传或拖入图片", "first_frame", f.first_frame)}
@@ -1156,7 +1161,7 @@
             <div class="grid-2">
               <div class="field">
                 <span class="field-label">帧率 fps</span>
-                <input class="input mono" type="number" min="8" max="60" value="${f.fps}" data-bind="fps" data-type="float" />
+                <input class="input mono" type="number" min="8" max="60" step="any" value="${f.fps}" data-bind="fps" data-type="float" />
               </div>
               <div class="field">
                 <span class="field-label">步数 steps</span>
@@ -1173,7 +1178,7 @@
             </div>
             <div class="field">
               <span class="field-label">随机种子 seed</span>
-              <input class="input mono" type="number" min="0" placeholder="留空自动随机" value="${esc(f.seed)}" data-bind="seed" data-type="opt-int" />
+              <input class="input mono" type="number" min="0" max="281474976710655" placeholder="留空自动随机" value="${esc(f.seed)}" data-bind="seed" data-type="opt-int" />
             </div>
           </div>
         </details>
@@ -1217,14 +1222,22 @@
         </div>
       `).join("");
 
-      const boxesHtml = f.layout_boxes.map((box, idx) => `
+      const boxesHtml = f.layout_boxes.map((box, idx) => {
+        const btype = box.boxType || "bbox";
+        return `
         <div class="bbox-row">
-          <input class="input mono" placeholder="id" value="${esc(box.id)}" data-box-id="${idx}" />
+          <input class="input mono" placeholder="id" maxlength="64" value="${esc(box.id)}" data-box-id="${idx}" />
+          <select class="select mono bbox-type" data-box-type="${idx}" title="边界框类型">
+            <option value="bbox" ${btype === "bbox" ? "selected" : ""}>bbox</option>
+            <option value="src_bbox" ${btype === "src_bbox" ? "selected" : ""}>src_bbox</option>
+            <option value="tgt_bbox" ${btype === "tgt_bbox" ? "selected" : ""}>tgt_bbox</option>
+          </select>
           <input class="input mono" placeholder="y1,x1,y2,x2" value="${esc(box.bboxStr)}" data-box-coords="${idx}" />
           <button type="button" class="icon-btn danger" data-box-del="${idx}">×</button>
-          <input class="input bbox-desc" placeholder="区域描述（可选）" value="${esc(box.desc)}" data-box-desc="${idx}" />
+          <input class="input bbox-desc" placeholder="区域描述（可选，≤500 字）" maxlength="500" value="${esc(box.desc)}" data-box-desc="${idx}" />
         </div>
-      `).join("");
+      `;
+      }).join("");
 
       return `
         <div class="param-group">
@@ -1265,9 +1278,9 @@
             ${renderSliderField("编码质量 quality", "output_quality", f.output_quality, 1, 100, 1, "int")}
             <div class="field">
               <span class="field-label">随机种子 seed</span>
-              <input class="input mono" type="number" min="0" placeholder="留空自动随机" value="${esc(f.seed)}" data-bind="seed" data-type="opt-int" />
+              <input class="input mono" type="number" min="0" max="2147483647" placeholder="留空自动随机" value="${esc(f.seed)}" data-bind="seed" data-type="opt-int" />
             </div>
-            ${renderM3Switch("同步等待返回 sync", "默认关闭走异步队列，开启直接阻塞返回", "sync", f.sync)}
+            ${renderM3Switch("同步等待返回 sync", "控制台默认关闭走异步队列防超时（REST 默认 false）", "sync", f.sync)}
             <div class="field">
               <div class="field-head">
                 <span class="field-label">参考图 URL / Base64 (${f.refs.length}/10)</span>
@@ -1277,10 +1290,10 @@
             </div>
             <div class="field">
               <div class="field-head">
-                <span class="field-label">空间布局框 layout_boxes</span>
-                <button type="button" class="btn sm tonal" data-action="flux-add-box">+ 区域</button>
+                <span class="field-label">空间布局框 layout_boxes (${f.layout_boxes.length}/32)</span>
+                <button type="button" class="btn sm tonal" data-action="flux-add-box" ${f.layout_boxes.length >= 32 ? "disabled" : ""}>+ 区域</button>
               </div>
-              <div class="field-hint">0~1000 归一化坐标 [y1, x1, y2, x2]。</div>
+              <div class="field-hint">0~1000 归一化整数坐标 [y1, x1, y2, x2]，支持 bbox / src_bbox / tgt_bbox。</div>
               <div class="list-stack">${boxesHtml}</div>
             </div>
           </div>
@@ -1323,10 +1336,10 @@
           <div class="adv-body">
             <div class="field">
               <span class="field-label">背景上下文 context</span>
-              <textarea class="textarea" rows="2" placeholder="可选背景设定、人物关系或前文语境" data-bind="context">${esc(f.context)}</textarea>
+              <textarea class="textarea" rows="2" maxlength="4000" placeholder="可选背景设定、人物关系或前文语境（≤4000 字）" data-bind="context">${esc(f.context)}</textarea>
             </div>
             ${renderSliderField("Temperature（默认 0.2）", "temperature", f.temperature, 0, 2, 0.05, "float", "设为 0 启用确定性贪婪解码。")}
-            ${renderSliderField("Top P（默认 0.6）", "top_p", f.top_p, 0.05, 1, 0.05, "float")}
+            ${renderSliderField("Top P（默认 0.6）", "top_p", f.top_p, 0.01, 1, 0.01, "float")}
             ${renderSliderField("重复惩罚（默认 1.05）", "repetition_penalty", f.repetition_penalty, 1, 2, 0.05, "float")}
             <div class="grid-2">
               <div class="field">
@@ -1338,7 +1351,7 @@
                 <input class="input mono" type="number" min="16" max="8192" step="64" value="${f.max_new_tokens}" data-bind="max_new_tokens" data-type="int" />
               </div>
             </div>
-            ${renderM3Switch("同步返回 sync", "默认开启，大批量字幕可关闭走异步", "sync", f.sync)}
+            ${renderM3Switch("同步返回 sync", "控制台默认关闭走异步队列防超时（直调 REST API 默认 true）", "sync", f.sync)}
           </div>
         </details>
       `;
@@ -1370,7 +1383,7 @@
           <div class="adv-body">
             <div class="field">
               <span class="field-label">领域热词 / 上下文 context</span>
-              <textarea class="textarea" rows="2" placeholder="可选填入专业术语、人名、产品名以提升识别准确率" data-bind="context">${esc(f.context)}</textarea>
+              <textarea class="textarea" rows="2" maxlength="2000" placeholder="可选填入专业术语、人名、产品名以提升识别准确率（≤2000 字）" data-bind="context">${esc(f.context)}</textarea>
             </div>
             <div class="field">
               <span class="field-label">最大解码 Token（默认 1024）</span>
@@ -1380,7 +1393,7 @@
               <span class="field-label">推理微批大小（默认 32）</span>
               <input class="input mono" type="number" min="1" max="128" value="${f.max_inference_batch_size}" data-bind="max_inference_batch_size" data-type="int" />
             </div>
-            ${renderM3Switch("同步返回 sync", "默认开启，长音视频可关闭走异步", "sync", f.sync)}
+            ${renderM3Switch("同步返回 sync", "控制台默认关闭走异步队列防超时（直调 REST API 默认 true）", "sync", f.sync)}
           </div>
         </details>
       `;
@@ -1412,7 +1425,7 @@
         <details class="adv-group">
           <summary><span>次要参数（已设推荐默认值）</span>${advToggleLabel()}</summary>
           <div class="adv-body">
-            ${renderM3Switch("同步返回 sync", "默认开启，长音频可关闭走异步", "sync", f.sync)}
+            ${renderM3Switch("同步返回 sync", "控制台默认关闭走异步队列防超时（直调 REST API 默认 true）", "sync", f.sync)}
           </div>
         </details>
       `;
@@ -1451,7 +1464,7 @@
               <select class="select mono" data-bind="bitrate" ${lossy ? "" : "disabled"}>${renderSelectOptions(["128k", "192k", "256k", "320k"], f.bitrate)}</select>
             </div>
           </div>
-          ${renderM3Switch("同步返回 sync", "默认关闭走异步队列防超时", "sync", f.sync)}
+          ${renderM3Switch("同步返回 sync", "控制台默认关闭走异步队列防超时（REST 默认 false）", "sync", f.sync)}
           ${renderM3Switch("GPU 混合精度加速 use_autocast", "L4/A100 推理提速，无 CUDA 自动降级关闭", "use_autocast", f.use_autocast)}
           ${renderM3Switch("长音频流式写盘 use_soundfile", "处理 10 分钟以上整轨时防止内存溢出 OOM", "use_soundfile", f.use_soundfile)}
           ${renderSliderField("峰值归一化（默认 0.9）", "normalization_threshold", f.normalization_threshold, 0.1, 1, 0.05, "float")}
@@ -1549,9 +1562,10 @@
       const parsedBoxes = [];
       f.layout_boxes.forEach((b) => {
         if (!b.id.trim()) return;
-        const nums = b.bboxStr.split(/[,\s]+/).filter(Boolean).map(Number);
-        if (nums.length === 4 && nums.every((n) => Number.isFinite(n))) {
-          const obj = { id: b.id.trim(), bbox: nums };
+        const nums = parseLayoutBoxCoords(b.bboxStr);
+        if (nums) {
+          const btype = ["bbox", "src_bbox", "tgt_bbox"].includes(b.boxType) ? b.boxType : "bbox";
+          const obj = { id: b.id.trim(), [btype]: nums };
           if (b.desc.trim()) obj.desc = b.desc.trim();
           parsedBoxes.push(obj);
         }
@@ -1706,7 +1720,7 @@
       ? `
         <div class="audio-aligner-box">
           <span class="field-label">待对齐台词 / 歌词原文（必填）</span>
-          <textarea placeholder="粘贴与上方音视频对应的已知文本，模型将严格保持原词输出毫秒级时间轴..." data-bind="text">${esc(f.text)}</textarea>
+          <textarea maxlength="20000" placeholder="粘贴与上方音视频对应的已知文本，模型将严格保持原词输出毫秒级时间轴（≤20000 字）..." data-bind="text">${esc(f.text)}</textarea>
         </div>
       `
       : "";
@@ -1930,17 +1944,26 @@
       });
     });
 
-    // 次要参数自定义宽高（自动切换 customSize=true，不失焦且实时显现恢复标准按钮）
+    // 次要参数自定义宽高（自动切换 customSize=true，不失焦且实时显现恢复标准按钮；失焦自动按倍数与上限钳位）
     scope.querySelectorAll("[data-custom-dim]").forEach((inp) => {
       inp.addEventListener("input", () => {
         const key = inp.dataset.customDim;
-        f[key] = parseInt(inp.value, 10) || 256;
+        const rawVal = parseInt(inp.value, 10);
+        if (Number.isFinite(rawVal)) f[key] = rawVal;
         f.customSize = true;
         scope.querySelectorAll(".res-tier-btn, .ratio-btn").forEach((b) => b.classList.remove("active"));
         const resetBtn = scope.querySelector('[data-action="reset-preset-size"]');
         if (resetBtn) resetBtn.classList.remove("hidden");
         const tierBadge = $("resTierBadge");
         if (tierBadge) tierBadge.textContent = "自定义像素";
+        updateDynamicUnits(modelId);
+        renderCodeSnippet(modelId);
+      });
+      inp.addEventListener("change", () => {
+        const key = inp.dataset.customDim;
+        const aligned = modelId === "minimax_h3" ? align32(inp.value) : align16(inp.value);
+        f[key] = aligned;
+        inp.value = String(aligned);
         updateDynamicUnits(modelId);
         renderCodeSnippet(modelId);
       });
@@ -1964,13 +1987,21 @@
       const key = el.dataset.bind;
       const dtype = el.dataset.type || "str";
       const evt = el.tagName === "SELECT" || el.type === "checkbox" ? "change" : "input";
-      el.addEventListener(evt, () => {
-        if (dtype === "bool") f[key] = el.checked;
-        else if (dtype === "int") f[key] = parseInt(el.value, 10) || 0;
-        else if (dtype === "float") f[key] = parseFloat(el.value) || 0;
-        else if (dtype === "opt-int") f[key] = el.value === "" ? "" : parseInt(el.value, 10);
-        else f[key] = el.value;
 
+      const clampByInputBounds = (num) => {
+        let out = num;
+        if (el.min !== "" && el.min !== undefined) {
+          const lo = Number(el.min);
+          if (Number.isFinite(lo)) out = Math.max(lo, out);
+        }
+        if (el.max !== "" && el.max !== undefined) {
+          const hi = Number(el.max);
+          if (Number.isFinite(hi)) out = Math.min(hi, out);
+        }
+        return out;
+      };
+
+      const syncPeersAndCode = () => {
         scope.querySelectorAll(`[data-bind="${key}"]`).forEach((peer) => {
           if (peer !== el && peer.type !== "checkbox") peer.value = f[key];
         });
@@ -1988,8 +2019,9 @@
         if (modelId === "hy_mt3" && (key === "text" || key === "textsRaw")) {
           const stat = $("mtCharStat");
           if (stat) {
+            const lineCnt = f.textsRaw ? f.textsRaw.split("\n").length : 0;
             stat.textContent = f.batchMode
-              ? `${f.textsRaw ? f.textsRaw.split("\n").length : 0} 行`
+              ? `${lineCnt} 行${lineCnt > 200 ? "（超出上限 200）" : ""}`
               : `${f.text.length} 字符`;
           }
         }
@@ -2001,7 +2033,48 @@
           return;
         }
         renderCodeSnippet(modelId);
+      };
+
+      el.addEventListener(evt, () => {
+        if (dtype === "bool") f[key] = el.checked;
+        else if (dtype === "int") {
+          const parsed = parseInt(el.value, 10);
+          if (!Number.isFinite(parsed)) return;
+          f[key] = parsed;
+        } else if (dtype === "float") {
+          const parsed = parseFloat(el.value);
+          if (!Number.isFinite(parsed)) return;
+          f[key] = parsed;
+        } else if (dtype === "opt-int") {
+          if (el.value === "") f[key] = "";
+          else {
+            const parsed = parseInt(el.value, 10);
+            if (!Number.isFinite(parsed)) return;
+            f[key] = parsed;
+          }
+        } else {
+          f[key] = el.value;
+        }
+        syncPeersAndCode();
       });
+
+      if (el.type === "number" && ["int", "float", "opt-int"].includes(dtype)) {
+        el.addEventListener("change", () => {
+          if (dtype === "opt-int" && el.value.trim() === "") {
+            f[key] = "";
+            el.value = "";
+            syncPeersAndCode();
+            return;
+          }
+          const rawNum = dtype === "float" ? parseFloat(el.value) : parseInt(el.value, 10);
+          const fallback = Number.isFinite(Number(f[key])) && f[key] !== "" ? Number(f[key]) : (Number(el.min) || 0);
+          const bounded = clampByInputBounds(Number.isFinite(rawNum) ? rawNum : fallback);
+          const finalVal = dtype === "float" ? bounded : Math.round(bounded);
+          f[key] = finalVal;
+          el.value = String(finalVal);
+          syncPeersAndCode();
+        });
+      }
     });
 
     scope.querySelectorAll("[data-media-mode]").forEach((btn) => {
@@ -2053,8 +2126,8 @@
         } else if (act === "flux-add-ref" && f.refs.length < 10) {
           f.refs.push({ mode: "url", url: "", base64: "", file: null, previewUrl: "" });
           renderModelWorkspace(modelId);
-        } else if (act === "flux-add-box") {
-          f.layout_boxes.push({ id: `obj_${f.layout_boxes.length + 1}`, bboxStr: "200,200,800,800", desc: "" });
+        } else if (act === "flux-add-box" && f.layout_boxes.length < 32) {
+          f.layout_boxes.push({ id: `obj_${f.layout_boxes.length + 1}`, boxType: "bbox", bboxStr: "200,200,800,800", desc: "" });
           renderModelWorkspace(modelId);
         } else if (act === "mt-mode") {
           f.batchMode = btn.dataset.val === "batch";
@@ -2138,6 +2211,9 @@
     scope.querySelectorAll("[data-box-id]").forEach((inp) => {
       inp.addEventListener("input", () => { f.layout_boxes[Number(inp.dataset.boxId)].id = inp.value; renderCodeSnippet(modelId); });
     });
+    scope.querySelectorAll("[data-box-type]").forEach((sel) => {
+      sel.addEventListener("change", () => { f.layout_boxes[Number(sel.dataset.boxType)].boxType = sel.value; renderCodeSnippet(modelId); });
+    });
     scope.querySelectorAll("[data-box-coords]").forEach((inp) => {
       inp.addEventListener("input", () => { f.layout_boxes[Number(inp.dataset.boxCoords)].bboxStr = inp.value; renderCodeSnippet(modelId); });
     });
@@ -2197,9 +2273,7 @@
       const effFrames = f.lengthMode === "frames"
         ? align17k5(f.frame_length)
         : align17k5(Number(f.duration_sec || 5) * fpsVal);
-      const effSec = f.lengthMode === "frames"
-        ? (effFrames / fpsVal).toFixed(1)
-        : String(f.duration_sec);
+      const effSec = Number((effFrames / fpsVal).toFixed(2));
       const fp = $("h3FramePreview");
       if (fp) fp.textContent = `${effSec}s · ${effFrames} 帧`;
     } else if (modelId === "flux3_klein") {
@@ -2298,20 +2372,37 @@
       toast("请先输入提示词描述", "err");
       return;
     }
+    if (modelId === "flux3_klein") {
+      const boxes = appState.forms.flux3_klein.layout_boxes;
+      for (let i = 0; i < boxes.length; i += 1) {
+        const b = boxes[i];
+        if (!b.id.trim() && !b.bboxStr.trim()) continue;
+        if (!b.id.trim()) { toast(`第 ${i + 1} 个布局框缺少区域 ID`, "err"); return; }
+        if (!parseLayoutBoxCoords(b.bboxStr)) {
+          toast(`第 ${i + 1} 个布局框坐标须为 4 个 0~1000 整数且满足 y1≤y2, x1≤x2`, "err");
+          return;
+        }
+      }
+    }
     if (["qwen3_asr", "qwen3_aligner", "bs_roformer"].includes(modelId)) {
       const media = appState.forms[modelId].audio;
       if (media.mode === "file" && !media.file) { toast("请先选择音视频文件", "err"); return; }
       if (media.mode === "url" && !media.url.trim()) { toast("请输入公网直链 URL", "err"); return; }
       if (media.mode === "base64" && !media.base64.trim()) { toast("请输入 Base64 数据", "err"); return; }
     }
-    if (modelId === "qwen3_aligner" && !appState.forms.qwen3_aligner.text.trim()) {
-      toast("请输入待对齐原文", "err");
-      return;
+    if (modelId === "qwen3_aligner") {
+      const txt = appState.forms.qwen3_aligner.text;
+      if (!txt.trim()) { toast("请输入待对齐原文", "err"); return; }
+      if (txt.length > 20000) { toast("待对齐原文不能超过 20000 字符", "err"); return; }
     }
     if (modelId === "hy_mt3") {
       const f = appState.forms.hy_mt3;
       if (!f.batchMode && !f.text.trim()) { toast("请输入待翻译原文", "err"); return; }
       if (f.batchMode && !f.textsRaw.trim()) { toast("请输入批量原文", "err"); return; }
+      if (f.batchMode && f.textsRaw.split("\n").length > 200) {
+        toast("批量翻译最多支持 200 条文本，请分批提交", "err");
+        return;
+      }
     }
 
     const realFiles = files.filter((f) => !f.placeholder && f.file);

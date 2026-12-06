@@ -103,12 +103,12 @@ class MiniMaxH3Request(BaseModel):
 
     def resolved_width(self) -> int:
         if self.width is not None:
-            return max(256, (self.width // 32) * 32)
+            return max(256, min(1920, (self.width // 32) * 32))
         return MINIMAX_RESOLUTION_MAP[(self.aspect_ratio, self.resolution)][0]
 
     def resolved_height(self) -> int:
         if self.height is not None:
-            return max(256, (self.height // 32) * 32)
+            return max(256, min(1920, (self.height // 32) * 32))
         return MINIMAX_RESOLUTION_MAP[(self.aspect_ratio, self.resolution)][1]
 
     def resolved_frame_length(self) -> int:
@@ -117,8 +117,11 @@ class MiniMaxH3Request(BaseModel):
             if self.frame_length is not None
             else max(5, round((self.duration_sec or 5.0) * self.fps))
         )
-        remainder = (raw_frames - 5) % 17
-        return raw_frames if remainder == 0 else raw_frames + (17 - remainder)
+        # 合法上限 <= 720 的最大 17k + 5 网格值为 719 (17 * 42 + 5)
+        clamped = max(5, min(719, int(raw_frames)))
+        remainder = (clamped - 5) % 17
+        aligned = clamped if remainder == 0 else clamped + (17 - remainder)
+        return min(719, aligned)
 
     def resolved_steps(self) -> int:
         if self.steps is not None:
