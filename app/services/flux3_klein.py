@@ -18,6 +18,122 @@ from app.schemas.flux3_klein import Flux3KleinRequest
 
 logger = logging.getLogger("gateway.service.flux3_klein")
 
+# 参考 Hugging Face diffusers scripts/convert_flux2_to_diffusers.py (Apache-2.0)
+_DIFFUSERS_VAE_TO_FLUX2_MAP: Dict[str, str] = {
+    "encoder.conv_in.weight": "encoder.conv_in.weight",
+    "encoder.conv_in.bias": "encoder.conv_in.bias",
+    "encoder.conv_out.weight": "encoder.conv_out.weight",
+    "encoder.conv_out.bias": "encoder.conv_out.bias",
+    "encoder.conv_norm_out.weight": "encoder.norm_out.weight",
+    "encoder.conv_norm_out.bias": "encoder.norm_out.bias",
+    "decoder.conv_in.weight": "decoder.conv_in.weight",
+    "decoder.conv_in.bias": "decoder.conv_in.bias",
+    "decoder.conv_out.weight": "decoder.conv_out.weight",
+    "decoder.conv_out.bias": "decoder.conv_out.bias",
+    "decoder.conv_norm_out.weight": "decoder.norm_out.weight",
+    "decoder.conv_norm_out.bias": "decoder.norm_out.bias",
+    "quant_conv.weight": "encoder.quant_conv.weight",
+    "quant_conv.bias": "encoder.quant_conv.bias",
+    "post_quant_conv.weight": "decoder.post_quant_conv.weight",
+    "post_quant_conv.bias": "decoder.post_quant_conv.bias",
+    "bn.running_mean": "bn.running_mean",
+    "bn.running_var": "bn.running_var",
+}
+
+
+def convert_flux2_vae_state_dict(
+    vae_state_dict: Dict[str, Any], config: Any
+) -> Dict[str, Any]:
+    """将 Black Forest Labs 原始 ae.safetensors 权重字典转换为 Diffusers AutoencoderKLFlux2 格式。"""
+    # 若权重本身已是 Diffusers 键名格式，直接返回
+    if any(k.startswith("encoder.down_blocks.") for k in vae_state_dict):
+        return vae_state_dict
+
+    def _cfg_get(key: str, default: Any) -> Any:
+        if isinstance(config, dict):
+            return config.get(key, default)
+        return getattr(config, key, default)
+
+    new_ckpt: Dict[str, Any] = {}
+    for diff_key, ldm_key in _DIFFUSERS_VAE_TO_FLUX2_MAP.items():
+        if ldm_key in vae_state_dict:
+            new_ckpt[diff_key] = vae_state_dict[ldm_key]
+        elif diff_key in vae_state_dict:
+            new_ckpt[diff_key] = vae_state_dict[diff_key]
+
+    def _update_resnet(keys: List[str], old_p: str, new_p: str) -> None:
+        for k in keys:
+            dk = k.replace(old_p, new_p).replace("nin_shortcut", "conv_shortcut")
+            new_ckpt[dk] = vae_state_dict[k]
+
+    def _update_attn(keys: List[str], old_p: str, new_p: str) -> None:
+        for k in keys:
+            dk = (
+                k.replace(old_p, new_p)
+                .replace("norm.weight", "group_norm.weight")
+                .replace("norm.bias", "group_norm.bias")
+                .replace("q.weight", "to_q.weight")
+                .replace("q.bias", "to_q.bias")
+                .replace("k.weight", "to_k.weight")
+                .replace("k.bias", "to_k.bias")
+                .replace("v.weight", "to_v.weight")
+                .replace("v.bias", "to_v.bias")
+                .replace("proj_out.weight", "to_out.0.weight")
+                .replace("proj_out.bias", "to_out.0.bias")
+            )
+            tensor = vae_state_dict[k]
+            if hasattr(tensor, "shape"):
+                if len(tensor.shape) == 3:
+                    tensor = tensor[:, :, 0]
+                elif len(tensor.shape) == 4:
+                    tensor = tensor[:, :, 0, 0]
+            new_ckpt[dk] = tensor
+
+    num_down = len(_cfg_get("down_block_types", [None, None, None, None]))
+    for i in range(num_down):
+        resnets = [
+            k for k in vae_state_dict if f"down.{i}" in k and f"down.{i}.downsample" not in k
+        ]
+        _update_resnet(resnets, f"down.{i}.block", f"down_blocks.{i}.resnets")
+        if f"encoder.down.{i}.downsample.conv.weight" in vae_state_dict:
+            new_ckpt[f"encoder.down_blocks.{i}.downsamplers.0.conv.weight"] = vae_state_dict[
+                f"encoder.down.{i}.downsample.conv.weight"
+            ]
+            new_ckpt[f"encoder.down_blocks.{i}.downsamplers.0.conv.bias"] = vae_state_dict[
+                f"encoder.down.{i}.downsample.conv.bias"
+            ]
+
+    for i in (1, 2):
+        resnets = [k for k in vae_state_dict if f"encoder.mid.block_{i}" in k]
+        _update_resnet(resnets, f"mid.block_{i}", f"mid_block.resnets.{i - 1}")
+
+    enc_mid_attn = [k for k in vae_state_dict if "encoder.mid.attn" in k]
+    _update_attn(enc_mid_attn, "mid.attn_1", "mid_block.attentions.0")
+
+    num_up = len(_cfg_get("up_block_types", [None, None, None, None]))
+    for i in range(num_up):
+        block_id = num_up - 1 - i
+        resnets = [
+            k for k in vae_state_dict if f"up.{block_id}" in k and f"up.{block_id}.upsample" not in k
+        ]
+        _update_resnet(resnets, f"up.{block_id}.block", f"up_blocks.{i}.resnets")
+        if f"decoder.up.{block_id}.upsample.conv.weight" in vae_state_dict:
+            new_ckpt[f"decoder.up_blocks.{i}.upsamplers.0.conv.weight"] = vae_state_dict[
+                f"decoder.up.{block_id}.upsample.conv.weight"
+            ]
+            new_ckpt[f"decoder.up_blocks.{i}.upsamplers.0.conv.bias"] = vae_state_dict[
+                f"decoder.up.{block_id}.upsample.conv.bias"
+            ]
+
+    for i in (1, 2):
+        resnets = [k for k in vae_state_dict if f"decoder.mid.block_{i}" in k]
+        _update_resnet(resnets, f"mid.block_{i}", f"mid_block.resnets.{i - 1}")
+
+    dec_mid_attn = [k for k in vae_state_dict if "decoder.mid.attn" in k]
+    _update_attn(dec_mid_attn, "mid.attn_1", "mid_block.attentions.0")
+
+    return new_ckpt
+
 
 class Flux3KleinService:
     """
@@ -58,33 +174,24 @@ class Flux3KleinService:
 
         try:
             flux_dir = str(settings.flux3_klein_dir)
+
+            # 1. 先加载轻量 VAE（~335MB），内置官方 BFL->Diffusers 键映射，避免等待 18GB DiT 后才报错
+            vae = AutoencoderKLFlux2.from_config(f"{flux_dir}/vae/config.json")
+            vae_raw_sd = safetensors.torch.load_file(f"{flux_dir}/ae.safetensors")
+            vae_sd = convert_flux2_vae_state_dict(vae_raw_sd, vae.config)
+            incompat = vae.load_state_dict(vae_sd, strict=False)
+            if incompat.missing_keys:
+                logger.warning("FLUX.3 VAE 存在缺失键 (%d): %s", len(incompat.missing_keys), incompat.missing_keys[:6])
+            vae.to(torch.float32).eval()
+            del vae_raw_sd, vae_sd
+
+            # 2. 再加载根目录单文件 BF16 蒸馏版 DiT
             transformer = Flux3Transformer2DModel.from_single_file(
                 f"{flux_dir}/model.safetensors",
                 config=flux_dir,
                 subfolder="transformer",
                 torch_dtype=torch.bfloat16,
             )
-
-            try:
-                vae = AutoencoderKLFlux2.from_single_file(
-                    f"{flux_dir}/ae.safetensors",
-                    config=flux_dir,
-                    subfolder="vae",
-                    torch_dtype=torch.float32,
-                )
-            except Exception:
-                from diffusers.loaders.single_file_utils import (
-                    convert_flux2_vae_checkpoint_to_diffusers,
-                )
-
-                vae = AutoencoderKLFlux2.from_config(f"{flux_dir}/vae/config.json")
-                sd = safetensors.torch.load_file(f"{flux_dir}/ae.safetensors")
-                try:
-                    sd = convert_flux2_vae_checkpoint_to_diffusers(sd, vae.config)
-                except TypeError:
-                    sd = convert_flux2_vae_checkpoint_to_diffusers(sd)
-                vae.load_state_dict(sd, strict=False)
-                vae.to(torch.float32).eval()
 
             blocks = Flux3DistilledAutoBlocks()
             if "prompt_upsampler" in blocks.sub_blocks:

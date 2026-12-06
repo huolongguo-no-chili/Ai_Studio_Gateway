@@ -2606,6 +2606,7 @@
           <td>
             <div class="row-inline">
               ${t.status === "succeeded" ? `<button type="button" class="btn sm tonal" data-view-task="${esc(t.task_id)}">查看</button>` : ""}
+              ${t.status === "failed" ? `<button type="button" class="btn sm" data-view-err="${esc(t.task_id)}">查看报错</button>` : ""}
               ${canDel ? `<button type="button" class="btn sm danger-ghost" data-del-task="${esc(t.task_id)}">删除</button>` : ""}
             </div>
           </td>
@@ -2618,6 +2619,18 @@
         const task = appState.tasksList.find((x) => x.task_id === btn.dataset.viewTask);
         if (!task || !MODELS[task.model]) return;
         appState.runs[task.model] = { status: "succeeded", startedAt: Date.now(), taskId: task.task_id, data: task.result, rawText: null, rawFormat: null, error: null };
+        navigate(task.model, true);
+      });
+    });
+
+    tbody.querySelectorAll("[data-view-err]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const task = appState.tasksList.find((x) => x.task_id === btn.dataset.viewErr);
+        if (!task || !MODELS[task.model]) return;
+        const errMsg = task.error
+          ? `[${task.error.code || "error"}] ${task.error.message || "任务执行失败"}${task.error.details ? `\n${JSON.stringify(task.error.details, null, 2)}` : ""}`
+          : "任务执行失败（无详细错误信息）";
+        appState.runs[task.model] = { status: "failed", startedAt: Date.now(), taskId: task.task_id, data: null, rawText: null, rawFormat: null, error: errMsg };
         navigate(task.model, true);
       });
     });
