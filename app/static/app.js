@@ -87,7 +87,7 @@
         top_k: 20,
         repetition_penalty: 1.05,
         max_new_tokens: 1024,
-        sync: true,
+        sync: false,
       },
       qwen3_asr: {
         audio: { mode: "file", url: "", base64: "", file: null, previewUrl: "" },
@@ -97,7 +97,7 @@
         max_new_tokens: 1024,
         max_inference_batch_size: 32,
         response_format: "json",
-        sync: true,
+        sync: false,
       },
       qwen3_aligner: {
         audio: { mode: "file", url: "", base64: "", file: null, previewUrl: "" },
@@ -105,7 +105,7 @@
         language: "Chinese",
         granularity: "word",
         response_format: "json",
-        sync: true,
+        sync: false,
       },
       bs_roformer: {
         audio: { mode: "file", url: "", base64: "", file: null, previewUrl: "" },
@@ -2379,7 +2379,9 @@
           toast(`${MODELS[modelId].shortName} 执行完成`, "ok");
         } else if (task.status === "failed") {
           clearRunTimers(modelId);
-          runObj.error = task.error ? `[${task.error.code}] ${task.error.message}` : "任务失败";
+          runObj.error = task.error
+            ? `[${task.error.code}] ${task.error.message}${task.error.details ? `\n${JSON.stringify(task.error.details, null, 2)}` : ""}`
+            : "任务失败";
           syncRunButtonState(modelId);
           if (appState.route === modelId) renderResultPanel(modelId);
           refreshAllStatus();
