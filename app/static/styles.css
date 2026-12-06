@@ -2161,16 +2161,7 @@ details.adv-group:not([open]) .adv-toggle-hint::before { content: "展开"; }
   background: var(--bg-surface-2);
 }
 
-/* ================= API 文档增强：架构说明与能力枚举卡 ================= */
-.api-arch-note {
-  padding: 13px 16px;
-  border-radius: var(--radius-md);
-  background: var(--accent-soft-2);
-  color: var(--accent-on-soft);
-  font-size: 13.5px;
-  line-height: 1.6;
-}
-
+/* ================= API 文档增强：能力枚举卡 ================= */
 .cap-body {
   padding: 18px;
   display: flex;

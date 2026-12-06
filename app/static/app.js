@@ -1771,7 +1771,6 @@
     $("wsContentTypeHint").textContent = spec.contentTypeHint;
     $("wsRespModeHint").textContent = spec.respModeHint;
     $("wsRepoHint").textContent = spec.repo;
-    $("wsArchNote").textContent = spec.archNote || "";
     updateWorkspaceStatusBadge(modelId);
 
     $("wsSettingsCol").classList.toggle("collapsed", !appState.settingsOpen);
