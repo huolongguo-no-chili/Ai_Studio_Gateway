@@ -29,6 +29,7 @@ class MiniMaxH3Service:
 
     def __init__(self) -> None:
         self._comfy_proc: Optional[subprocess.Popen[Any]] = None
+        self._models_warmed: bool = False
         vram_manager.register_model(
             model_id="minimax_h3",
             loader=self.preload,
@@ -110,8 +111,120 @@ class MiniMaxH3Service:
                     except OSError as exc:
                         logger.warning("创建 ComfyUI 软链接失败 %s: %s", link_path, exc)
 
-    def preload(self) -> None:
-        """预热启动 ComfyUI 引擎并校验模型落盘与软链接。"""
+    def _warmup_models_in_comfy(self) -> None:
+        """向本地 ComfyUI 提交极小 256x256·5帧·1步 热身工作流，真正将 21GB 主权重与编码器加载进显存/内存。"""
+        wf: Dict[str, Any] = {
+            "1": {
+                "class_type": "UNETLoader",
+                "inputs": {
+                    "unet_name": settings.minimax_unet_file,
+                    "weight_dtype": "default",
+                },
+            },
+            "2": {
+                "class_type": "LoraLoaderModelOnly",
+                "inputs": {
+                    "model": ["1", 0],
+                    "lora_name": settings.minimax_turbo_lora_file,
+                    "strength_model": 1.0,
+                },
+            },
+            "3": {
+                "class_type": "CLIPLoader",
+                "inputs": {
+                    "clip_name": settings.minimax_clip_file,
+                    "type": "minimax",
+                    "device": "default",
+                },
+            },
+            "4": {
+                "class_type": "VAELoader",
+                "inputs": {"vae_name": settings.minimax_video_vae_file},
+            },
+            "6": {
+                "class_type": "MiniMaxH3ImageToVideo",
+                "inputs": {
+                    "clip": ["3", 0],
+                    "vae": ["4", 0],
+                    "prompt": "warmup",
+                    "width": 256,
+                    "height": 256,
+                    "length": 5,
+                },
+            },
+            "7": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+            "8": {
+                "class_type": "BasicScheduler",
+                "inputs": {"model": ["2", 0], "scheduler": "simple", "steps": 1, "denoise": 1.0},
+            },
+            "9": {
+                "class_type": "BasicGuider",
+                "inputs": {"model": ["2", 0], "conditioning": ["6", 0]},
+            },
+            "10": {"class_type": "RandomNoise", "inputs": {"noise_seed": 0}},
+            "11": {
+                "class_type": "SamplerCustomAdvanced",
+                "inputs": {
+                    "noise": ["10", 0],
+                    "guider": ["9", 0],
+                    "sampler": ["7", 0],
+                    "sigmas": ["8", 0],
+                    "latent_image": ["6", 1],
+                },
+            },
+            "12": {
+                "class_type": "VAEDecode",
+                "inputs": {"samples": ["11", 0], "vae": ["4", 0]},
+            },
+            "13": {"class_type": "PreviewImage", "inputs": {"images": ["12", 0]}},
+        }
+
+        resp = requests.post(f"{settings.comfy_url}/prompt", json={"prompt": wf}, timeout=30)
+        if resp.status_code != 200:
+            raise GatewayError(
+                code="comfy_warmup_failed",
+                message=f"MiniMax-H3 预热加载提交失败: {resp.text[:400]}",
+                status_code=500,
+            )
+        prompt_id = resp.json()["prompt_id"]
+        deadline = time.monotonic() + 600
+        while True:
+            if time.monotonic() > deadline:
+                raise GatewayError(
+                    code="comfy_warmup_timeout",
+                    message="MiniMax-H3 权重预热加载超时（>600s）",
+                    status_code=504,
+                )
+            if self._comfy_proc is not None and self._comfy_proc.poll() is not None:
+                self._comfy_proc = None
+                self._models_warmed = False
+                raise GatewayError(
+                    code="comfy_crashed",
+                    message="ComfyUI 进程在加载 MiniMax-H3 时异常退出，请查看 comfyui.log",
+                    status_code=500,
+                )
+            time.sleep(2)
+            try:
+                hist_resp = requests.get(f"{settings.comfy_url}/history/{prompt_id}", timeout=10)
+            except requests.RequestException:
+                continue
+            if hist_resp.status_code != 200:
+                continue
+            hist = hist_resp.json()
+            if prompt_id in hist:
+                status_info = hist[prompt_id].get("status", {})
+                if status_info.get("status_str") == "error":
+                    raise GatewayError(
+                        code="comfy_warmup_error",
+                        message=f"MiniMax-H3 加载权重失败: {status_info.get('messages')}",
+                        status_code=500,
+                    )
+                self._models_warmed = True
+                logger.info("MiniMax-H3 权重已真实加载至 ComfyUI 显存/内存缓存")
+                return
+
+    def ensure_ready_only(self) -> None:
+        """仅确保云盘权重、软链接与无头 ComfyUI 引擎就绪（供 generate 直接提交正式工作流前调用）。"""
         disk = settings.check_model_disk_status("minimax_h3")
         if not disk["disk_ready"]:
             raise GatewayError(
@@ -123,8 +236,15 @@ class MiniMaxH3Service:
         self._ensure_model_symlinks()
         self.ensure_comfy_running()
 
+    def preload(self) -> None:
+        """预热启动 ComfyUI 并真正将 MiniMax-H3 权重加载入 GPU 显存。"""
+        self.ensure_ready_only()
+        if not self._models_warmed:
+            self._warmup_models_in_comfy()
+
     def unload(self) -> None:
         """通知 ComfyUI 释放全部已加载 GPU 模型与显存缓存（保留 ComfyUI 引擎进程待命）。"""
+        self._models_warmed = False
         if not self._is_comfy_alive():
             return
         try:
@@ -137,10 +257,21 @@ class MiniMaxH3Service:
             logger.warning("调用 ComfyUI /free 失败: %s", exc)
 
     def load_to_ram(self) -> None:
-        """确保 ComfyUI 引擎在后台常驻且释放 GPU 显存（仅保留内存与进程热态）。"""
-        self.preload()
-        self.unload()
-        logger.info("MiniMax-H3 ComfyUI 引擎已入驻系统内存待命（0 显存占用）")
+        """将 MiniMax-H3 权重预热读入 ComfyUI 后仅卸载 GPU 显存，把模型保留在系统内存 (RAM) 缓存中。"""
+        self.ensure_ready_only()
+        if not self._models_warmed:
+            self._warmup_models_in_comfy()
+        if self._is_comfy_alive():
+            try:
+                # unload_models=True + free_memory=False：仅撤出 GPU 显存，保留节点/CPU 内存缓存
+                requests.post(
+                    f"{settings.comfy_url}/free",
+                    json={"unload_models": True, "free_memory": False},
+                    timeout=15,
+                )
+            except requests.RequestException as exc:
+                logger.warning("ComfyUI 撤回系统内存失败: %s", exc)
+        logger.info("MiniMax-H3 已转入系统内存缓存，GPU 显存已清空")
 
     def unload_ram(self) -> None:
         """释放 ComfyUI 显存并终止无头 ComfyUI 进程，100% 归还系统内存 (RAM)。"""
@@ -296,7 +427,8 @@ class MiniMaxH3Service:
             steps = req.resolved_steps()
             seed = req.seed if req.seed is not None else int(time.time() * 1000) % (2**48)
 
-            with vram_manager.acquire("minimax_h3", auto_load=True):
+            with vram_manager.acquire("minimax_h3", auto_load=False):
+                self.ensure_ready_only()
                 h3_node_inputs = self._get_node_inputs("MiniMaxH3ImageToVideo")
                 cv_node_inputs = self._get_node_inputs("CreateVideo")
                 sv_node_inputs = self._get_node_inputs("SaveVideo")
@@ -487,6 +619,7 @@ class MiniMaxH3Service:
                         break
 
                 src_video = self._resolve_output_video(hist_entry, task_id)
+                self._models_warmed = True
                 if not src_video:
                     raise GatewayError(
                         code="video_output_missing",
