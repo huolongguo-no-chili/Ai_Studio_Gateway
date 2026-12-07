@@ -366,11 +366,13 @@ class MiniMaxH3Service:
         except requests.RequestException as exc:
             logger.warning("向 ComfyUI 发送 /interrupt 失败: %s", exc)
 
-    def ensure_ready_only(self) -> None:
+    def ensure_ready_only(self, update_stage: bool = True) -> None:
         """仅确保本地 SSD 权重、软链接与无头 ComfyUI 引擎就绪。"""
         self._ensure_model_symlinks()
-        vram_manager.set_stage("启动无头 ComfyUI 引擎", progress_pct=20.0)
-        self.ensure_comfy_running()
+        if not self._is_comfy_alive():
+            if update_stage:
+                vram_manager.set_stage("启动无头 ComfyUI 引擎", progress_pct=20.0)
+            self.ensure_comfy_running()
 
     def preload(self) -> None:
         """从系统内存将 MiniMax-H3 激活迁入 GPU 显存（须先完成入驻内存）。"""
@@ -604,9 +606,10 @@ class MiniMaxH3Service:
             )
 
             with vram_manager.acquire("minimax_h3", auto_load=False, task_id=task_id):
+                task_manager.check_cancelled(task_id)
                 task_manager.add_event(task_id, "引擎就绪", "已获得 GPU 调度权，检查模型缓存软链接与本地 ComfyUI 服务")
-                self.ensure_ready_only()
-                vram_manager.set_stage("视频生成推理中")
+                self.ensure_ready_only(update_stage=False)
+                vram_manager.set_stage(f"视频生成推理中 ({width}×{height} · {steps} 步)", progress_pct=None)
                 h3_node_inputs = self._get_node_inputs("MiniMaxH3ImageToVideo")
                 cv_node_inputs = self._get_node_inputs("CreateVideo")
                 sv_node_inputs = self._get_node_inputs("SaveVideo")

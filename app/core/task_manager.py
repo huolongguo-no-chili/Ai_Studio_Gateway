@@ -80,6 +80,7 @@ def _capture_resource_snapshot() -> Dict[str, Any]:
             "ram_used_gb": ram.get("ram_used_gb", 0.0),
             "ram_total_gb": ram.get("ram_total_gb", 0.0),
             "resident_model": vram_manager.resident_model,
+            "vram_models": vram_manager.vram_models,
             "ram_models": vram_manager.ram_models,
         }
     except Exception:
@@ -456,6 +457,7 @@ class TaskManager:
             with self._lock:
                 rec = self._tasks.get(task_id)
                 if rec is not None:
+                    rec.cancel_hook = None
                     rec.status = "succeeded"
                     rec.finished_at = time.time()
                     rec.result = result
@@ -488,6 +490,7 @@ class TaskManager:
             with self._lock:
                 rec = self._tasks.get(task_id)
                 if rec is not None:
+                    rec.cancel_hook = None
                     rec.status = "failed"
                     rec.finished_at = time.time()
                     if after_snap:
@@ -508,6 +511,7 @@ class TaskManager:
             with self._lock:
                 rec = self._tasks.get(task_id)
                 if rec is not None:
+                    rec.cancel_hook = None
                     rec.status = "failed"
                     rec.finished_at = time.time()
                     if after_snap:

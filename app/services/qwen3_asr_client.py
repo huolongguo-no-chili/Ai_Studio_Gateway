@@ -331,7 +331,7 @@ class Qwen3IsolatedClient:
             {
                 "cmd": "preload_asr",
                 "asr_dir": asr_dir,
-                "aligner_dir": str(settings.qwen3_aligner_dir),
+                "aligner_dir": "",
                 "with_timestamps": False,
             }
         )
@@ -350,7 +350,7 @@ class Qwen3IsolatedClient:
             {
                 "cmd": "preload_asr_ram",
                 "asr_dir": asr_dir,
-                "aligner_dir": str(settings.qwen3_aligner_dir),
+                "aligner_dir": "",
                 "with_timestamps": False,
             }
         )
@@ -431,7 +431,7 @@ class Qwen3IsolatedClient:
             with vram_manager.acquire("qwen3_asr", auto_load=False, task_id=task_id):
                 task_manager.check_cancelled(task_id)
                 asr_dir = self._resolve_asr_dir()
-                aligner_dir = self._resolve_aligner_dir() if need_timestamps else str(settings.qwen3_aligner_dir)
+                aligner_dir = self._resolve_aligner_dir() if need_timestamps else ""
                 vram_manager.set_stage("语音识别推理中", progress_pct=50.0)
                 task_manager.add_event(
                     task_id,

@@ -718,6 +718,18 @@
       `;
     }
 
+    if (sync && sync.status === "failed") {
+      const reason = sync.error || sync.message || "未知错误，请检查后端日志";
+      return `
+        <div class="stage-progress-box error" title="${esc(reason)}">
+          <div class="stage-progress-head">
+            <span class="stage-progress-label">拉取磁盘失败：${esc(reason)}</span>
+            <span class="stage-progress-meta">可重试</span>
+          </div>
+        </div>
+      `;
+    }
+
     const op = appState.resourceOp;
     const opRunning = Boolean(op && op.status === "running");
     if (opRunning && op.model === id) {
@@ -771,6 +783,18 @@
     const cachedGb = Number((meta && meta.local_cached_gb) || 0);
     const sync = (appState.diskOps && appState.diskOps[id]) || (meta && meta.disk_sync) || null;
     const isSyncing = Boolean(sync && sync.status === "running");
+
+    if (sync && sync.status === "failed") {
+      const reason = sync.error || sync.message || "未知错误，请检查后端日志";
+      return `
+        <div class="stage-progress-box error" title="${esc(reason)}">
+          <div class="stage-progress-head">
+            <span class="stage-progress-label">拉取磁盘失败：${esc(reason)}</span>
+            <span class="stage-progress-meta">可重试</span>
+          </div>
+        </div>
+      `;
+    }
 
     const op = appState.resourceOp;
     const opRunning = Boolean(op && op.status === "running");
@@ -2107,6 +2131,22 @@
       ctrlEl.innerHTML = buildModelResourceControlsHtml(modelId, meta || {});
       bindResourceControlEvents(ctrlEl);
     }
+    const bannerEl = $("wsProgressBanner");
+    if (bannerEl) {
+      const sync = (appState.diskOps && appState.diskOps[modelId]) || (meta && meta.disk_sync) || null;
+      const op = appState.resourceOp;
+      const showInBanner =
+        (sync && (sync.status === "running" || sync.status === "failed")) ||
+        Boolean(op && op.status === "running" && op.model === modelId);
+      const html = showInBanner ? renderModelProgressBarHtml(modelId, meta || {}) : "";
+      if (html) {
+        bannerEl.innerHTML = html;
+        bannerEl.classList.remove("hidden");
+      } else {
+        bannerEl.innerHTML = "";
+        bannerEl.classList.add("hidden");
+      }
+    }
   }
 
   function renderModelWorkspace(modelId) {
@@ -2843,6 +2883,18 @@
 
   function computeLiveStageInfo(modelId, runObj, task) {
     const h = appState.health || {};
+    if (sync && sync.status === "failed") {
+      const reason = sync.error || sync.message || "未知错误，请检查后端日志";
+      return `
+        <div class="stage-progress-box error" title="${esc(reason)}">
+          <div class="stage-progress-head">
+            <span class="stage-progress-label">拉取磁盘失败：${esc(reason)}</span>
+            <span class="stage-progress-meta">可重试</span>
+          </div>
+        </div>
+      `;
+    }
+
     const op = appState.resourceOp;
     if (h.busy && h.active_model === modelId) {
       return {
@@ -3759,8 +3811,13 @@
       } else {
         ramVal = `${b} / ${tot} GB`;
       }
-      const resAfter = (snapAfter && snapAfter.resident_model) || snapBefore.resident_model;
-      ramSub = `总计 ${tot} GB${resAfter && MODELS[resAfter] ? ` · 显存驻留 ${MODELS[resAfter].railName}` : ""}`;
+      const vramAfter = (snapAfter && Array.isArray(snapAfter.vram_models) && snapAfter.vram_models.length)
+        ? snapAfter.vram_models
+        : (snapBefore && Array.isArray(snapBefore.vram_models) && snapBefore.vram_models.length
+          ? snapBefore.vram_models
+          : ((snapAfter && snapAfter.resident_model) ? [snapAfter.resident_model] : (snapBefore.resident_model ? [snapBefore.resident_model] : [])));
+      const vramAfterText = vramAfter.map((mid) => (MODELS[mid] ? MODELS[mid].railName : mid)).join("、");
+      ramSub = `总计 ${tot} GB${vramAfterText ? ` · 显存驻留 ${vramAfterText}` : ""}`;
     }
 
     const waitSec = task.started_at && task.created_at
