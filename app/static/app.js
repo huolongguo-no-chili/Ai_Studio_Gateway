@@ -609,12 +609,12 @@
       $("topStatusLabel").innerHTML = `<span class="status-resident-tag">${esc(op.message || "处理中")} (${sec}s)</span>`;
     } else {
       const ramChunk = rTotal > 0
-        ? ` <span class="status-sep">·</span> 内存 <span class="mono">${rUsed.toFixed(1)}/${rTotal.toFixed(0)}G</span>`
+        ? ` <span class="status-sep">·</span> 内存 <span class="tabular">${rUsed.toFixed(1)}/${rTotal.toFixed(0)}G</span>`
         : "";
 
       if (h.cuda_available && vTotal > 0) {
         const gpuShort = (h.gpu_name || "GPU").replace(/^NVIDIA\s+/i, "");
-        $("topStatusLabel").innerHTML = `${esc(gpuShort)} <span class="status-sep">·</span> 显存 <span class="mono">${vUsed.toFixed(1)}/${vTotal.toFixed(0)}G</span>${ramChunk}${resName ? ` <span class="status-sep">·</span> <span class="status-resident-tag">${esc(resName)}</span>` : ""}`;
+        $("topStatusLabel").innerHTML = `${esc(gpuShort)} <span class="status-sep">·</span> 显存 <span class="tabular">${vUsed.toFixed(1)}/${vTotal.toFixed(0)}G</span>${ramChunk}${resName ? ` <span class="status-sep">·</span> <span class="status-resident-tag">${esc(resName)}</span>` : ""}`;
       } else {
         $("topStatusLabel").innerHTML = `本地模式${ramChunk}${resName ? ` <span class="status-sep">·</span> <span class="status-resident-tag">${esc(resName)}</span>` : ""}`;
       }
@@ -772,9 +772,11 @@
       const vramHint = meta.vram_hint_gb ? `显存 ~${meta.vram_hint_gb}G` : "";
       const ramHint = meta.ram_hint_gb ? `内存 ~${meta.ram_hint_gb}G` : "";
       const hintLine = [vramHint, ramHint].filter(Boolean).join(" · ");
-      const statusText = (inVram || inRam) && devDetail && devDetail !== "unloaded"
-        ? `权重已就绪 · ${devDetail}`
-        : (meta.disk_ready ? "权重已就绪" : "待挂载权重");
+      const statusHtml = (inVram || inRam) && devDetail && devDetail !== "unloaded"
+        ? `<span class="model-meta-status ready" title="真实物理位置: ${esc(devDetail)}"><span>权重已就绪</span><span class="model-meta-dev">· ${esc(devDetail)}</span></span>`
+        : (meta.disk_ready
+          ? `<span class="model-meta-status ready">权重已就绪</span>`
+          : `<span class="model-meta-status unready">待挂载权重</span>`);
 
       return `
         <div class="model-card">
@@ -795,8 +797,8 @@
           </div>
           <div class="model-card-foot">
             <div class="model-card-meta-row">
-              <span class="mono">${esc(hintLine)}</span>
-              <span class="mono">${esc(statusText)}</span>
+              <span class="model-meta-spec">${esc(hintLine)}</span>
+              ${statusHtml}
             </div>
             <div class="model-card-actions">
               <div class="res-ctrl-group">${buildModelResourceControlsHtml(id, meta)}</div>
@@ -1111,7 +1113,7 @@
               <span class="field-val" id="h3FramePreview">${esc(effSec)}s · ${effFrames} 帧</span>
             </div>
             <div class="chip-group">
-              ${durPresets.map((sec) => `<button type="button" class="chip-btn mono ${f.lengthMode === "duration" && Number(f.duration_sec) === sec ? "active" : ""}" data-action="h3-dur-preset" data-val="${sec}">${sec} 秒</button>`).join("")}
+              ${durPresets.map((sec) => `<button type="button" class="chip-btn tabular ${f.lengthMode === "duration" && Number(f.duration_sec) === sec ? "active" : ""}" data-action="h3-dur-preset" data-val="${sec}">${sec} 秒</button>`).join("")}
             </div>
             <div class="field-hint">自动按 ${fpsVal} fps 对齐至 17k+5 网格。</div>
           </div>
@@ -1248,7 +1250,7 @@
           <div class="field">
             <span class="field-label">生成张数</span>
             <div class="chip-group">
-              ${[1, 2, 3, 4].map((n) => `<button type="button" class="chip-btn mono ${f.num_images === n ? "active" : ""}" data-chip-bind="num_images:${n}" data-chip-type="int">${n} 张</button>`).join("")}
+              ${[1, 2, 3, 4].map((n) => `<button type="button" class="chip-btn tabular ${f.num_images === n ? "active" : ""}" data-chip-bind="num_images:${n}" data-chip-type="int">${n} 张</button>`).join("")}
             </div>
           </div>
 
@@ -1304,8 +1306,8 @@
     if (modelId === "hy_mt3") {
       const glossaryHtml = f.glossary.map((item, idx) => `
         <div class="kv-row">
-          <input class="input mono" placeholder="原术语" value="${esc(item.k)}" data-gloss-k="${idx}" />
-          <input class="input mono" placeholder="指定译法" value="${esc(item.v)}" data-gloss-v="${idx}" />
+          <input class="input" placeholder="原术语" value="${esc(item.k)}" data-gloss-k="${idx}" />
+          <input class="input" placeholder="指定译法" value="${esc(item.v)}" data-gloss-v="${idx}" />
           <button type="button" class="icon-btn danger" data-gloss-del="${idx}">×</button>
         </div>
       `).join("");
@@ -1692,7 +1694,7 @@
             }
             <div class="translate-pane-foot">
               <div class="row-inline">
-                <span class="field-hint mono" id="mtCharStat">${esc(statLabel)}</span>
+                <span class="field-hint tabular" id="mtCharStat">${esc(statLabel)}</span>
                 ${spec.starters.map(([lbl], idx) => `<button type="button" class="chip-btn" data-mt-starter="${idx}">${esc(lbl)}</button>`).join("")}
               </div>
               <button type="button" class="btn primary" id="btnRunModel">${esc(spec.actionLabel)}</button>
@@ -2838,7 +2840,7 @@
       renderTasksTable();
       syncTaskListAutoRefresh();
     } catch (err) {
-      $("tasksTableBody").innerHTML = `<tr><td colspan="7" class="mono">${esc(err.message)}</td></tr>`;
+      $("tasksTableBody").innerHTML = `<tr><td colspan="7">${esc(err.message)}</td></tr>`;
     }
   }
 
@@ -2865,9 +2867,9 @@
           <td><button type="button" class="task-id-link" data-open-detail="${esc(t.task_id)}" title="点击查看任务详情">${esc(t.task_id)}</button></td>
           <td>${modelCell}</td>
           <td><span class="badge ${st.cls}">${esc(st.label)}</span></td>
-          <td class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(summary)}">${esc(summary || "--")}</td>
-          <td class="mono">${t.elapsed_sec != null ? `${t.elapsed_sec}s` : "--"}</td>
-          <td class="mono">${fmtTime(t.created_at)}</td>
+          <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-secondary)" title="${esc(summary)}">${esc(summary || "--")}</td>
+          <td class="tabular">${t.elapsed_sec != null ? `${t.elapsed_sec}s` : "--"}</td>
+          <td class="tabular">${fmtTime(t.created_at)}</td>
           <td>
             <div class="row-inline">
               <button type="button" class="btn sm tonal" data-open-detail="${esc(t.task_id)}">详情</button>
@@ -3221,17 +3223,17 @@
         </div>
         <div class="modal-kpi-card">
           <div class="modal-kpi-label">执行耗时</div>
-          <div class="modal-kpi-val mono">${task.elapsed_sec != null ? `${task.elapsed_sec} s` : "--"}</div>
+          <div class="modal-kpi-val tabular">${task.elapsed_sec != null ? `${task.elapsed_sec} s` : "--"}</div>
           <div class="modal-kpi-sub">${waitSec !== null ? `排队 ${waitSec}s · ` : ""}起 ${fmtTime(task.started_at)}</div>
         </div>
         <div class="modal-kpi-card">
           <div class="modal-kpi-label">显存变化 (VRAM)</div>
-          <div class="modal-kpi-val mono">${esc(vramVal)}</div>
+          <div class="modal-kpi-val tabular">${esc(vramVal)}</div>
           <div class="modal-kpi-sub" title="${esc(vramSub)}">${esc(vramSub)}</div>
         </div>
         <div class="modal-kpi-card">
           <div class="modal-kpi-label">内存变化 (RAM)</div>
-          <div class="modal-kpi-val mono">${esc(ramVal)}</div>
+          <div class="modal-kpi-val tabular">${esc(ramVal)}</div>
           <div class="modal-kpi-sub" title="${esc(ramSub)}">${esc(ramSub)}</div>
         </div>
       </div>
