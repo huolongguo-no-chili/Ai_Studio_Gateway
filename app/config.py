@@ -33,34 +33,20 @@ class Settings:
     def __init__(self) -> None:
         self.app_root: Path = Path(__file__).resolve().parent.parent
         self.static_dir: Path = Path(__file__).resolve().parent / "static"
-        self.drive_dir: Path = Path(
-            os.environ.get("AI_STUDIO_DRIVE_DIR", "/content/drive/MyDrive/AI_Studio")
-        )
+        self.drive_dir: Path = Path(os.environ.get("AI_STUDIO_DRIVE_DIR", "/content/drive/MyDrive/AI_Studio"))
         self.models_dir: Path = self.drive_dir / "models"
-        self.output_dir: Path = Path(
-            os.environ.get("AI_STUDIO_OUTPUT_DIR", str(self.drive_dir / "outputs"))
-        )
-        self.tmp_dir: Path = Path(
-            os.environ.get("AI_STUDIO_TMP_DIR", "/tmp/ai_studio_gateway_tmp")
-        )
+        self.output_dir: Path = Path(os.environ.get("AI_STUDIO_OUTPUT_DIR", str(self.drive_dir / "outputs")))
+        self.tmp_dir: Path = Path(os.environ.get("AI_STUDIO_TMP_DIR", "/tmp/ai_studio_gateway_tmp"))
         self.comfy_dir: Path = Path(os.environ.get("COMFY_DIR", "/content/ComfyUI"))
         self.comfy_url: str = os.environ.get("COMFY_URL", "http://127.0.0.1:8188").rstrip("/")
-        self.comfy_log_path: Path = Path(
-            os.environ.get("COMFY_LOG_PATH", "/content/comfyui.log")
-        )
+        self.comfy_log_path: Path = Path(os.environ.get("COMFY_LOG_PATH", "/content/comfyui.log"))
         self.asr_python: str = os.environ.get("ASR_PYTHON", "/content/asr_venv/bin/python")
-        self.asr_daemon_script: Path = (
-            Path(__file__).resolve().parent / "workers" / "asr_daemon.py"
-        )
-        self.api_key: str = os.environ.get("API_KEY", "sk-studio-8888")
+        self.asr_daemon_script: Path = Path(__file__).resolve().parent / "workers" / "asr_daemon.py"
+        self.api_key: str = os.environ.get("API_KEY", "").strip()
         self.max_upload_mb: int = int(os.environ.get("MAX_UPLOAD_MB", "512"))
         self.max_tasks_history: int = int(os.environ.get("MAX_TASKS_HISTORY", "200"))
-        self.request_download_timeout: int = int(
-            os.environ.get("DOWNLOAD_TIMEOUT_SEC", "120")
-        )
-        self.minimax_timeout_sec: int = int(
-            os.environ.get("MINIMAX_TIMEOUT_SEC", "1800")
-        )
+        self.request_download_timeout: int = int(os.environ.get("DOWNLOAD_TIMEOUT_SEC", "120"))
+        self.minimax_timeout_sec: int = int(os.environ.get("MINIMAX_TIMEOUT_SEC", "1800"))
 
         # 精确模型目录契约（严禁更改真实落盘路径）
         self.minimax_h3_dir: Path = self.models_dir / "minimax_h3"
@@ -75,9 +61,7 @@ class Settings:
         self.minimax_clip_file: str = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
         self.minimax_video_vae_file: str = "minimax_h3_video_vae_fp16.safetensors"
         self.minimax_audio_vae_file: str = "minimax_h3_audio_vae_fp32.safetensors"
-        self.minimax_turbo_lora_file: str = (
-            "minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors"
-        )
+        self.minimax_turbo_lora_file: str = "minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors"
 
         # BS-RoFormer 精确文件名契约
         self.bs_roformer_ckpt: str = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
@@ -177,12 +161,7 @@ class Settings:
         self._disk_cache_ttl: float = 60.0
 
     def ensure_runtime_dirs(self) -> None:
-        """创建运行时所需的输出和临时目录；在无权访问云盘的本地开发机上自动回退。"""
-        try:
-            self.output_dir.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            self.output_dir = Path("/tmp/ai_studio_gateway_outputs")
-            self.output_dir.mkdir(parents=True, exist_ok=True)
+        """Only SSD staging is required to start the gateway."""
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
 
     def invalidate_disk_cache(self) -> None:

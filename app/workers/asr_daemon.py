@@ -12,20 +12,34 @@ import gc
 import json
 import platform
 import sys
-import traceback
+import threading
+import math
+import unicodedata
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from app.core.residency import inspect_components, materialize_cpu_weights
 from typing import Any, Dict, List, Optional
 
 
 # 将普通 print 与第三方库输出全部重定向到 stderr，确保协议管道零污染
 PROTO_OUT = sys.stdout
-sys.stdout = sys.stderr
+if __name__ == "__main__":
+    sys.stdout = sys.stderr
 
 import torch  # noqa: E402
 
 
-def _send(payload: Dict[str, Any]) -> None:
-    PROTO_OUT.write(json.dumps(payload, ensure_ascii=False) + "\n")
-    PROTO_OUT.flush()
+_output_lock = threading.Lock()
+
+
+def _send(payload):
+    with _output_lock:
+        PROTO_OUT.write(json.dumps(payload, ensure_ascii=True) + chr(10))
+        PROTO_OUT.flush()
 
 
 def _free_cuda() -> None:
@@ -43,28 +57,6 @@ def _free_cuda() -> None:
             ctypes.CDLL("libc.so.6").malloc_trim(0)
         except Exception:
             pass
-
-
-def _move_wrapper_device(wrapper: Any, target_dev: str) -> bool:
-    """尝试原地迁移 Qwen3ASRModel / Qwen3ForcedAligner 内部 torch 模型设备。"""
-    moved = False
-    for attr in ("model", "forced_aligner"):
-        sub = getattr(wrapper, attr, None)
-        if sub is None:
-            continue
-        inner = getattr(sub, "model", sub)
-        if hasattr(inner, "to"):
-            try:
-                inner.to(target_dev)
-                moved = True
-            except Exception:
-                return False
-    if hasattr(wrapper, "device"):
-        try:
-            wrapper.device = torch.device(target_dev)
-        except Exception:
-            pass
-    return moved
 
 
 def _normalize_timestamps(raw: Any) -> List[Dict[str, Any]]:
@@ -111,6 +103,36 @@ def _normalize_timestamps(raw: Any) -> List[Dict[str, Any]]:
     return out
 
 
+def _source_words(text, items):
+    """Reattach the original spelling and punctuation to native forced-alignment units."""
+
+    def lexical(char):
+        return "".join(c for c in unicodedata.normalize("NFKD", char).casefold() if c.isalnum())
+
+    indexed = [(unit, i) for i, char in enumerate(text) for unit in lexical(char)]
+    comparable = "".join(unit for unit, _ in indexed)
+    starts = []
+    cursor = 0
+    previous_end = 0.0
+    for item in items:
+        token = "".join(lexical(c) for c in item["text"])
+        if not token or not comparable.startswith(token, cursor):
+            raise ValueError("对齐词与输入原文不一致，无法生成可信时间轴")
+        st, et = item["start_time"], item["end_time"]
+        if not math.isfinite(st) or not math.isfinite(et) or st < previous_end or et < st:
+            raise ValueError("引擎返回的时间轴倒序或越界")
+        previous_end = et
+        starts.append(indexed[cursor][1])
+        cursor += len(token)
+    if cursor != len(indexed):
+        raise ValueError("对齐结果未覆盖所给原文")
+    for index, item in enumerate(items):
+        start = starts[index] if index else 0
+        end = starts[index + 1] if index + 1 < len(starts) else len(text)
+        item["text"] = text[start:end].strip()
+    return items
+
+
 def _apply_granularity(items: List[Dict[str, Any]], granularity: str) -> List[Dict[str, Any]]:
     """当请求字级（char）粒度且原生单元为多字符词时，按字符比例细分时间轴。"""
     if granularity != "char":
@@ -141,121 +163,55 @@ def _apply_granularity(items: List[Dict[str, Any]], granularity: str) -> List[Di
 class DaemonState:
     def __init__(self) -> None:
         self.asr_model: Any = None
-        self.asr_config: Optional[Dict[str, Any]] = None
         self.asr_device: Optional[str] = None
         self.aligner_model: Any = None
-        self.aligner_dir: Optional[str] = None
         self.aligner_device: Optional[str] = None
 
     def unload_asr(self) -> None:
         if self.asr_model is not None:
             self.asr_model = None
-            self.asr_config = None
             self.asr_device = None
             _free_cuda()
 
     def unload_aligner(self) -> None:
         if self.aligner_model is not None:
             self.aligner_model = None
-            self.aligner_dir = None
             self.aligner_device = None
             _free_cuda()
 
     def unload_all(self) -> None:
         self.asr_model = None
-        self.asr_config = None
         self.asr_device = None
         self.aligner_model = None
-        self.aligner_dir = None
         self.aligner_device = None
         _free_cuda()
 
-    def ensure_asr(
-        self,
-        asr_dir: str,
-        aligner_dir: str,
-        with_timestamps: bool,
-        max_new_tokens: int,
-        max_inference_batch_size: int,
-        target_device: Optional[str] = None,
-    ) -> Any:
-        desired_dev = target_device or ("cuda:0" if torch.cuda.is_available() else "cpu")
-        # 多模型共存：绝不自动卸载同守护进程中的 Aligner 模型
+    def probe(self, target):
+        wrapper = getattr(self, target + "_model")
+        return inspect_components({target: wrapper.model} if wrapper is not None else {})
 
-        desired = {
-            "asr_dir": asr_dir,
-            "aligner_dir": aligner_dir if with_timestamps else None,
-            "with_timestamps": bool(with_timestamps),
-            "max_new_tokens": int(max_new_tokens),
-            "max_inference_batch_size": int(max_inference_batch_size),
-        }
+    def preload(self, target, folder, device, allow_cold):
+        wrapper = getattr(self, target + "_model")
+        if wrapper is None:
+            if device != "cpu" or not allow_cold:
+                raise ValueError("请先从 SSD 手动入驻内存")
+            from qwen_asr import Qwen3ASRModel, Qwen3ForcedAligner
 
-        if self.asr_model is not None and self.asr_config is not None:
-            same_dir = self.asr_config["asr_dir"] == desired["asr_dir"]
-            aligner_ok = (not desired["with_timestamps"]) or bool(
-                self.asr_config["with_timestamps"]
-            )
-            tokens_ok = (
-                self.asr_config["max_new_tokens"] == desired["max_new_tokens"]
-                and self.asr_config["max_inference_batch_size"]
-                == desired["max_inference_batch_size"]
-            )
-            if same_dir and aligner_ok and tokens_ok:
-                if self.asr_device == desired_dev:
-                    return self.asr_model
-                if _move_wrapper_device(self.asr_model, desired_dev):
-                    self.asr_device = desired_dev
-                    if desired_dev == "cpu":
-                        _free_cuda()
-                    return self.asr_model
+            factory = Qwen3ASRModel if target == "asr" else Qwen3ForcedAligner
+            dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+            wrapper = factory.from_pretrained(folder, dtype=dtype, device_map="cpu", local_files_only=True)
+            materialize_cpu_weights({target: wrapper.model})
+            setattr(self, target + "_model", wrapper)
+        else:
+            wrapper.model.to(device)
+            wrapper.device = torch.device(device)
+        setattr(self, target + "_device", device)
+        return {"device": device}
 
-        self.unload_asr()
-        from qwen_asr import Qwen3ASRModel
-
-        dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
-        kwargs: Dict[str, Any] = {
-            "dtype": dtype,
-            "device_map": desired_dev,
-            "max_new_tokens": int(max_new_tokens),
-            "max_inference_batch_size": int(max_inference_batch_size),
-        }
-        if with_timestamps:
-            kwargs["forced_aligner"] = aligner_dir
-            kwargs["forced_aligner_kwargs"] = {
-                "dtype": dtype,
-                "device_map": desired_dev,
-            }
-        self.asr_model = Qwen3ASRModel.from_pretrained(asr_dir, **kwargs)
-        self.asr_config = desired
-        self.asr_device = desired_dev
-        return self.asr_model
-
-    def ensure_aligner(
-        self, aligner_dir: str, target_device: Optional[str] = None
-    ) -> Any:
-        desired_dev = target_device or ("cuda:0" if torch.cuda.is_available() else "cpu")
-        # 多模型共存：绝不自动卸载同守护进程中的 ASR 模型
-        if self.aligner_model is not None and self.aligner_dir == aligner_dir:
-            if self.aligner_device == desired_dev:
-                return self.aligner_model
-            if _move_wrapper_device(self.aligner_model, desired_dev):
-                self.aligner_device = desired_dev
-                if desired_dev == "cpu":
-                    _free_cuda()
-                return self.aligner_model
-
-        self.unload_aligner()
-        from qwen_asr import Qwen3ForcedAligner
-
-        dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
-        self.aligner_model = Qwen3ForcedAligner.from_pretrained(
-            aligner_dir,
-            dtype=dtype,
-            device_map=desired_dev,
-        )
-        self.aligner_dir = aligner_dir
-        self.aligner_device = desired_dev
-        return self.aligner_model
+    def require(self, target):
+        if not self.probe(target)["in_vram"]:
+            raise ValueError(f"{target} 尚未完整驻留 GPU")
+        return getattr(self, target + "_model")
 
 
 def _resolve_asr_language(model: Any, requested: Optional[str]) -> Optional[str]:
@@ -280,138 +236,183 @@ def _resolve_asr_language(model: Any, requested: Optional[str]) -> Optional[str]
     return requested
 
 
-def main() -> None:
-    state = DaemonState()
-    _send({"ok": True, "event": "ready", "cuda": torch.cuda.is_available()})
+def _asr_windows(path):
+    from qwen_asr.inference.utils import (
+        SAMPLE_RATE,
+        normalize_audios,
+        split_audio_into_chunks,
+        merge_languages,
+    )
 
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-            cmd = req.get("cmd")
+    waveform = normalize_audios(path)[0]
+    chunks = split_audio_into_chunks(wav=waveform, sr=SAMPLE_RATE, max_chunk_sec=30)
+    return (
+        [(samples, offset, len(samples) / SAMPLE_RATE) for samples, offset in chunks],
+        SAMPLE_RATE,
+        merge_languages,
+    )
 
-            if cmd == "ping":
-                _send({"ok": True, "data": {"alive": True}})
 
-            elif cmd == "unload":
-                target = req.get("target")
-                if target == "asr":
-                    state.unload_asr()
-                elif target == "aligner":
-                    state.unload_aligner()
-                else:
-                    state.unload_all()
-                _send({"ok": True, "data": {"unloaded": target or "all"}})
+def execute(state, req, cancel):
+    cmd = req["cmd"]
+    target = "aligner" if "aligner" in cmd else "asr"
+    if cmd.startswith("preload_"):
+        return state.preload(
+            target,
+            req[target + "_dir"],
+            "cpu" if cmd.endswith("_ram") else "cuda:0",
+            req.get("allow_cold") is True,
+        )
+    if cmd == "unload":
+        getattr(state, "unload_" + req["target"])()
+        return {"unloaded": req["target"]}
+    if cmd not in ("transcribe", "align"):
+        raise ValueError("未知命令")
+    rid = req["request_id"]
+    last = 0
+    calls = 0
 
-            elif cmd == "preload_asr":
-                state.ensure_asr(
-                    asr_dir=req["asr_dir"],
-                    aligner_dir=req["aligner_dir"],
-                    with_timestamps=bool(req.get("with_timestamps", False)),
-                    max_new_tokens=int(req.get("max_new_tokens", 1024)),
-                    max_inference_batch_size=int(req.get("max_inference_batch_size", 32)),
-                    target_device=req.get("target_device"),
-                )
-                _send({"ok": True, "data": {"loaded": "qwen3_asr", "device": state.asr_device}})
+    def checkpoint(*args):
+        nonlocal last, calls
+        if cancel.is_set():
+            raise InterruptedError("推理已在引擎检查点中止")
+        calls += 1
+        if time.monotonic() - last > 0.5:
+            _send(dict(request_id=rid, event="progress", stage=f"音频模型前向计算 · 检查点 {calls}"))
+            last = time.monotonic()
 
-            elif cmd == "preload_asr_ram":
-                state.ensure_asr(
-                    asr_dir=req["asr_dir"],
-                    aligner_dir=req["aligner_dir"],
-                    with_timestamps=bool(req.get("with_timestamps", False)),
-                    max_new_tokens=int(req.get("max_new_tokens", 1024)),
-                    max_inference_batch_size=int(req.get("max_inference_batch_size", 32)),
-                    target_device="cpu",
-                )
-                _send({"ok": True, "data": {"loaded_ram": "qwen3_asr", "device": "cpu"}})
-
-            elif cmd == "preload_aligner":
-                state.ensure_aligner(req["aligner_dir"], target_device=req.get("target_device"))
-                _send({"ok": True, "data": {"loaded": "qwen3_aligner", "device": state.aligner_device}})
-
-            elif cmd == "preload_aligner_ram":
-                state.ensure_aligner(req["aligner_dir"], target_device="cpu")
-                _send({"ok": True, "data": {"loaded_ram": "qwen3_aligner", "device": "cpu"}})
-
-            elif cmd == "transcribe":
-                with_ts = bool(req.get("with_timestamps", False))
-                model = state.ensure_asr(
-                    asr_dir=req["asr_dir"],
-                    aligner_dir=req["aligner_dir"],
-                    with_timestamps=with_ts,
-                    max_new_tokens=int(req.get("max_new_tokens", 1024)),
-                    max_inference_batch_size=int(req.get("max_inference_batch_size", 32)),
-                )
-                lang_param = _resolve_asr_language(model, req.get("language"))
-                transcribe_kwargs: Dict[str, Any] = {
-                    "audio": [req["audio_path"]],
-                    "language": lang_param,
-                    "return_time_stamps": with_ts,
-                }
-                ctx = (req.get("context") or "").strip()
-                if ctx:
-                    transcribe_kwargs["context"] = ctx
-                try:
-                    results = model.transcribe(**transcribe_kwargs)
-                except TypeError:
-                    transcribe_kwargs.pop("context", None)
-                    results = model.transcribe(**transcribe_kwargs)
-                r = results[0]
-                ts_items = _normalize_timestamps(getattr(r, "time_stamps", None)) if with_ts else []
-                _send(
-                    {
-                        "ok": True,
-                        "data": {
-                            "language": getattr(r, "language", None),
-                            "effective_language_hint": lang_param,
-                            "text": getattr(r, "text", "") or "",
-                            "timestamps": ts_items,
-                            "device": state.asr_device,
-                        },
-                    }
-                )
-
-            elif cmd == "align":
-                aligner = state.ensure_aligner(req["aligner_dir"])
-                results = aligner.align(
-                    audio=req["audio_path"],
-                    text=req["text"],
-                    language=req["language"],
-                )
-                first_res = results[0] if isinstance(results, (list, tuple)) and results else results
-                raw_items = _normalize_timestamps(first_res)
-                granularity = req.get("granularity", "word")
-                items = _apply_granularity(raw_items, granularity)
-                _send(
-                    {
-                        "ok": True,
-                        "data": {
-                            "language": req["language"],
-                            "granularity": granularity,
-                            "alignments": items,
-                            "device": state.aligner_device,
-                        },
-                    }
-                )
-
-            elif cmd == "shutdown":
-                state.unload_all()
-                _send({"ok": True, "data": {"shutdown": True}})
-                break
-
-            else:
-                _send({"ok": False, "error": f"未知命令: {cmd}"})
-
-        except Exception as exc:
-            _send(
-                {
-                    "ok": False,
-                    "error": str(exc),
-                    "traceback": traceback.format_exc()[-1500:],
-                }
+    def watch(stack, wrapper):
+        thinker = wrapper.model.thinker
+        modules = [thinker]
+        # Stop even on a long single alignment/prefill, at encoder/decoder layer boundaries.
+        modules.extend(
+            m
+            for m in thinker.modules()
+            if m is not thinker
+            and (
+                m.__class__.__name__.endswith("DecoderLayer") or m.__class__.__name__.endswith("EncoderLayer")
             )
+        )
+        for module in modules:
+            hook = module.register_forward_pre_hook(checkpoint)
+            stack.callback(hook.remove)
+
+    with ExitStack() as stack:
+        checkpoint()
+        if cmd == "align":
+            aligner = state.require("aligner")
+            watch(stack, aligner)
+            results = aligner.align(audio=req["audio_path"], text=req["text"], language=req["language"])
+            raw = results[0] if isinstance(results, (tuple, list)) else results
+            items = _apply_granularity(
+                _source_words(req["text"], _normalize_timestamps(raw)), req.get("granularity", "word")
+            )
+            checkpoint()
+            return dict(alignments=items, language=req["language"], device=state.aligner_device)
+        model = state.require("asr")
+        watch(stack, model)
+        timestamps = req.get("with_timestamps", False)
+        lang = _resolve_asr_language(model, req.get("language"))
+        aligner = state.require("aligner") if timestamps else None
+        if aligner:
+            watch(stack, aligner)
+            languages = aligner.get_supported_languages()
+            if lang and languages and lang.lower() not in {l.lower() for l in languages}:
+                raise ValueError("所选语言不支持强制时间对齐")
+        for key, value in (
+            ("max_new_tokens", req["max_new_tokens"]),
+            ("max_inference_batch_size", req["max_inference_batch_size"]),
+            ("forced_aligner", aligner),
+        ):
+            stack.callback(setattr, model, key, getattr(model, key))
+            setattr(model, key, value)
+        windows, sample_rate, merge_languages = _asr_windows(req["audio_path"])
+        total = sum(length for _, _, length in windows)
+        completed = 0.0
+        texts, languages, alignment = [], [], []
+        group_size = max(1, req["max_inference_batch_size"])
+        for start in range(0, len(windows), group_size):
+            checkpoint()
+            group = windows[start : start + group_size]
+            rows = model.transcribe(
+                audio=[(samples, sample_rate) for samples, _, _ in group],
+                language=lang,
+                context=req.get("context", ""),
+                return_time_stamps=timestamps,
+            )
+            if len(rows) != len(group):
+                raise RuntimeError("识别窗口与输出数量不符")
+            for row, (_, offset, length) in zip(rows, group):
+                texts.append(row.text)
+                languages.append(row.language)
+                if timestamps:
+                    for item in _normalize_timestamps(row.time_stamps):
+                        alignment.append(
+                            {
+                                **item,
+                                "start_time": round(offset + item["start_time"], 3),
+                                "end_time": round(offset + item["end_time"], 3),
+                            }
+                        )
+                completed += length
+            checkpoint()
+            _send(
+                dict(
+                    request_id=rid,
+                    event="progress",
+                    stage=f"识别音频 {completed:.1f}/{total:.1f} 秒",
+                    progress_pct=100 * completed / total if total else None,
+                )
+            )
+        return dict(
+            language=merge_languages(languages),
+            effective_language_hint=lang,
+            text="".join(texts),
+            device=state.asr_device,
+            timestamps=alignment,
+        )
+
+
+def main():
+    state = DaemonState()
+    active = {}
+    lock = threading.Lock()
+
+    def run(req, event):
+        rid = req["request_id"]
+        try:
+            data = execute(state, req, event)
+            _send(dict(ok=True, request_id=rid, data=data))
+        except Exception as exc:
+            _send(dict(ok=False, request_id=rid, error=str(exc), cancelled=event.is_set()))
+        finally:
+            with lock:
+                active.pop(rid, None)
+
+    _send(dict(ok=True, event="ready", protocol=2))
+    with ThreadPoolExecutor(max_workers=1) as compute:
+        for line in sys.stdin:
+            req = json.loads(line)
+            rid = req.get("request_id")
+            if req["cmd"] == "cancel":
+                with lock:
+                    if rid in active:
+                        active[rid].set()
+            elif req["cmd"] == "probe":
+                try:
+                    _send(dict(ok=True, request_id=rid, data=state.probe(req["target"])))
+                except Exception as exc:
+                    _send(dict(ok=False, request_id=rid, error=str(exc)))
+            elif req["cmd"] == "shutdown":
+                break
+            else:
+                event = threading.Event()
+                with lock:
+                    active[rid] = event
+                compute.submit(run, req, event)
+        with lock:
+            for event in active.values():
+                event.set()
 
 
 if __name__ == "__main__":

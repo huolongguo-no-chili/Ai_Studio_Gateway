@@ -49,7 +49,7 @@ $script:RepoRoot = Split-Path -Parent $script:ScriptDir
 
 $script:ColabSession = if ($env:COLAB_SESSION) { $env:COLAB_SESSION } else { "gateway" }
 $script:ColabGpu = if ($env:COLAB_GPU) { $env:COLAB_GPU } else { "L4" }
-$script:ApiKey = if ($env:API_KEY) { $env:API_KEY } else { "sk-studio-8888" }
+$script:ApiKey = if ($env:API_KEY) { $env:API_KEY } else { "" }
 $script:RemoteDir = if ($env:REMOTE_DIR) { $env:REMOTE_DIR } else { "/content/gateway" }
 $script:RemotePort = if ($env:REMOTE_PORT) { $env:REMOTE_PORT } else { "8000" }
 
@@ -208,7 +208,7 @@ AI Studio Gateway — Google Colab CLI 远程运维脚本 (Windows PowerShell)
 当前默认参数（可通过环境变量覆盖）：
   COLAB_SESSION = $($script:ColabSession)
   COLAB_GPU     = $($script:ColabGpu)
-  API_KEY       = (已配置，默认 sk-studio-8888)
+  API_KEY       = (可显式设置至少 32 字符的随机密钥，默认在实例私有文件中生成)
   REPO_URL      = $($script:EffectiveRepoUrl)
 
 常用子命令：
@@ -402,14 +402,13 @@ repo_url = os.environ["REPO_URL"]
 remote_dir = Path(os.environ["REMOTE_DIR"])
 
 def run(cmd, cwd=None):
-    print(f"\n>>> {' '.join(cmd)}", flush=True)
+    print(f"运行 {cmd[0]}", flush=True)
     subprocess.run(cmd, cwd=cwd, check=True)
 
 if (remote_dir / ".git").exists():
     run(["git", "fetch", "origin"], cwd=str(remote_dir))
-    run(["git", "reset", "--hard", "origin/main"], cwd=str(remote_dir))
+    run(["git", "merge", "--ff-only", "origin/main"], cwd=str(remote_dir))
 else:
-    run(["rm", "-rf", str(remote_dir)])
     run(["git", "clone", repo_url, str(remote_dir)])
 
 run(["bash", str(remote_dir / "scripts" / "setup_colab.sh")])
@@ -426,155 +425,42 @@ function Invoke-Deploy {
 
     $pyCode = @'
 import os
-import re
 import subprocess
 import sys
-import time
 from pathlib import Path
-import requests
 
-repo_url = os.environ["REPO_URL"]
-remote_dir = Path(os.environ["REMOTE_DIR"])
-port = os.environ["REMOTE_PORT"]
-api_key = os.environ["API_KEY"]
-do_pull = os.environ.get("DO_PULL", "1") == "1"
-
-drive_models = Path("/content/drive/MyDrive/AI_Studio/models")
-if not drive_models.exists():
-    print("[警告] 未检测到 /content/drive/MyDrive/AI_Studio/models，如尚未挂载云盘请在本地终端运行：", flush=True)
-    print("       .\\scripts\\colab_remote.ps1 drivemount  (或 macOS: ./scripts/colab_remote.sh drivemount)", flush=True)
-
-if do_pull:
-    if (remote_dir / ".git").exists():
-        subprocess.run(["git", "fetch", "origin"], cwd=str(remote_dir), check=True)
-        subprocess.run(["git", "reset", "--hard", "origin/main"], cwd=str(remote_dir), check=True)
+root=Path(os.environ["REMOTE_DIR"])
+if os.environ.get("DO_PULL","1")=="1":
+    if (root/".git").is_dir():
+        subprocess.run(["git","fetch","origin"],cwd=root,check=True)
+        subprocess.run(["git","merge","--ff-only","origin/main"],cwd=root,check=True)
     else:
-        subprocess.run(["rm", "-rf", str(remote_dir)], check=True)
-        subprocess.run(["git", "clone", repo_url, str(remote_dir)], check=True)
-    head = subprocess.check_output(["git", "log", "-1", "--oneline"], cwd=str(remote_dir), text=True).strip()
-    print(f"[代码版本] {head}", flush=True)
-
-# 停止旧网关、旧隧道及可能遗留的隔离守护/ComfyUI 孤儿进程（SIGTERM 优雅停止，超时自动补 SIGKILL 彻底防幽灵显存）
-def _stop_patterns(patterns, grace_sec=2.5):
-    for pat in patterns:
-        subprocess.run(["pkill", "-TERM", "-f", pat], check=False)
-    deadline = time.monotonic() + grace_sec
-    while time.monotonic() < deadline:
-        alive = [
-            pat for pat in patterns
-            if subprocess.run(["pgrep", "-f", pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
-        ]
-        if not alive:
-            return
-        time.sleep(0.25)
-    for pat in patterns:
-        if subprocess.run(["pgrep", "-f", pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-            print(f"[清理] 进程未在 {grace_sec}s 内退出，执行 SIGKILL 强杀：{pat}", flush=True)
-            subprocess.run(["pkill", "-KILL", "-f", pat], check=False)
-    time.sleep(0.8)
-
-_stop_patterns([
-    "uvicorn app.main:app",
-    "/content/cloudflared",
-    "app/workers/asr_daemon.py",
-    "main.py --listen 127.0.0.1 --port 8188",
-])
-
-# 脱离当前内核会话静默拉起 uvicorn（使用当前 sys.executable 确保依赖一致，exec 退出后持续常驻）
-env = os.environ.copy()
-env["API_KEY"] = api_key
-api_log_path = Path("/content/api_server.log")
-with open(api_log_path, "wb") as api_log:
-    api_proc = subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port)],
-        cwd=str(remote_dir),
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=api_log,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-        close_fds=True,
-    )
-
-healthy = False
-for _ in range(30):
-    try:
-        r = requests.get(f"http://127.0.0.1:{port}/api/v1/system/health", timeout=1.5)
-        if r.status_code == 200:
-            healthy = True
-            break
-    except Exception:
-        pass
-    time.sleep(1)
-
-if not healthy:
-    print("[错误] 网关启动未通过健康检查，最近日志：", flush=True)
-    print(api_log_path.read_text(encoding="utf-8", errors="ignore")[-2000:], flush=True)
-    raise SystemExit(1)
-
-print(f"[OK] Uvicorn 网关已就绪 (PID={api_proc.pid}, port={port})", flush=True)
-
-cf_bin = Path("/content/cloudflared")
-cf_log_path = Path("/content/cloudflared.log")
-pub_url = None
-if cf_bin.exists() and cf_bin.stat().st_size > 0:
-    with open(cf_log_path, "wb") as cf_log:
-        subprocess.Popen(
-            [str(cf_bin), "tunnel", "--url", f"http://127.0.0.1:{port}"],
-            stdin=subprocess.DEVNULL,
-            stdout=cf_log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            close_fds=True,
-        )
-    for _ in range(30):
-        time.sleep(1)
-        if cf_log_path.exists():
-            m = re.search(
-                r"https://[a-zA-Z0-9-]+\.trycloudflare\.com",
-                cf_log_path.read_text(encoding="utf-8", errors="ignore"),
-            )
-            if m:
-                pub_url = m.group(0)
-                break
-else:
-    print("[提示] 未检测到 /content/cloudflared，请先运行 setup 或使用本地 SSH 隧道", flush=True)
-
-if pub_url:
-    print(f"Console : {pub_url}/?key={api_key}", flush=True)
-    print(f"API Base: {pub_url}", flush=True)
-    print(f"OpenAPI : {pub_url}/docs", flush=True)
-else:
-    print("[提示] 尚未从 cloudflared 日志解析到公网域名，可用 logs 命令查看详情。", flush=True)
+        subprocess.run(["git","clone",os.environ["REPO_URL"],str(root)],check=True)
+subprocess.run([sys.executable,str(root/"scripts/colab_runtime.py"),"deploy"],cwd=root,check=True)
 '@
-    Invoke-ColabExec -Code $pyCode -Timeout "0" -EnvPairs @(
+    $deployEnv = @(
         "REPO_URL=$($script:EffectiveRepoUrl)",
         "REMOTE_DIR=$($script:RemoteDir)",
         "REMOTE_PORT=$($script:RemotePort)",
         "API_KEY=$($script:ApiKey)",
         "DO_PULL=$DoPull"
     )
+    foreach ($name in @("AI_STUDIO_DRIVE_FOLDER_IDS", "AI_STUDIO_RCLONE_REMOTES", "AI_STUDIO_SOURCE_MANIFESTS")) {
+        $value = [Environment]::GetEnvironmentVariable($name)
+        if ($value) { $deployEnv += "$name=$value" }
+    }
+    Invoke-ColabExec -Code $pyCode -Timeout "0" -EnvPairs $deployEnv
 }
 
 function Invoke-Health {
     $pyCode = @'
-import json
-import os
-import requests
-
-port = os.environ["REMOTE_PORT"]
-h = requests.get(f"http://127.0.0.1:{port}/api/v1/system/health?refresh=true", timeout=5).json()
-m = requests.get(f"http://127.0.0.1:{port}/api/v1/system/models", timeout=10).json()
-print("=== Health ===")
-print(json.dumps(h, ensure_ascii=False, indent=2))
-print("\n=== Models ===")
-for item in m.get("models", []):
-    state = "VRAM" if item.get("in_vram") else ("RAM" if item.get("in_ram") else "UNLOADED")
-    disk = "READY" if item.get("disk_ready") else "MISSING"
-    print(f"- {item['id']:14s} | disk={disk:7s} | state={state:8s} | device={item.get('device_detail')}")
+import os, subprocess, sys
+from pathlib import Path
+root=Path(os.environ["REMOTE_DIR"])
+subprocess.run([sys.executable,str(root/"scripts/colab_runtime.py"),"health"],cwd=root,check=True)
 '@
     Invoke-ColabExec -Code $pyCode -Timeout "30" -EnvPairs @(
-        "REMOTE_PORT=$($script:RemotePort)"
+        "REMOTE_PORT=$($script:RemotePort)", "REMOTE_DIR=$($script:RemoteDir)", "API_KEY=$($script:ApiKey)"
     )
 }
 

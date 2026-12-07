@@ -148,11 +148,15 @@
     opPollTimer: null,
     taskListPollTimer: null,
     statusInFlight: false,
+    statusRequest: 0,
+    modelsObservedAt: 0,
     modalTaskId: null,
     modalPollTimer: null,
     modalTaskData: null,
     forms: defaultFormState(),
     runs: {},
+    pendingSubmissions: {},
+    runsById: new Map(),
   };
 
   const $ = (id) => document.getElementById(id);
@@ -467,21 +471,8 @@
 
   /* ================= 鉴权初始化 ================= */
   function initAuth() {
-    const params = new URLSearchParams(window.location.search);
-    const urlKey = params.get("key");
-    if (urlKey) {
-      appState.apiKey = urlKey.trim();
-      try { localStorage.setItem(STORAGE_KEY, appState.apiKey); } catch {}
-      if (window.history && window.history.replaceState) {
-        window.history.replaceState({}, document.title, window.location.pathname + window.location.hash);
-      }
-    } else {
-      try {
-        appState.apiKey = localStorage.getItem(STORAGE_KEY) || "sk-studio-8888";
-      } catch {
-        appState.apiKey = "sk-studio-8888";
-      }
-    }
+    try { appState.apiKey = sessionStorage.getItem(STORAGE_KEY) || ""; } catch {}
+    try { localStorage.removeItem(STORAGE_KEY); } catch {}
     $("apiKeyInput").value = appState.apiKey;
   }
 
@@ -529,6 +520,7 @@
     else if (MODELS[route]) {
       if (forceWorkspaceTab) setOutputTab("result");
       renderModelWorkspace(route);
+      restoreActiveTasks();
     }
   }
 
@@ -536,26 +528,34 @@
   async function refreshAllStatus(showToast = false, forceDiskRefresh = false) {
     if (appState.statusInFlight && !showToast) return;
     appState.statusInFlight = true;
+    const requestId = ++appState.statusRequest;
     const t0 = performance.now();
     const qs = forceDiskRefresh ? "?refresh=true" : "";
     try {
-      const [hRes, mRes] = await Promise.all([
-        fetch(`${appState.origin}/api/v1/system/health${qs}`),
-        fetch(`${appState.origin}/api/v1/system/models${qs}`),
+      const [hr,mr] = await Promise.allSettled([
+        fetch(`${appState.origin}/api/v1/system/health${qs}`, {headers: authHeaders()}),
+        fetch(`${appState.origin}/api/v1/system/models${qs}`, {headers: authHeaders()}),
       ]);
-      if (!hRes.ok) throw new Error(`HTTP ${hRes.status}`);
-      const health = await hRes.json();
+      const hRes=hr.value, mRes=mr.value;
+      const [health, data] = await Promise.all([hRes?.ok ? hRes.json() : appState.health, mRes?.ok ? mRes.json() : null]);
+      if (requestId !== appState.statusRequest) return;
+      if (data) {
+        appState.modelsObservedAt = Date.now();
+        appState.modelsMeta=Object.fromEntries((data.models || []).map(item=>[item.id,item]));
+        renderSidebarModels();
+        if (MODELS[appState.route]) updateWorkspaceStatusBadge(appState.route);
+      }
+      if (!health) throw new Error(hRes?.status===401?"请填写管理密钥":"健康探针暂不可达");
+      if (health.boot_id && appState.health?.boot_id && health.boot_id!==appState.health.boot_id) {
+        appState.runsById.forEach(clearRunTimers);
+        appState.runsById.clear();
+        appState.runs={};
+        restoreActiveTasks();
+      }
       const latency = Math.round(performance.now() - t0);
       appState.health = health;
       appState.resourceOp = health.resource_op || null;
       appState.diskOps = health.disk_ops || {};
-
-      if (mRes.ok) {
-        const mData = await mRes.json();
-        const map = {};
-        (mData.models || []).forEach((item) => { map[item.id] = item; });
-        appState.modelsMeta = map;
-      }
 
       handleResourceOpTransition(appState.resourceOp, Boolean(health.busy), appState.diskOps);
       updateHeaderTelemetry(health);
@@ -564,13 +564,18 @@
       if (MODELS[appState.route]) {
         updateWorkspaceStatusBadge(appState.route);
       }
-      if (showToast) toast("节点状态已刷新", "ok");
+      if (!hRes?.ok || !mRes?.ok) {
+        const age = Math.max(0, Math.floor((Date.now() - appState.modelsObservedAt) / 1000));
+        $("topStatusLabel").textContent = !mRes?.ok && appState.modelsObservedAt ? "模型状态已过 " + age + " 秒" : "部分状态未更新";
+      }
+      else if (showToast) toast("节点状态已刷新", "ok");
     } catch (err) {
+      if (requestId !== appState.statusRequest) return;
       $("healthDot").className = "dot err";
       $("topStatusLabel").textContent = "节点离线";
       if (showToast) toast(`连接失败: ${err.message}`, "err");
     } finally {
-      appState.statusInFlight = false;
+      if (requestId === appState.statusRequest) appState.statusInFlight = false;
     }
   }
 
@@ -695,6 +700,7 @@
       const eta = fmtEta(sync.eta_sec);
       const leftText = [
         `拉取到磁盘 ${pct.toFixed(1)}%`,
+        sync.phase && sync.phase!=="传输" ? sync.phase : "",
         spd > 0 ? `${spd.toFixed(0)} MB/s` : "",
         eta ? `剩余 ${eta}` : "",
       ].filter(Boolean).join(" · ");
@@ -703,7 +709,7 @@
       const filesPart = sync.total_files > 0 ? ` · ${sync.done_files}/${sync.total_files}` : "";
       const rightText = Number(sync.total_gb || 0) > 0
         ? `${copied}/${total} GB${filesPart}`
-        : (sync.message || "扫描中...");
+        : (sync.message || "扫描中...") + (sync.scanned_bytes ? " · "+(sync.scanned_bytes/1048576).toFixed(0)+" MiB" : "");
       return `
         <div class="stage-progress-box">
           <div class="stage-progress-head">
@@ -769,6 +775,16 @@
   }
 
   /* 通用：生成单模型的「本地磁盘 → 系统内存 → GPU 显存」四级门槛手动控制按钮组 */
+  function residencyWarning(meta) {
+    const evidence = meta.evidence;
+    if (!evidence || evidence.evidence_status === "verified") return "";
+    const elapsed = Math.max(0, Math.floor(Date.now() / 1000 - evidence.last_verified_at));
+    const age = evidence.last_verified_at ? "上次确认 " + elapsed + " 秒前" : "尚无有效位置记录";
+    const info = [age, evidence.reason, JSON.stringify(evidence.components || {})].filter(Boolean).join(" · ");
+    const label = evidence.evidence_status === "mixed" ? "部分权重已迁移" : "位置待确认";
+    return '<span class="badge warn" title="' + esc(info) + '">' + label + '</span>';
+  }
+
   function buildModelResourceControlsHtml(id, meta) {
     const inVram = Boolean(meta && (meta.in_vram || meta.resident));
     const inRam = Boolean(meta && meta.in_ram) && !inVram;
@@ -776,9 +792,7 @@
       ? Boolean(meta.drive_ready)
       : Boolean(meta && meta.disk_ready);
     const needsDiskSync = Boolean(meta && meta.needs_disk_sync);
-    const localDiskReady = meta && meta.local_disk_ready !== undefined
-      ? Boolean(meta.local_disk_ready)
-      : Boolean(meta && meta.disk_ready);
+    const localDiskReady = meta?.local_disk_ready === true;
     const cachedGb = Number((meta && meta.local_cached_gb) || 0);
     const sync = (appState.diskOps && appState.diskOps[id]) || (meta && meta.disk_sync) || null;
     const isSyncing = Boolean(sync && sync.status === "running");
@@ -810,14 +824,14 @@
       if (isSyncing) {
         const pct = Math.round(Number(sync.progress_pct || 0));
         diskBtn = `<button type="button" class="res-btn disk-syncing" data-cancel-disk-sync="${id}" title="点击取消拉取（已落盘文件保留，下次可续传）">取消拉取 ${pct}%</button>`;
-      } else if (!localDiskReady || syncFailed) {
-        if (driveReady) {
-          const label = syncFailed ? "重试拉取" : (cachedGb > 0 ? "继续拉取" : "拉取到磁盘");
+      } else if (!localDiskReady || syncFailed || meta?.update_available) {
+        if (driveReady || syncFailed || meta?.drive_checked === false) {
+          const label = meta?.update_available ? "更新本地快照" : syncFailed ? "重试拉取" : (cachedGb > 0 ? "继续拉取" : "拉取到磁盘");
           const blocked = inRam || inVram || (opRunning && op.model === id);
           const tip = blocked ? "请先完成资源操作并卸载该模型" : "从 Google Drive 拉取至本地 SSD，复用已完成的文件";
           diskBtn = `<button type="button" class="res-btn" data-sync-disk="${id}" ${blocked ? "disabled" : ""} title="${esc(tip)}">${label}</button>`;
         } else {
-          diskBtn = `<button type="button" class="res-btn unready" data-sync-disk="${id}" title="未检测到 Google 云盘权重文件，点击查看缺失详情">云盘缺失</button>`;
+          diskBtn = `<button type="button" class="res-btn unready" data-sync-disk="${id}" title="重新检查云盘权重并拉取至本地 SSD">重新检查云盘</button>`;
         }
       }
       if (!isSyncing && (localDiskReady || syncFailed || cachedGb > 0)) {
@@ -862,7 +876,7 @@
       vramBtn = `<button type="button" class="res-btn busy-op" disabled title="${esc(busyTip)}">推理中...</button>`;
     } else if (inVram) {
       vramBtn = `<button type="button" class="res-btn active-vram" data-unload-vram="${id}" ${opLocked ? "disabled" : ""} title="${esc(busyTip || "从 GPU 显存安全退回至系统内存保留，立刻腾出显存")}">退回内存</button>`;
-    } else if (inRam) {
+    } else if (inRam && localDiskReady && !isSyncing) {
       vramBtn = `<button type="button" class="res-btn" data-preload-vram="${id}" ${opLocked ? "disabled" : ""} title="${esc(busyTip || "从系统内存极速迁入 GPU 显存（支持多模型共存，不自动卸载旧显存）")}">加载显存</button>`;
     } else {
       const tip = isSyncing
@@ -987,11 +1001,12 @@
       const inRam = Boolean(meta.in_ram) && !inVram;
       const driveReady = meta.drive_ready !== undefined ? Boolean(meta.drive_ready) : Boolean(meta.disk_ready);
       const needsDiskSync = Boolean(meta.needs_disk_sync);
-      const localDiskReady = meta.local_disk_ready !== undefined ? Boolean(meta.local_disk_ready) : Boolean(meta.disk_ready);
+      const localDiskReady = meta.local_disk_ready === true;
       const sync = (appState.diskOps && appState.diskOps[id]) || meta.disk_sync || null;
       const isSyncing = Boolean(sync && sync.status === "running");
       const devDetail = meta.device_detail || "";
       const badges = [];
+      badges.push(residencyWarning(meta));
       if (inVram) {
         const vb = formatVramBadgeLabel(devDetail);
         badges.push(`<span class="badge ok" title="${esc(vb.tip)}">${esc(vb.label)}</span>`);
@@ -1009,8 +1024,8 @@
       const sizeSuffix = Number(meta.total_size_gb || 0) > 0 ? ` (${Number(meta.total_size_gb).toFixed(1)}G)` : "";
 
       let statusHtml = "";
-      if (!driveReady) {
-        statusHtml = `<span class="model-meta-status unready">云盘待挂载</span>`;
+      if (!driveReady && !localDiskReady && !isSyncing) {
+        statusHtml = `<span class="model-meta-status unready">${meta.drive_checked === false ? "云盘待检查" : "云盘待挂载"}</span>`;
       } else if (isSyncing) {
         statusHtml = `<span class="model-meta-status syncing">拉取磁盘 ${Math.round(Number(sync.progress_pct || 0))}%</span>`;
       } else if (needsDiskSync && !localDiskReady) {
@@ -1064,20 +1079,7 @@
     bindResourceControlEvents(grid);
   }
 
-  function warnIfDriveUnready(modelId) {
-    const meta = appState.modelsMeta[modelId];
-    const driveReady = meta && (meta.drive_ready !== undefined ? meta.drive_ready : meta.disk_ready);
-    if (driveReady) return false;
-    const name = MODELS[modelId] ? MODELS[modelId].shortName : modelId;
-    const missing = meta && Array.isArray(meta.missing_files) && meta.missing_files.length
-      ? `（缺少：${meta.missing_files[0]}）`
-      : "（当前为本地预览环境或未挂载 Google 云盘）";
-    toast(`${name} 云盘权重未就绪${missing}`, "err");
-    return true;
-  }
-
   async function syncModelToDisk(modelId) {
-    if (warnIfDriveUnready(modelId)) return;
     const name = MODELS[modelId] ? MODELS[modelId].shortName : modelId;
     try {
       const resp = await fetch(`${appState.origin}/api/v1/system/disk/sync`, {
@@ -1106,7 +1108,7 @@
       const resp = await fetch(`${appState.origin}/api/v1/system/disk/cancel`, {
         method: "POST",
         headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ model: modelId }),
+        body: JSON.stringify({ model: modelId, op_id: appState.diskOps[modelId]?.op_id }),
       });
       if (!resp.ok) throw new Error(await parseErrorResponse(resp));
       const data = await resp.json();
@@ -1129,7 +1131,7 @@
       const resp = await fetch(`${appState.origin}/api/v1/system/disk/clear`, {
         method: "POST",
         headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ model: modelId }),
+        body: JSON.stringify({ model: modelId, op_id: appState.diskOps[modelId]?.op_id }),
       });
       if (!resp.ok) throw new Error(await parseErrorResponse(resp));
       const data = await resp.json();
@@ -1177,8 +1179,8 @@
   async function preloadModel(modelId) {
     const meta = appState.modelsMeta[modelId];
     const name = MODELS[modelId] ? MODELS[modelId].shortName : modelId;
-    if (!meta || !meta.in_ram) {
-      const localOk = meta && (meta.local_disk_ready !== undefined ? meta.local_disk_ready : meta.disk_ready);
+    if (!meta?.local_disk_ready || !meta.in_ram) {
+      const localOk = meta && (meta.local_disk_ready === true);
       toast(
         localOk
           ? `${name} 尚未入驻内存，默认不能直接加载到显存，请先点击「入驻内存」`
@@ -1197,7 +1199,7 @@
   async function preloadRamModel(modelId) {
     const meta = appState.modelsMeta[modelId];
     const name = MODELS[modelId] ? MODELS[modelId].shortName : modelId;
-    const localOk = meta && (meta.local_disk_ready !== undefined ? meta.local_disk_ready : meta.disk_ready);
+    const localOk = meta && (meta.local_disk_ready === true);
     if (!localOk) {
       toast(`${name} 尚未拉取到本地高速磁盘，请先点击「拉取到磁盘」`, "err");
       return;
@@ -2096,11 +2098,12 @@
         const inRam = Boolean(meta.in_ram) && !inVram;
         const driveReady = meta.drive_ready !== undefined ? Boolean(meta.drive_ready) : Boolean(meta.disk_ready);
         const needsDiskSync = Boolean(meta.needs_disk_sync);
-        const localDiskReady = meta.local_disk_ready !== undefined ? Boolean(meta.local_disk_ready) : Boolean(meta.disk_ready);
+        const localDiskReady = meta.local_disk_ready === true;
         const sync = (appState.diskOps && appState.diskOps[modelId]) || meta.disk_sync || null;
         const isSyncing = Boolean(sync && sync.status === "running");
         const devDetail = meta.device_detail || "";
         const list = [];
+        list.push(residencyWarning(meta));
         if (inVram) {
           const vb = formatVramBadgeLabel(devDetail);
           list.push(`<span class="badge ok" title="${esc(vb.tip)}">${esc(vb.label)}${devDetail && devDetail !== "unloaded" ? ` · ${esc(devDetail)}` : ""}</span>`);
@@ -2111,7 +2114,7 @@
           const spd = Number(sync.speed_mb_s || 0) > 0 ? ` · ${Number(sync.speed_mb_s).toFixed(0)} MB/s` : "";
           list.push(`<span class="badge warn">拉取磁盘 ${pct}%${esc(spd)}</span>`);
         } else if (!driveReady) {
-          list.push(`<span class="badge">云盘待挂载</span>`);
+          list.push(`<span class="badge">${meta.drive_checked === false ? "云盘待检查" : "云盘待挂载"}</span>`);
         } else if (needsDiskSync && !localDiskReady) {
           list.push(`<span class="badge warn">未拉取到本地磁盘</span>`);
         } else {
@@ -2703,7 +2706,7 @@
     $("wsCodeSnippet").textContent = generateSnippet({
       modelId,
       origin: appState.origin,
-      apiKey: appState.apiKey,
+      apiKey: '',
       lang: appState.codeLang,
       payload,
       files,
@@ -2773,8 +2776,15 @@
 
     // 方案 A（纯手动守门）：推理前强制检查模型已手动加载到 GPU 显存，绝不做隐式加载或自动卸载
     const meta = appState.modelsMeta[modelId];
-    if (meta && !meta.in_vram && !meta.resident) {
-      const localOk = meta.local_disk_ready !== undefined ? meta.local_disk_ready : meta.disk_ready;
+    if (!meta || !appState.modelsObservedAt || !meta.local_disk_ready || (meta.evidence && meta.evidence.evidence_status !== "verified")) {
+      toast(!meta?.local_disk_ready ? "请先拉取并校验本地 SSD 权重" : "模型位置待确认，请刷新节点状态", "err");
+      return;
+    }
+    if (modelId==="qwen3_asr" && (payload.with_timestamps || ["srt","vtt"].includes(payload.response_format)) && !appState.modelsMeta.qwen3_aligner?.in_vram) {
+      toast("时间戳及字幕需要先手动将 Aligner 加载至显存","err"); return;
+    }
+    if (!meta.in_vram && !meta.resident) {
+      const localOk = meta.local_disk_ready === true;
       if (meta.in_ram) {
         toast(`${spec.shortName} 当前在系统内存中，请先点击右上角「加载显存」后再执行`, "err");
       } else if (!localOk) {
@@ -2835,19 +2845,35 @@
         };
       }
 
+      const identity = JSON.stringify([payload, files.map(f => [f.field, f.filename])]);
+      let submission = appState.pendingSubmissions[modelId];
+      if (!submission || submission.identity !== identity || files.some((f, i) => f.file !== submission.files[i])) {
+        submission = {
+          identity,
+          files: files.map(f => f.file),
+          key: globalThis.crypto?.randomUUID?.() || (Date.now() + "-" + Math.random()),
+        };
+        appState.pendingSubmissions[modelId] = submission;
+      }
+      fetchOpts.headers["Idempotency-Key"] = submission.key;
       const resp = await fetch(`${appState.origin}${spec.endpoint}`, fetchOpts);
-      if (!resp.ok) throw new Error(await parseErrorResponse(resp));
+      if (!resp.ok) {
+        if (resp.status >= 400 && resp.status < 500 && resp.status !== 408) delete appState.pendingSubmissions[modelId];
+        throw new Error(await parseErrorResponse(resp));
+      }
 
       const ctype = (resp.headers.get("content-type") || "").toLowerCase();
       if (resp.status === 202) {
         const task = await resp.json();
         if (!task.task_id) throw new Error("服务端返回的任务缺少任务 ID");
+        delete appState.pendingSubmissions[modelId];
         updateRunFromTask(modelId, runObj, task);
         return;
       }
 
       if (ctype.includes("application/json")) runObj.data = await resp.json();
       else { runObj.rawText = await resp.text(); runObj.rawFormat = payload.response_format || "text"; }
+      delete appState.pendingSubmissions[modelId];
       clearRunTimers(runObj);
       runObj.status = "succeeded";
       syncRunButtonState(modelId);
@@ -2871,8 +2897,11 @@
 
   function computeLiveStageInfo(task) {
     if (!task) return { text: "正在提交请求，等待服务端响应...", pct: null };
+    if (task.phase === "cancelling") return { text:"正在停止，等待引擎确认", pct:null };
     if (task.status === "running" && task.progress?.stage) {
-      return { text: task.progress.stage, pct: task.progress.progress_pct ?? null };
+      const age = Math.floor((Number(task.heartbeat_at) - Number(task.progress.observed_at)) || 0);
+      const suffix = task.progress.observed_at && age >= 5 ? " · 距上次引擎进度 " + age + " 秒" : "";
+      return { text: task.progress.stage + suffix, pct: task.progress.progress_pct ?? null };
     }
     if (Array.isArray(task.timeline) && task.timeline.length) {
       const last = task.timeline[task.timeline.length - 1];
@@ -2926,6 +2955,13 @@
   }
 
   function updateRunFromTask(modelId, runObj, task) {
+    if ((task.seq ?? 0)<(runObj.seq ?? 0) || (runObj.terminal && ["queued","running"].includes(task.status))) return;
+    const existing=appState.runsById.get(task.task_id);
+    if (existing && existing!==runObj) clearRunTimers(existing);
+    runObj.seq=task.seq ?? 0;
+    runObj.model=modelId;
+    runObj.phase=task.phase;
+    appState.runsById.set(task.task_id,runObj);
     const firstReceipt = !runObj.taskId;
     runObj.taskId = task.task_id;
     runObj.status = task.status || "queued";
@@ -2935,7 +2971,7 @@
         startTaskPolling(modelId, runObj);
         refreshAllStatus();
       }
-      if (appState.route !== modelId) return;
+      if (appState.route !== modelId || appState.runs[modelId]!==runObj) return;
       if (firstReceipt || !$("btnCancelLiveTask")) {
         renderResultPanel(modelId);
       } else {
@@ -2947,6 +2983,11 @@
       return;
     }
 
+    runObj.terminal=true;
+    if (appState.runs[modelId]===runObj) {
+      const remaining=[...appState.runsById.values()].find(r=>r!==runObj && r.model===modelId && isRunActive(r));
+      if (remaining) appState.runs[modelId]=remaining;
+    }
     clearRunTimers(runObj);
     if (task.status === "succeeded") {
       runObj.data = task.result;
@@ -2963,6 +3004,19 @@
     refreshAllStatus();
   }
 
+  const taskReads=new Map();
+  function readTask(taskId) {
+    if (!taskReads.has(taskId)) {
+      const url=appState.origin+"/api/v1/tasks/"+encodeURIComponent(taskId);
+      const promise=fetch(url,{headers:authHeaders(),signal:AbortSignal.timeout(10000)}).then(async res=>{
+        if (!res.ok) throw new Error(await parseErrorResponse(res));
+        return res.json();
+      }).finally(()=>taskReads.delete(taskId));
+      taskReads.set(taskId,promise);
+    }
+    return taskReads.get(taskId);
+  }
+
   function startTaskPolling(modelId, runObj) {
     const taskId = runObj.taskId;
     let inFlight = false;
@@ -2970,19 +3024,14 @@
       if (inFlight) return;
       inFlight = true;
       try {
-        const r = await fetch(`${appState.origin}/api/v1/tasks/${encodeURIComponent(taskId)}`, {
-          headers: authHeaders(),
-          signal: globalThis.AbortSignal?.timeout?.(10000),
-        });
-        if (!r.ok) throw new Error(await parseErrorResponse(r));
-        const task = await r.json();
-        if (appState.runs[modelId] !== runObj || !isRunActive(runObj)) return;
+        const task=await readTask(taskId);
+        if (!isRunActive(runObj)) return;
         if (task.task_id !== taskId) throw new Error("服务端返回的任务 ID 不匹配");
         updateRunFromTask(modelId, runObj, task);
       } catch (err) {
-        if (appState.runs[modelId] !== runObj || !isRunActive(runObj)) return;
+        if (!isRunActive(runObj)) return;
         runObj.stageInfo = { text: `任务状态查询失败，正在重试：${err.message}`, pct: null };
-        if (appState.route === modelId) applyLiveStageToDom($("wsResultRoot"), runObj.stageInfo);
+        if (appState.route === modelId && appState.runs[modelId]===runObj) applyLiveStageToDom($("wsResultRoot"), runObj.stageInfo);
       } finally {
         inFlight = false;
       }
@@ -2990,7 +3039,56 @@
   }
 
   /* ================= 主舞台结果渲染（按三种模式精准局部更新） ================= */
+  function updateTaskSelector(modelId) {
+    const box=$("workspaceTaskChoice");
+    const runs=Array.from(appState.runsById.values()).filter(r=>r.model===modelId && isRunActive(r));
+    box.hidden=runs.length<2;
+    if (!box.hidden) {
+      const select=box.querySelector("select");
+      select.replaceChildren(...runs.map(r=>new Option(statusMeta(r.status).label+" · "+r.taskId.slice(0,10),r.taskId)));
+      select.value=appState.runs[modelId]?.taskId || "";
+      select.onchange=()=>{appState.runs[modelId]=appState.runsById.get(select.value); renderResultPanel(modelId);};
+    }
+  }
+
+  let restoring=false;
+  async function restoreActiveTasks() {
+    if (restoring) return;
+    restoring=true;
+    try {
+      const tasks=[];
+      let cursor=null;
+      do {
+        const qs=new URLSearchParams({active:"true",limit:"100"});
+        if (cursor) qs.set("cursor",cursor);
+        const res=await fetch(appState.origin+"/api/v1/tasks?"+qs,{headers:authHeaders(),signal:AbortSignal.timeout(10000)});
+        if (!res.ok) throw new Error(await parseErrorResponse(res));
+        const page=await res.json();
+        tasks.push(...(page.tasks || []));
+        cursor=page.next_cursor;
+      } while (cursor);
+      tasks.sort((a,b)=>(a.status==="running"?0:1)-(b.status==="running"?0:1) || a.created_at-b.created_at);
+      for (const t of tasks) {
+        if (!MODELS[t.model]) continue;
+        let run=appState.runsById.get(t.task_id);
+        if (!run) {
+          run={model:t.model,taskId:t.task_id,startedAt:t.created_at*1000,seq:t.seq || 0,status:t.status};
+          appState.runsById.set(t.task_id,run);
+          if (!isRunActive(appState.runs[t.model])) appState.runs[t.model]=run;
+          startTaskPolling(t.model,run);
+        }
+        updateRunFromTask(t.model,run,t);
+      }
+      if (MODELS[appState.route]) { updateTaskSelector(appState.route); syncRunButtonState(appState.route); }
+    } catch (err) {
+      $("workspaceTaskStatus").textContent="活动任务同步失败 · "+err.message;
+      return;
+    } finally { restoring=false; }
+    $("workspaceTaskStatus").textContent="";
+  }
+
   function renderResultPanel(modelId) {
+    updateTaskSelector(modelId);
     const spec = MODELS[modelId];
     const run = appState.runs[modelId];
 
@@ -3370,6 +3468,8 @@
       });
       if (!r.ok) throw new Error(await parseErrorResponse(r));
       const updated = await r.json();
+      const current=appState.runsById.get(taskId);
+      if (current) updateRunFromTask(updated.model || current.model,current,updated);
       const idx = appState.tasksList.findIndex((x) => x.task_id === taskId);
       if (idx >= 0) appState.tasksList[idx] = updated;
       if (appState.modalTaskId === taskId) {
@@ -3516,12 +3616,8 @@
   async function fetchAndRenderTaskModal(taskId, silent = false) {
     if (!taskId || appState.modalTaskId !== taskId) return;
     try {
-      const r = await fetch(`${appState.origin}/api/v1/tasks/${encodeURIComponent(taskId)}`, {
-        headers: authHeaders(),
-      });
-      if (!r.ok) throw new Error(await parseErrorResponse(r));
-      const task = await r.json();
-      if (appState.modalTaskId !== taskId) return;
+      const task=await readTask(taskId);
+      if (appState.modalTaskId !== taskId || (appState.modalTaskData?.task_id===taskId && (appState.modalTaskData.seq || 0)>(task.seq || 0))) return;
       appState.modalTaskData = task;
       const idx = appState.tasksList.findIndex((x) => x.task_id === taskId);
       if (idx >= 0) appState.tasksList[idx] = task;
@@ -3543,7 +3639,10 @@
         if (appState.route === "tasks") renderTasksTable();
       }
     } catch (err) {
-      stopTaskModalPolling();
+      if (appState.modalTaskId!==taskId) return;
+      if (!appState.modalPollTimer) appState.modalPollTimer=setInterval(()=>fetchAndRenderTaskModal(taskId,true),2000);
+      const pill=$("taskModalLivePill");
+      if (pill) { pill.classList.remove("hidden"); pill.textContent="连接中断，正在重试"; }
       if (!silent) {
         $("taskModalBody").innerHTML = `<div class="err-banner">加载任务详情失败：${esc(err.message)}</div>`;
       }
@@ -4018,8 +4117,15 @@
 
     $("apiKeyInput").addEventListener("input", (e) => {
       appState.apiKey = e.target.value.trim();
-      try { localStorage.setItem(STORAGE_KEY, appState.apiKey); } catch {}
+      try { sessionStorage.setItem(STORAGE_KEY, appState.apiKey); } catch {}
       if (MODELS[appState.route]) renderCodeSnippet(appState.route);
+    });
+
+    $("apiKeyInput").addEventListener("change",async()=>{
+      const path=appState.origin+"/api/v1/system/session";
+      const res=await fetch(path,{method:appState.apiKey?"POST":"DELETE",headers:authHeaders()}).catch(()=>null);
+      if (!res?.ok) { toast("控制台认证失败","err"); return; }
+      restoreActiveTasks(); refreshAllStatus();
     });
 
     $("btnToggleKey").addEventListener("click", () => {
@@ -4098,9 +4204,13 @@
   initAuth();
   renderSidebarModels();
   bindGlobalEvents();
-  refreshAllStatus(false, true);
+  restoreActiveTasks();
+  window.addEventListener("online",()=>{restoreActiveTasks();refreshAllStatus();});
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden){restoreActiveTasks();refreshAllStatus();}});
+  refreshAllStatus(false, false);
   setInterval(() => {
     if (document.hidden) return;
+    restoreActiveTasks();
     refreshAllStatus(false, false);
     if (appState.route === "tasks") refreshTasks();
   }, 15000);

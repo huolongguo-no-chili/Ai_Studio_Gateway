@@ -18,7 +18,7 @@ let browser;
 before(async () => { browser = await chromium.launch(); });
 after(async () => { await browser?.close(); });
 
-async function openConsole(t, handleApi, health = {}, models = {}) {
+async function openConsole(t, handleApi, health = {}, models = {}, activeTasks = () => []) {
   const page = await browser.newPage();
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
@@ -36,6 +36,7 @@ async function openConsole(t, handleApi, health = {}, models = {}) {
       }));
       return route.fulfill({ json: { models: items } });
     }
+    if (url.pathname === "/api/v1/tasks" && url.searchParams.get("active")==="true") return route.fulfill({json:{tasks:activeTasks(),next_cursor:null}});
     if (url.pathname.startsWith("/api/")) return handleApi(route, url.pathname);
     if (url.pathname === "/") return route.fulfill({ path: path.join(assets, "index.html") });
     if (url.pathname.startsWith("/assets/")) {
@@ -68,10 +69,12 @@ async function fillWorkspace(page, model) {
 for (const [model, endpoint] of Object.entries(endpoints)) {
   test(`${model}: one accepted submission from click plus shortcut, then a retryable failure`, async t => {
     let posts = 0;
+    const keys = [];
     const task = { task_id: "fixture", model, status: "queued", timeline: [] };
     const page = await openConsole(t, (route, pathname) => {
       if (pathname === endpoint && route.request().method() === "POST") {
         posts++;
+        keys.push(route.request().headers()["idempotency-key"]);
         if (posts === 1) return route.fulfill({ status: 409, json: { error: { code: "not_ready", message: "fixture conflict" } } });
         if (posts === 2) return route.abort("connectionreset");
         return route.fulfill({ status: 202, json: task });
@@ -99,6 +102,10 @@ for (const [model, endpoint] of Object.entries(endpoints)) {
     await page.locator("#btnRunModel").click();
     await page.locator("#btnCancelLiveTask").waitFor();
     assert.equal(posts, 4);
+    assert.ok(keys.every(Boolean));
+    assert.notEqual(keys[0], keys[1]);
+    assert.equal(keys[1], keys[2]);
+    assert.notEqual(keys[2], keys[3]);
   });
 }
 
@@ -189,4 +196,33 @@ test("failed disk sync shows one error and offers both retry and clear", async t
   await controls.locator("[data-clear-disk]").click();
   await page.waitForLoadState("networkidle");
   assert.deepEqual(actions, [["/api/v1/system/disk/sync", model], ["/api/v1/system/disk/clear", model]]);
+});
+
+test("reload restores both active tasks for one model and cancels only the selected task", async t => {
+  const mid="hy_mt3";
+  const now=Date.now()/1000;
+  const entries=[{model:mid,task_id:"running-one",status:"running",created_at:now-2,seq:1},
+                 {model:mid,task_id:"queued-two",status:"queued",created_at:now-1,seq:1}];
+  const stops=[];
+  const page=await openConsole(t,(route,pathname)=>{
+    const entry=entries.find(item=>pathname.includes("/"+item.task_id));
+    if (!entry) return route.fulfill({status:404});
+    if (pathname.endsWith("/cancel")) {
+      stops.push(entry.task_id);
+      entry.status="cancelled";
+      entry.seq++;
+    }
+    return route.fulfill({json:entry});
+  },{},{},()=>entries.filter(e=>e.status!=="cancelled"));
+  for (let i=0;i<2;i++) {
+    if (i) await page.reload();
+    await page.locator('[data-route="hy_mt3"]').click();
+    await page.getByLabel("选择工作台任务").waitFor();
+    assert.equal(await page.getByLabel("选择工作台任务").inputValue(),"running-one");
+  }
+  await page.getByLabel("选择工作台任务").selectOption("queued-two");
+  await page.locator("#btnCancelLiveTask").click();
+  await page.waitForFunction(()=>document.querySelector("#workspaceTaskChoice").hidden);
+  assert.deepEqual(stops,["queued-two"]);
+  assert.ok(await page.locator("#btnCancelLiveTask").isVisible());
 });

@@ -10,7 +10,8 @@ from fastapi.responses import PlainTextResponse
 
 from app.auth import build_base_url, verify_api_key
 from app.core.media import build_dual_openapi_extra, parse_dual_request
-from app.core.task_manager import task_manager
+from app.core.vram_manager import vram_manager
+from app.core.task_manager import task_manager, idempotency_key
 from app.errors import GatewayError
 from app.schemas.qwen3_asr import Qwen3ASRRequest
 from app.services.qwen3_asr_client import qwen3_asr_client
@@ -31,6 +32,8 @@ async def create_transcription(request: Request, response: Response) -> Any:
     调用隔离环境下的 Qwen/Qwen3-ASR-1.7B 执行 30 语言 + 22 方言语音识别，
     支持可选串联 ForcedAligner 时间轴及 json / text / srt / vtt 返回格式。
     """
+    if not task_manager.known_key(idempotency_key(request)):
+        await run_in_threadpool(vram_manager.require_ready, "qwen3_asr")
     req, single_files, _ = await parse_dual_request(
         request,
         Qwen3ASRRequest,
@@ -75,7 +78,8 @@ async def create_transcription(request: Request, response: Response) -> Any:
 
     response.status_code = status.HTTP_202_ACCEPTED
     base_url = build_base_url(request)
-    return task_manager.submit(
+    return await run_in_threadpool(
+        task_manager.submit,
         model="qwen3_asr",
         fn=lambda tid: qwen3_asr_client.transcribe(req, uploaded, task_id=tid),
         params_summary=summary,

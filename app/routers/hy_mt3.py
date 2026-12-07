@@ -16,9 +16,7 @@ router = APIRouter(prefix="/api/v1/hy-mt3", tags=["Tencent Hy-MT3-7B"])
 
 
 @router.post("/translations", dependencies=[Depends(verify_api_key)])
-async def translate_text(
-    req: HyMT3Request, request: Request, response: Response
-) -> Dict[str, Any]:
+async def translate_text(req: HyMT3Request, request: Request, response: Response) -> Dict[str, Any]:
     """
     使用 tencent/Hy-MT3-7B 执行单条或批量多语种高质量翻译。
     支持术语表锁定（glossary）、背景上下文（context）及完整采样超参。
@@ -51,7 +49,8 @@ async def translate_text(
 
     response.status_code = status.HTTP_202_ACCEPTED
     base_url = build_base_url(request)
-    return task_manager.submit(
+    return await run_in_threadpool(
+        task_manager.submit,
         model="hy_mt3",
         fn=lambda tid: hy_mt3_service.translate(req, task_id=tid),
         params_summary=summary,

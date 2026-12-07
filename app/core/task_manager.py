@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import contextvars
+import hashlib
+import json
 import logging
+import shutil
+import sqlite3
+from pathlib import Path
 import os
 import re
 import threading
@@ -17,6 +23,30 @@ from app.config import settings
 from app.errors import GatewayError
 
 logger = logging.getLogger("gateway.tasks")
+
+
+request_resources = contextvars.ContextVar("gateway_request_resources", default=None)
+
+
+def idempotency_key(request):
+    return request.headers.get("Idempotency-Key") or request.headers.get("X-Idempotency-Key")
+
+
+def register_upload(path):
+    bag = request_resources.get()
+    if bag is not None:
+        bag["uploads"].append(str(path))
+
+
+def discard_paths(paths):
+    remaining = []
+    for path in paths:
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            logger.warning("任务文件暂时无法清理 %s", path, exc_info=True)
+            remaining.append(str(path))
+    return remaining
 
 
 class TaskCancelledError(Exception):
@@ -48,14 +78,16 @@ def sanitize_request_details(obj: Any, _depth: int = 0) -> Any:
         if len(obj) > 512 and _RAW_B64_RE.match(obj[:512]):
             approx_kb = round(len(obj) * 3 / 4 / 1024, 1)
             return f"<base64 数据 · 约 {approx_kb} KB>"
+        if obj.startswith(("http://", "https://", "/api/")) and "?" in obj:
+            from urllib.parse import urlsplit, urlunsplit
+
+            url = urlsplit(obj)
+            return urlunsplit((url.scheme, url.netloc.rsplit("@", 1)[-1], url.path, "[redacted]", ""))
         if len(obj) > 2000:
             return f"{obj[:1500]}...（共 {len(obj)} 字符，已折叠）"
         return obj
     if isinstance(obj, dict):
-        return {
-            str(k): sanitize_request_details(v, _depth + 1)
-            for k, v in obj.items()
-        }
+        return {str(k): sanitize_request_details(v, _depth + 1) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         items = [sanitize_request_details(v, _depth + 1) for v in obj[:60]]
         if len(obj) > 60:
@@ -109,9 +141,22 @@ class TaskRecord:
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     cancel_hook: Optional[Callable[[], None]] = field(default=None, repr=False)
 
+    phase: str = "queued"
+    seq: int = 0
+    cancel_requested_at: Optional[float] = None
+    engine_stopped_at: Optional[float] = None
+    uploads: list = field(default_factory=list, repr=False)
+    future: Any = field(default=None, repr=False)
+    request_key: Optional[str] = None
+    fingerprint: Optional[str] = None
+    generations: dict = field(default_factory=dict)
+    publishing: list = field(default_factory=list)
+    cleanup_pending: bool = False
+
     def append_event(self, stage: str, message: str, status: str = "info") -> None:
+        self.seq += 1
         if len(self.timeline) >= 120:
-            return
+            self.timeline.pop(1)
         now = time.time()
         self.timeline.append(
             {
@@ -134,7 +179,12 @@ class TaskRecord:
             "mode": self.mode,
             "endpoint": self.endpoint,
             "status": self.status,
-            "created_at": round(self.created_at, 3),
+            "phase": self.phase,
+            "seq": self.seq,
+            "cancel_requested_at": self.cancel_requested_at,
+            "engine_stopped_at": self.engine_stopped_at,
+            "heartbeat_at": time.time() if self.status in ("queued", "running") else self.finished_at,
+            "created_at": self.created_at,
             "started_at": round(self.started_at, 3) if self.started_at else None,
             "finished_at": round(self.finished_at, 3) if self.finished_at else None,
             "elapsed_sec": elapsed_sec,
@@ -145,8 +195,11 @@ class TaskRecord:
             "result": self.result,
             "error": self.error,
         }
-        if base_url:
-            data["poll_url"] = f"{base_url.rstrip('/')}/api/v1/tasks/{self.task_id}"
+        if base_url is not None:
+            from app.auth import scoped_url, refresh_result_urls
+
+            data["poll_url"] = scoped_url(base_url, "tasks", self.task_id)
+            data["result"] = refresh_result_urls(self.result, base_url)
         return data
 
 
@@ -158,11 +211,86 @@ class TaskManager:
     """
 
     def __init__(self, max_workers: int = 1) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._db = None
+        self._max_workers = max_workers
+        self._closed = False
         self._tasks: "OrderedDict[str, TaskRecord]" = OrderedDict()
-        self._executor = ThreadPoolExecutor(
-            max_workers=max_workers, thread_name_prefix="gpu-worker"
-        )
+        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="gpu-worker")
+
+    def open_ledger(self, path):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            if self._closed:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=self._max_workers, thread_name_prefix="gpu-worker"
+                )
+                self._closed = False
+            self._tasks.clear()
+            self._db = sqlite3.connect(path, check_same_thread=False)
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY,data TEXT NOT NULL)")
+            for (raw,) in self._db.execute("SELECT data FROM tasks ORDER BY rowid").fetchall():
+                rec = TaskRecord(**json.loads(raw))
+                self._tasks[rec.task_id] = rec
+                interrupted = rec.status in ("queued", "running")
+                if interrupted or rec.cleanup_pending or rec.publishing:
+                    self._cleanup(rec)
+                    self._discard_unpublished(rec)
+                    if interrupted:
+                        rec.status = rec.phase = "failed"
+                        rec.finished_at = time.time()
+                        rec.error = dict(code="gateway_restarted", message="网关已重启，先前的任务已中断")
+                        rec.append_event("执行中断", rec.error["message"], "err")
+                    self._save(rec)
+            self._prune_locked()
+
+    def _save(self, rec):
+        if self._db:
+            data = {k: v for k, v in vars(rec).items() if k not in ("cancel_event", "cancel_hook", "future")}
+            self._db.execute(
+                "INSERT INTO tasks VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+                (rec.task_id, json.dumps(data, ensure_ascii=False)),
+            )
+            self._db.commit()
+
+    def _forget(self, tid):
+        self._tasks.pop(tid, None)
+        if self._db:
+            self._db.execute("DELETE FROM tasks WHERE id=?", (tid,))
+            self._db.commit()
+
+    def output_dir(self, tid):
+        folder = settings.tmp_dir / "tasks" / tid
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def _cleanup(self, rec):
+        rec.uploads = discard_paths(rec.uploads)
+        folder = settings.tmp_dir / "tasks" / rec.task_id
+        rec.cleanup_pending = bool(rec.uploads)
+        try:
+            shutil.rmtree(folder)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            rec.cleanup_pending = True
+            logger.warning("任务暂存目录待清理 %s", folder, exc_info=True)
+
+    @staticmethod
+    def _discard_unpublished(rec):
+        remaining = []
+        for name in rec.publishing:
+            if Path(name).name != name or rec.task_id not in name:
+                continue
+            paths = (
+                settings.output_dir / name,
+                settings.output_dir / ("." + rec.task_id + "-" + name + ".part"),
+            )
+            if discard_paths(paths):
+                remaining.append(name)
+        rec.publishing = remaining
 
     def _prune_locked(self) -> None:
         """超出历史上限时淘汰最早结束的任务。"""
@@ -170,12 +298,14 @@ class TaskManager:
         while len(self._tasks) > limit:
             evict_id = None
             for tid, rec in self._tasks.items():
-                if rec.status in ("succeeded", "failed", "cancelled"):
+                if rec.status in ("succeeded", "failed", "cancelled") and not (
+                    rec.publishing or rec.cleanup_pending
+                ):
                     evict_id = tid
                     break
             if evict_id is None:
                 break
-            self._tasks.pop(evict_id, None)
+            self._forget(evict_id)
 
     def is_cancelled(self, task_id: Optional[str]) -> bool:
         """检查指定任务是否已收到用户停止信号。"""
@@ -190,62 +320,50 @@ class TaskManager:
         if self.is_cancelled(task_id):
             raise TaskCancelledError("任务已被用户手动停止")
 
-    def set_cancel_hook(
-        self, task_id: Optional[str], hook: Optional[Callable[[], None]]
-    ) -> None:
+    def set_cancel_hook(self, task_id: Optional[str], hook: Optional[Callable[[], None]]) -> None:
         """为正在执行的推理任务注册即时中断钩子（如 ComfyUI /interrupt）。"""
         if not task_id:
             return
-        already_cancelled = False
         with self._lock:
             rec = self._tasks.get(task_id)
-            if rec is not None:
-                rec.cancel_hook = hook
-                already_cancelled = rec.cancel_event.is_set() and hook is not None
-        if already_cancelled and hook is not None:
-            try:
-                hook()
-            except Exception:
-                pass
+            if rec is None or rec.status != "running":
+                return
+            rec.cancel_hook = hook
+            if hook and rec.cancel_event.is_set():
+                rec.cancel_hook = None
+            else:
+                return
+        hook()
 
-    def cancel(self, task_id: str, base_url: Optional[str] = None) -> Dict[str, Any]:
-        """手动停止排队中或运行中的任务。"""
-        hook_to_call: Optional[Callable[[], None]] = None
+    def cancel(self, task_id, base_url=None):
         with self._lock:
             rec = self._tasks.get(task_id)
             if rec is None:
-                raise GatewayError(
-                    code="task_not_found",
-                    message=f"任务不存在: {task_id}",
-                    status_code=404,
-                )
+                raise GatewayError("task_not_found", "任务不存在", status_code=404)
+            if rec.status not in ("queued", "running") or rec.cancel_event.is_set():
+                return rec.to_dict(base_url)
+            rec.cancel_event.set()
+            rec.cancel_requested_at = time.time()
+            hook, rec.cancel_hook = rec.cancel_hook, None
             if rec.status == "queued":
-                rec.cancel_event.set()
-                rec.status = "cancelled"
-                rec.finished_at = time.time()
-                rec.error = {"code": "task_cancelled", "message": "已手动取消排队任务", "details": None}
-                rec.append_event(
-                    stage="已手动停止",
-                    status="warn",
-                    message="任务在排队阶段已手动取消，不会执行",
-                )
-                return rec.to_dict(base_url=base_url)
-            if rec.status == "running":
-                if not rec.cancel_event.is_set():
-                    rec.cancel_event.set()
-                    rec.append_event(
-                        stage="请求停止",
-                        status="warn",
-                        message="已下发中断信号，正在停止当前推理并释放执行权...",
-                    )
-                hook_to_call = rec.cancel_hook
-                snap = rec.to_dict(base_url=base_url)
+                if rec.future:
+                    rec.future.cancel()
+                rec.status = rec.phase = "cancelled"
+                rec.finished_at = rec.engine_stopped_at = time.time()
             else:
-                return rec.to_dict(base_url=base_url)
-
-        if hook_to_call is not None:
-            threading.Thread(target=hook_to_call, daemon=True, name=f"cancel-{task_id}").start()
-        return snap
+                rec.phase = "cancelling"
+            rec.append_event(
+                "停止任务", "已取消排队" if rec.status == "cancelled" else "等待引擎确认停止", "warn"
+            )
+            self._save(rec)
+            result = rec.to_dict(base_url)
+        if result["status"] == "cancelled":
+            self._cleanup(rec)
+            with self._lock:
+                self._save(rec)
+        if hook:
+            threading.Thread(target=hook, name="stop-" + task_id, daemon=True).start()
+        return result
 
     def add_event(
         self,
@@ -262,271 +380,198 @@ class TaskManager:
             if rec is not None:
                 rec.append_event(stage=stage, message=message, status=status)
 
-    def submit(
-        self,
-        model: str,
-        fn: Callable[[str], Dict[str, Any]],
-        params_summary: Optional[Dict[str, Any]] = None,
-        base_url: Optional[str] = None,
-        endpoint: Optional[str] = None,
-        request_details: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
-        """提交异步任务并立即返回排队句柄。"""
-        task_id = uuid.uuid4().hex[:12]
-        clean_details = sanitize_request_details(request_details or params_summary or {})
-        record = TaskRecord(
-            task_id=task_id,
-            model=model,
-            mode="async",
-            endpoint=endpoint,
-            status="queued",
-            params_summary=params_summary or {},
-            request_details=clean_details if isinstance(clean_details, dict) else {"payload": clean_details},
-        )
-        record.append_event(
-            stage="接收请求",
-            status="info",
-            message=f"异步任务已入队，等待单卡调度执行（{endpoint or model}）",
-        )
-        with self._lock:
-            self._tasks[task_id] = record
-            self._prune_locked()
+    def _admit(self, model, fn, summary, endpoint, details, mode):
+        from app.core.vram_manager import vram_manager
 
-        def _runner() -> None:
-            with self._lock:
-                rec = self._tasks.get(task_id)
-                if rec is None or rec.cancel_event.is_set() or rec.status == "cancelled":
-                    if rec is not None and rec.status != "cancelled":
-                        rec.status = "cancelled"
-                        rec.finished_at = time.time()
-                    return
-            before_snap = _capture_resource_snapshot()
-            with self._lock:
-                rec = self._tasks.get(task_id)
-                if rec is None or rec.cancel_event.is_set() or rec.status == "cancelled":
-                    return
-                rec.status = "running"
-                rec.started_at = time.time()
-                if before_snap:
-                    rec.vram_snapshot["before"] = before_snap
-                wait_sec = round(max(0.0, rec.started_at - rec.created_at), 2)
-                v_info = (
-                    f"显存 {before_snap.get('vram_used_gb', 0)}/{before_snap.get('vram_total_gb', 0)} GB · "
-                    f"内存 {before_snap.get('ram_used_gb', 0)}/{before_snap.get('ram_total_gb', 0)} GB"
-                    if before_snap
-                    else ""
-                )
-                rec.append_event(
-                    stage="开始调度",
-                    status="info",
-                    message=f"已获取工作线程执行权（排队 {wait_sec}s）" + (f" · {v_info}" if v_info else ""),
-                )
+        details = details or {}
+        bag = request_resources.get() or {}
+        key = bag.get("key")
+        uploads = list(bag.get("uploads", []))
+        fingerprint = None
+        if key:
+            digest = hashlib.sha256(json.dumps([endpoint, details], sort_keys=True).encode())
+            for name in uploads:
+                with open(name, "rb") as stream:
+                    digest.update(hashlib.file_digest(stream, "sha256").digest())
+            fingerprint = digest.hexdigest()
+
+        def previous():
+            if key:
+                for other in reversed(self._tasks.values()):
+                    if other.request_key == key:
+                        if other.fingerprint != fingerprint:
+                            raise GatewayError(
+                                "idempotency_conflict", "相同幂等键的输入不同", status_code=409
+                            )
+                        return other
+
+        with self._lock:
+            rec = previous()
+            if rec:
+                return rec
+        mids = vram_manager.require_ready(model, details)
+        with self._lock:
+            rec = previous()
+            if rec:
+                return rec
+            rec = TaskRecord(
+                task_id=uuid.uuid4().hex,
+                model=model,
+                mode=mode,
+                endpoint=endpoint,
+                params_summary=summary or {},
+                request_details=sanitize_request_details(details),
+                uploads=uploads,
+                request_key=key,
+                fingerprint=fingerprint,
+                generations=vram_manager.generations(mids),
+            )
+            rec.append_event("等待调度", "等待单卡执行权")
+            self._tasks[rec.task_id] = rec
+            self._save(rec)
+            self._prune_locked()
+            rec.future = self._executor.submit(self._run, rec, fn, mids)
+            if "uploads" in bag:
+                bag["uploads"].clear()
+            return rec
+
+    def submit(self, model, fn, params_summary=None, base_url=None, endpoint=None, request_details=None):
+        rec = self._admit(model, fn, params_summary, endpoint, request_details, "async")
+        with self._lock:
+            return rec.to_dict(base_url)
+
+    def record_sync(self, model, fn, params_summary=None, endpoint=None, request_details=None):
+        rec = self._admit(model, fn, params_summary, endpoint, request_details, "sync")
+        if rec.future:
+            from concurrent.futures import CancelledError
+
             try:
-                self.check_cancelled(task_id)
-                result = fn(task_id)
-                self.check_cancelled(task_id)
-                output_files = self._extract_output_files(result)
-                after_snap = _capture_resource_snapshot()
-                with self._lock:
-                    rec = self._tasks.get(task_id)
-                    if rec is not None:
-                        rec.cancel_hook = None
-                        rec.status = "succeeded"
-                        rec.finished_at = time.time()
-                        rec.result = result
-                        rec.output_files = output_files
-                        if after_snap:
-                            rec.vram_snapshot["after"] = after_snap
-                        run_sec = round(max(0.0, rec.finished_at - (rec.started_at or rec.created_at)), 2)
-                        tail = (
-                            f"产出 {len(output_files)} 个媒体文件"
-                            if output_files
-                            else "已生成结构化输出"
-                        )
-                        rec.append_event(
-                            stage="执行完成",
-                            status="ok",
-                            message=f"任务执行成功（推理耗时 {run_sec}s，{tail}）",
-                        )
-            except TaskCancelledError as exc:
-                logger.info("任务 %s (%s) 已手动停止", task_id, model)
-                after_snap = _capture_resource_snapshot()
-                with self._lock:
-                    rec = self._tasks.get(task_id)
-                    if rec is not None:
-                        rec.cancel_hook = None
-                        rec.status = "cancelled"
-                        rec.finished_at = time.time()
-                        if after_snap:
-                            rec.vram_snapshot["after"] = after_snap
-                        rec.error = {
-                            "code": "task_cancelled",
-                            "message": str(exc) or "任务已手动停止",
-                            "details": None,
-                        }
-                        rec.append_event(
-                            stage="已手动停止",
-                            status="warn",
-                            message=str(exc) or "任务已手动停止并释放 GPU 执行权",
-                        )
-            except GatewayError as exc:
-                logger.warning("任务 %s (%s) 业务失败: %s", task_id, model, exc.message)
-                after_snap = _capture_resource_snapshot()
-                with self._lock:
-                    rec = self._tasks.get(task_id)
-                    if rec is not None:
-                        rec.cancel_hook = None
-                        rec.status = "failed"
-                        rec.finished_at = time.time()
-                        if after_snap:
-                            rec.vram_snapshot["after"] = after_snap
-                        rec.error = {
-                            "code": exc.code,
-                            "message": exc.message,
-                            "details": exc.details,
-                        }
-                        rec.append_event(
-                            stage="执行失败",
-                            status="err",
-                            message=f"[{exc.code}] {exc.message}",
-                        )
-            except Exception as exc:
-                logger.exception("任务 %s (%s) 异常失败", task_id, model)
-                after_snap = _capture_resource_snapshot()
-                with self._lock:
-                    rec = self._tasks.get(task_id)
-                    if rec is not None:
-                        rec.cancel_hook = None
-                        rec.status = "failed"
-                        rec.finished_at = time.time()
-                        if after_snap:
-                            rec.vram_snapshot["after"] = after_snap
-                        rec.error = {
-                            "code": "execution_error",
-                            "message": str(exc) or "推理任务执行失败",
-                            "details": {"type": exc.__class__.__name__},
-                        }
-                        rec.append_event(
-                            stage="异常中断",
-                            status="err",
-                            message=f"[{exc.__class__.__name__}] {str(exc) or '推理任务执行失败'}",
-                        )
+                rec.future.result()
+            except CancelledError:
+                pass
+        if rec.status == "succeeded":
+            from app.auth import refresh_result_urls
 
-        self._executor.submit(_runner)
-        return record.to_dict(base_url=base_url)
+            return refresh_result_urls(rec.result, None)
+        err = rec.error or {}
+        raise GatewayError(
+            err.get("code", "task_cancelled"),
+            err.get("message", "任务已停止"),
+            status_code=err.get("status_code", 409),
+            details=err.get("details"),
+        )
 
-    def record_sync(
-        self,
-        model: str,
-        fn: Callable[[str], Dict[str, Any]],
-        params_summary: Optional[Dict[str, Any]] = None,
-        endpoint: Optional[str] = None,
-        request_details: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
-        """执行同步推理请求并全程审计写入任务队列，不改变同步接口返回值或异常行为。"""
-        task_id = uuid.uuid4().hex[:12]
-        now = time.time()
-        clean_details = sanitize_request_details(request_details or params_summary or {})
-        before_snap = _capture_resource_snapshot()
-        record = TaskRecord(
-            task_id=task_id,
-            model=model,
-            mode="sync",
-            endpoint=endpoint,
-            status="running",
-            created_at=now,
-            started_at=now,
-            params_summary=params_summary or {},
-            request_details=clean_details if isinstance(clean_details, dict) else {"payload": clean_details},
-        )
-        if before_snap:
-            record.vram_snapshot["before"] = before_snap
-        record.append_event(
-            stage="同步请求",
-            status="info",
-            message=f"收到同步推理请求并立即开始执行（{endpoint or model}）",
-        )
-        with self._lock:
-            self._tasks[task_id] = record
-            self._prune_locked()
+    def _run(self, rec, fn, mids):
+        from app.core.vram_manager import vram_manager
+        from app.core.model_cache import disk_sync_manager
+
+        prepared = []
+
+        def check():
+            if rec.cancel_event.is_set():
+                raise TaskCancelledError("任务已停止")
 
         try:
-            result = fn(task_id)
-            output_files = self._extract_output_files(result)
-            after_snap = _capture_resource_snapshot()
-            with self._lock:
-                rec = self._tasks.get(task_id)
-                if rec is not None:
-                    rec.cancel_hook = None
-                    rec.status = "succeeded"
-                    rec.finished_at = time.time()
-                    rec.result = result
-                    rec.output_files = output_files
-                    if after_snap:
-                        rec.vram_snapshot["after"] = after_snap
-                    run_sec = round(max(0.0, rec.finished_at - now), 2)
-                    tail = f"产出 {len(output_files)} 个媒体文件" if output_files else "已返回结构化响应"
-                    rec.append_event(
-                        stage="执行完成",
-                        status="ok",
-                        message=f"同步执行成功（耗时 {run_sec}s，{tail}）",
+            with vram_manager.execution_slot(check), disk_sync_manager.hold(*mids):
+                vram_manager.require_ready(rec.model, rec.request_details)
+                with self._lock:
+                    check()
+                    rec.started_at = time.time()
+                    rec.status = rec.phase = "running"
+                    rec.append_event("取得执行权", "已复核权重驻留及依赖")
+                    self._save(rec)
+                rec.vram_snapshot["before"] = _capture_resource_snapshot()
+                if vram_manager.generations(mids) != rec.generations:
+                    raise GatewayError(
+                        "residency_changed", "排队期间模型实例已变化，请重新提交", status_code=409
                     )
-            return result
-        except TaskCancelledError as exc:
-            after_snap = _capture_resource_snapshot()
-            with self._lock:
-                rec = self._tasks.get(task_id)
-                if rec is not None:
+                measurement = {}
+                rec.vram_snapshot["workload"] = measurement
+                with vram_manager.inference_budget(rec.model, rec.request_details, measurement):
+                    result = fn(rec.task_id)
+                check()
+                files = self._extract_output_files(result)
+                if files:
+                    if any(Path(name).name != name or rec.task_id not in name for name in files):
+                        raise ValueError("产物缺少任务归属")
+                    settings.output_dir.mkdir(exist_ok=True, parents=True)
+                    with self._lock:
+                        rec.publishing = files
+                        self._save(rec)
+                for name in files:
+                    pending = settings.output_dir / ("." + rec.task_id + "-" + name + ".part")
+                    prepared.append((pending, settings.output_dir / name))
+                    shutil.copyfile(self.output_dir(rec.task_id) / name, pending)
+                    check()
+                rec.vram_snapshot["after"] = _capture_resource_snapshot()
+                self._cleanup(rec)
+                for pending, target in prepared:
+                    check()
+                    os.replace(pending, target)
+                with self._lock:
+                    check()
+                    rec.publishing = []
+                    from app.auth import refresh_result_urls
+
+                    rec.result = refresh_result_urls(result, None, for_storage=True)
+                    rec.output_files = files
+                    rec.finished_at = rec.engine_stopped_at = time.time()
+                    rec.status = rec.phase = "succeeded"
                     rec.cancel_hook = None
-                    rec.status = "cancelled"
-                    rec.finished_at = time.time()
-                    if after_snap:
-                        rec.vram_snapshot["after"] = after_snap
-                    rec.error = {"code": "task_cancelled", "message": str(exc) or "任务已手动停止", "details": None}
-                    rec.append_event(stage="已手动停止", status="warn", message=str(exc) or "同步任务已手动停止")
-            raise GatewayError("task_cancelled", str(exc) or "任务已手动停止", status_code=499) from exc
-        except GatewayError as exc:
-            after_snap = _capture_resource_snapshot()
-            with self._lock:
-                rec = self._tasks.get(task_id)
-                if rec is not None:
-                    rec.cancel_hook = None
-                    rec.status = "failed"
-                    rec.finished_at = time.time()
-                    if after_snap:
-                        rec.vram_snapshot["after"] = after_snap
-                    rec.error = {
-                        "code": exc.code,
-                        "message": exc.message,
-                        "details": exc.details,
-                    }
-                    rec.append_event(
-                        stage="执行失败",
-                        status="err",
-                        message=f"[{exc.code}] {exc.message}",
-                    )
-            raise
+                    rec.append_event("完成", "产物已发布", "ok")
+                    if rec.cleanup_pending:
+                        rec.append_event("暂存清理", "仍有文件待清理", "warn")
+                    self._save(rec)
         except Exception as exc:
-            after_snap = _capture_resource_snapshot()
             with self._lock:
-                rec = self._tasks.get(task_id)
-                if rec is not None:
-                    rec.cancel_hook = None
-                    rec.status = "failed"
-                    rec.finished_at = time.time()
-                    if after_snap:
-                        rec.vram_snapshot["after"] = after_snap
-                    rec.error = {
-                        "code": "execution_error",
-                        "message": str(exc) or "同步推理执行失败",
-                        "details": {"type": exc.__class__.__name__},
-                    }
-                    rec.append_event(
-                        stage="异常中断",
-                        status="err",
-                        message=f"[{exc.__class__.__name__}] {str(exc) or '同步推理执行失败'}",
-                    )
+                if rec.status == "cancelled":
+                    return
+            self._cleanup(rec)
+            self._discard_unpublished(rec)
+            from app.core.vram_manager import _is_oom_error
+
+            oom = _is_oom_error(exc)
+            details = vram_manager._holders() if oom else getattr(exc, "details", None)
+            with self._lock:
+                if rec.status == "cancelled":
+                    return
+                stopped = rec.cancel_event.is_set() or isinstance(exc, TaskCancelledError)
+                rec.status = rec.phase = "cancelled" if stopped else "failed"
+                rec.finished_at = rec.engine_stopped_at = time.time()
+                rec.cancel_hook = None
+                rec.error = dict(
+                    code="task_cancelled"
+                    if stopped
+                    else "out_of_memory"
+                    if oom
+                    else getattr(exc, "code", "execution_error"),
+                    message="任务已停止" if stopped else str(getattr(exc, "message", exc)),
+                    status_code=409 if stopped or oom else getattr(exc, "status_code", 500),
+                    details=details,
+                )
+                rec.append_event("执行结束", rec.error["message"], "warn" if stopped else "err")
+                if rec.publishing or rec.cleanup_pending:
+                    rec.append_event("暂存清理", "未完成清理的产物保留隔离，重启后继续清理", "warn")
+                self._save(rec)
+
+    def enqueue_resource(self, fn, models=()):
+        from app.core.model_cache import disk_sync_manager
+
+        lease = disk_sync_manager.hold(*models)
+        lease.__enter__()
+        try:
+            future = self._executor.submit(fn)
+        except BaseException:
+            lease.__exit__(None, None, None)
             raise
+        future.add_done_callback(lambda _: lease.__exit__(None, None, None))
+        return future
+
+    def progress_tick(self, tid):
+        with self._lock:
+            rec = self._tasks.get(tid)
+            if rec is not None and rec.status == "running":
+                rec.seq += 1
 
     @staticmethod
     def _extract_output_files(result: Optional[Dict[str, Any]]) -> List[str]:
@@ -543,6 +588,16 @@ class TaskManager:
                     if isinstance(item, dict) and isinstance(item.get("filename"), str):
                         files.append(item["filename"])
         return files
+
+    def known_key(self, key):
+        if not key:
+            return False
+        with self._lock:
+            return any(rec.request_key == key for rec in self._tasks.values())
+
+    def is_publishing(self, name):
+        with self._lock:
+            return any(name in rec.publishing for rec in self._tasks.values())
 
     def get(self, task_id: str, base_url: Optional[str] = None) -> Dict[str, Any]:
         """获取单个任务详情（含完整请求参数、过程时间线与资源快照）。"""
@@ -562,17 +617,28 @@ class TaskManager:
         status: Optional[str] = None,
         limit: int = 50,
         base_url: Optional[str] = None,
+        active=False,
+        cursor=None,
     ) -> List[Dict[str, Any]]:
         """按创建时间倒序列出任务。"""
         with self._lock:
-            records = list(reversed(self._tasks.values()))
+            records = sorted(self._tasks.values(), key=lambda r: (r.created_at, r.task_id), reverse=True)
             items: List[Dict[str, Any]] = []
+            if cursor:
+                records = [r for r in records if (r.created_at, r.task_id) < cursor]
             for rec in records:
+                if active and rec.status not in ("queued", "running"):
+                    continue
                 if model and rec.model != model:
                     continue
                 if status and rec.status != status:
                     continue
-                items.append(rec.to_dict(base_url=base_url))
+                item = rec.to_dict(base_url=base_url)
+                if rec.status == "running":
+                    from app.core.vram_manager import vram_manager
+
+                    item["progress"] = vram_manager.get_task_progress(rec.task_id)
+                items.append(item)
                 if len(items) >= limit:
                     break
             return items
@@ -593,8 +659,12 @@ class TaskManager:
                     message="排队或运行中的任务不可删除",
                     status_code=409,
                 )
+            if rec.publishing or rec.cleanup_pending:
+                raise GatewayError(
+                    "cleanup_pending", "暂存文件仍在隔离，恢复清理后可删除记录", status_code=409
+                )
             files_to_remove = list(rec.output_files)
-            self._tasks.pop(task_id, None)
+            self._forget(task_id)
 
         removed_files: List[str] = []
         if delete_files:
@@ -618,7 +688,17 @@ class TaskManager:
         return {"queued": queued, "running": running, "total": total}
 
     def shutdown(self) -> None:
-        self._executor.shutdown(wait=False, cancel_futures=False)
+        with self._lock:
+            records = list(self._tasks.values())
+        for rec in records:
+            if rec.status in ("queued", "running"):
+                self.cancel(rec.task_id)
+        self._executor.shutdown(wait=True, cancel_futures=True)
+        with self._lock:
+            if self._db:
+                self._db.close()
+            self._db = None
+            self._closed = True
 
 
 task_manager = TaskManager(max_workers=1)

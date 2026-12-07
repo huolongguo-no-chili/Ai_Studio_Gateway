@@ -65,16 +65,31 @@ class RamUnloadRequest(BaseModel):
 
 
 class DiskSyncRequest(BaseModel):
+    op_id: Optional[str] = None
     model: ModelIdLiteral = Field(..., description="需要从云盘拉取到本地高速磁盘的模型 ID")
 
 
 class DiskClearRequest(BaseModel):
+    op_id: Optional[str] = None
     model: Optional[ModelIdLiteral] = Field(
         default=None, description="指定清理本地磁盘缓存的模型 ID，留空则清理全部已缓存模型"
     )
 
 
 class DiskSyncStatus(BaseModel):
+    seq: int = 0
+    scanned_bytes: int = 0
+    phase: Optional[str] = None
+    total_bytes: int = 0
+    written_bytes: int = 0
+    verified_files: int = 0
+    committed_bytes: int = 0
+    received_bytes: int = 0
+    heartbeat_at: Optional[float] = None
+    started_at: Optional[float] = None
+    last_activity: Optional[float] = None
+    elapsed_sec: Optional[float] = None
+    op_id: Optional[str] = None
     status: Literal["idle", "running", "succeeded", "failed", "cancelled"] = "idle"
     progress_pct: float = 0.0
     copied_gb: float = 0.0
@@ -89,6 +104,8 @@ class DiskSyncStatus(BaseModel):
 
 
 class ResourceOpStatus(BaseModel):
+    error_details: Optional[Dict[str, Any]] = None
+    heartbeat_at: Optional[float] = None
     op_id: Optional[str] = None
     status: Literal["idle", "running", "succeeded", "failed"] = "idle"
     action: Optional[str] = None
@@ -102,6 +119,8 @@ class ResourceOpStatus(BaseModel):
 
 
 class SystemHealthResponse(BaseModel):
+    model_states: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    boot_id: Optional[str] = None
     status: Literal["ok"] = "ok"
     version: str
     uptime_sec: float
@@ -137,6 +156,9 @@ class SystemHealthResponse(BaseModel):
 
 
 class ModelStatusItem(BaseModel):
+    update_available: Optional[bool] = None
+    drive_checked: bool = False
+    evidence: Dict[str, Any] = Field(default_factory=dict)
     id: str
     name: str
     repo: str
@@ -177,11 +199,17 @@ class TaskTimelineEvent(BaseModel):
 
 
 class TaskProgress(BaseModel):
+    observed_at: Optional[float] = None
     stage: str
     progress_pct: Optional[float] = Field(default=None, ge=0, le=100)
 
 
 class TaskInfoResponse(BaseModel):
+    heartbeat_at: Optional[float] = None
+    phase: Optional[str] = None
+    seq: int = 0
+    engine_stopped_at: Optional[float] = None
+    cancel_requested_at: Optional[float] = None
     task_id: str
     model: str
     mode: Literal["async", "sync"] = "async"

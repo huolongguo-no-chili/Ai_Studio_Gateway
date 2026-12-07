@@ -128,6 +128,9 @@ function Start-Gateway {
     $launchCode = @'
 import os, subprocess, sys
 py_bin, repo_root, host, port, log_file = sys.argv[1:6]
+sys.path.insert(0, repo_root)
+from app.core.local_access import configure_local_key
+configure_local_key(host)
 flags = (
     getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
     | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
@@ -135,7 +138,7 @@ flags = (
 )
 with open(log_file, "ab") as lf:
     proc = subprocess.Popen(
-        [py_bin, "-m", "uvicorn", "app.main:app", "--host", host, "--port", port],
+        [py_bin, "-m", "uvicorn", "app.main:app", "--host", host, "--port", port, "--no-access-log"],
         cwd=repo_root,
         stdin=subprocess.DEVNULL,
         stdout=lf,

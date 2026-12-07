@@ -9,7 +9,8 @@ from fastapi.concurrency import run_in_threadpool
 
 from app.auth import build_base_url, verify_api_key
 from app.core.media import build_dual_openapi_extra, cleanup_temp_files, parse_dual_request
-from app.core.task_manager import task_manager
+from app.core.vram_manager import vram_manager
+from app.core.task_manager import task_manager, idempotency_key
 from app.errors import GatewayError
 from app.schemas.flux3_klein import Flux3KleinRequest
 from app.services.flux3_klein import flux3_klein_service
@@ -30,6 +31,8 @@ async def create_flux3_images(request: Request, response: Response) -> Dict[str,
     执行 black-forest-labs/flux-3-image-klein 文生图或多参考图编辑。
     支持 sync=true 同步返回与 sync=false 异步入队（返回 202）。
     """
+    if not task_manager.known_key(idempotency_key(request)):
+        await run_in_threadpool(vram_manager.require_ready, "flux3_klein")
     req, single_files, multi_files = await parse_dual_request(
         request,
         Flux3KleinRequest,
@@ -83,7 +86,8 @@ async def create_flux3_images(request: Request, response: Response) -> Dict[str,
         )
 
     response.status_code = status.HTTP_202_ACCEPTED
-    return task_manager.submit(
+    return await run_in_threadpool(
+        task_manager.submit,
         model="flux3_klein",
         fn=lambda tid: flux3_klein_service.generate(
             task_id=tid,

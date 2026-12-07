@@ -61,7 +61,8 @@ class DiskCancellationTests(unittest.TestCase):
                         return asyncio.run(system.cancel_model_disk_sync(req))
 
                     a, b, health, models = run_concurrently(
-                        cancel, cancel,
+                        cancel,
+                        cancel,
                         lambda: asyncio.run(system.system_health(refresh=False)),
                         lambda: asyncio.run(system.list_models(refresh=False)),
                     )
@@ -88,17 +89,21 @@ class DiskCancellationTests(unittest.TestCase):
             dest.parent.mkdir(parents=True)
             dest.write_bytes(source.read_bytes())
 
-            def scan(*args, **kwargs):
+            original = model_cache.subprocess.Popen
+
+            def spawn(*args, **kwargs):
                 scanning.set()
-                if not resume.wait(timeout=3):
-                    raise TimeoutError("scan was never released")
-                return [(source, Path(source.name), source.stat().st_size)]
+                if not resume.wait(timeout=5):
+                    raise TimeoutError("test worker not released")
+                return original(*args, **kwargs)
 
             with (
                 patch.object(model_cache, "get_cache_root", return_value=root),
-                patch.object(settings, "check_model_disk_status", return_value={"disk_ready": True}),
-                patch.object(manager, "needs_local_sync", return_value=True),
-                patch.object(model_cache, "_collect_source_entries", side_effect=scan),
+                patch.object(model_cache.subprocess, "Popen", side_effect=spawn),
+                patch(
+                    "app.core.vram_manager.vram_manager.probe_model_state",
+                    return_value={"in_ram": False, "in_vram": False},
+                ),
             ):
                 try:
                     manager.start_sync(model)
@@ -127,11 +132,17 @@ class TaskProgressTests(unittest.TestCase):
             payload = asyncio.run(system.get_task(task_id, request))
             return TaskInfoResponse.model_validate(payload).progress
 
-        with patch.object(system, "vram_manager", vram), patch.object(system.task_manager, "get", side_effect=record):
+        with (
+            patch.object(system, "vram_manager", vram),
+            patch.object(vram, "_ensure_local_disk_ready"),
+            patch.object(system.task_manager, "get", side_effect=record),
+        ):
             for current, other in (("first", "second"), ("second", "first")):
                 with vram.acquire(model, task_id=current):
                     vram.set_stage("sampling", 37)
-                    self.assertEqual(progress(current).model_dump(), {"stage": "sampling", "progress_pct": 37.0})
+                    observation = progress(current)
+                    self.assertGreater(observation.observed_at, 0)
+                    self.assertEqual((observation.stage, observation.progress_pct), ("sampling", 37.0))
                     self.assertIsNone(progress(other))
                     vram.set_stage("encoding")
                     self.assertIsNone(progress(current).progress_pct)

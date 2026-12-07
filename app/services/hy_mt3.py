@@ -6,9 +6,9 @@ import logging
 import time
 from typing import Any, Dict, List, Optional
 
-from app.config import settings
+from app.core.residency import inspect_components, materialize_cpu_weights
 from app.core.model_cache import disk_sync_manager
-from app.core.task_manager import TaskCancelledError, task_manager
+from app.core.task_manager import task_manager
 from app.core.vram_manager import free_cuda_memory, free_ram_memory, vram_manager
 from app.errors import GatewayError
 from app.schemas.hy_mt3 import HyMT3Request
@@ -84,16 +84,7 @@ class HyMT3Service:
         )
 
     def probe_state(self) -> Dict[str, Any]:
-        """真实探测 Hy-MT3-7B 模型权重张量当前所在物理设备（cuda 或 cpu）。"""
-        if self._model is None or self._tokenizer is None:
-            return {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
-        try:
-            dev_type = next(self._model.parameters()).device.type
-        except Exception:
-            dev_type = "cuda" if (self._device or "").startswith("cuda") else "cpu"
-        if dev_type == "cuda":
-            return {"in_vram": True, "in_ram": False, "device_detail": "cuda:0"}
-        return {"in_vram": False, "in_ram": True, "device_detail": "cpu:ram"}
+        return inspect_components({"translator": self._model} if self._model is not None else {})
 
     def load(self) -> None:
         """从系统内存将 Hy-MT3-7B 秒迁至 GPU 显存（严禁跳过内存直接读盘）。"""
@@ -106,11 +97,11 @@ class HyMT3Service:
                 status_code=409,
             )
         target_dev = "cuda:0" if torch.cuda.is_available() else "cpu"
-        if self._device != target_dev and target_dev.startswith("cuda"):
-            vram_manager.set_stage("从系统内存迁入 GPU 显存", progress_pct=45.0)
+        if target_dev.startswith("cuda") and not self.probe_state()["in_vram"]:
+            vram_manager.set_stage("从系统内存迁入 GPU 显存")
             self._model.to(target_dev)
             self._device = target_dev
-            vram_manager.set_stage("Hy-MT3-7B 显存就绪", progress_pct=96.0)
+            vram_manager.set_stage("Hy-MT3-7B 显存就绪")
             logger.info("Tencent Hy-MT3-7B 已从系统内存秒迁至 GPU 显存")
 
     def load_to_ram(self) -> None:
@@ -119,39 +110,42 @@ class HyMT3Service:
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         if self._model is not None and self._tokenizer is not None:
-            if self._device != "cpu":
-                vram_manager.set_stage("将 Hy-MT3-7B 从显存退回内存", progress_pct=45.0)
+            if not self.probe_state()["in_ram"]:
+                vram_manager.set_stage("将 Hy-MT3-7B 从显存退回内存")
                 self._model.to("cpu")
                 self._device = "cpu"
                 free_cuda_memory()
-                vram_manager.set_stage("Hy-MT3-7B 已退回内存", progress_pct=95.0)
+                vram_manager.set_stage("Hy-MT3-7B 已退回内存")
                 logger.info("Tencent Hy-MT3-7B 已从 GPU 显存撤回至系统内存 (RAM)")
             return
 
+        if not vram_manager.allow_cold_ram:
+            raise GatewayError("residency_lost", "原模型实例已丢失，请手动重新入驻内存", status_code=409)
         local_dir = disk_sync_manager.resolve_local_model_dir("hy_mt3")
         mt_dir = str(local_dir)
-        vram_manager.set_stage("[1/2] 从本地磁盘加载分词器", progress_pct=15.0)
-        tokenizer = AutoTokenizer.from_pretrained(mt_dir)
+        vram_manager.set_stage("[1/2] 从本地磁盘加载分词器")
+        tokenizer = AutoTokenizer.from_pretrained(mt_dir, local_files_only=True)
         tokenizer.padding_side = "left"
         if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
             tokenizer.pad_token = tokenizer.eos_token
 
-        vram_manager.set_stage("[2/2] 从本地磁盘加载 7B 权重至系统内存", progress_pct=35.0)
+        vram_manager.set_stage("[2/2] 从本地磁盘加载 7B 权重至系统内存")
         dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
         try:
             model = AutoModelForCausalLM.from_pretrained(
-                mt_dir, dtype=dtype, low_cpu_mem_usage=True, device_map="cpu"
+                mt_dir, local_files_only=True, dtype=dtype, low_cpu_mem_usage=True, device_map="cpu"
             )
         except TypeError:
             model = AutoModelForCausalLM.from_pretrained(
-                mt_dir, torch_dtype=dtype, low_cpu_mem_usage=True, device_map="cpu"
+                mt_dir, local_files_only=True, torch_dtype=dtype, low_cpu_mem_usage=True, device_map="cpu"
             )
         model.eval()
 
+        materialize_cpu_weights({"translator": model})
         self._tokenizer = tokenizer
         self._model = model
         self._device = "cpu"
-        vram_manager.set_stage("Hy-MT3-7B 内存就绪", progress_pct=96.0)
+        vram_manager.set_stage("Hy-MT3-7B 内存就绪")
         logger.info("Tencent Hy-MT3-7B 已从本地 SSD 常驻系统内存 (RAM)")
 
     def unload(self) -> None:
@@ -165,9 +159,7 @@ class HyMT3Service:
     def _is_chinese_involved(source_lang: Optional[str], target_lang: str) -> bool:
         t = target_lang.strip().lower()
         s = (source_lang or "").strip().lower()
-        return (t in CHINESE_LANG_TOKENS or "中文" in t) or (
-            s in CHINESE_LANG_TOKENS or "中文" in s
-        )
+        return (t in CHINESE_LANG_TOKENS or "中文" in t) or (s in CHINESE_LANG_TOKENS or "中文" in s)
 
     @classmethod
     def build_prompt(
@@ -186,9 +178,7 @@ class HyMT3Service:
         if use_zh:
             zh_target = ZH_LANG_NAME_MAP.get(target_lang.strip().lower(), target_lang.strip())
             zh_source = (
-                ZH_LANG_NAME_MAP.get(source_lang.strip().lower(), source_lang.strip())
-                if source_lang
-                else ""
+                ZH_LANG_NAME_MAP.get(source_lang.strip().lower(), source_lang.strip()) if source_lang else ""
             )
             if context and context.strip():
                 parts.append(f"【背景信息】\n{context.strip()}")
@@ -215,9 +205,7 @@ class HyMT3Service:
                     f"请结合以上信息将以下{zh_source}文本翻译为{zh_target}，注意只需要输出翻译后的结果，不要额外解释：\n{source_text}"
                 )
             else:
-                parts.append(
-                    f"将以下{zh_source}文本翻译为{zh_target}，不要额外解释。\n{source_text}"
-                )
+                parts.append(f"将以下{zh_source}文本翻译为{zh_target}，不要额外解释。\n{source_text}")
         else:
             if context and context.strip():
                 parts.append(f"[Background Information]\n{context.strip()}")
@@ -260,9 +248,7 @@ class HyMT3Service:
         )
 
         # 空行/纯空白条目原样保留，避免送入 LLM 产生幻觉
-        non_empty_indices: List[int] = [
-            idx for idx, item in enumerate(source_items) if item.strip()
-        ]
+        non_empty_indices: List[int] = [idx for idx, item in enumerate(source_items) if item.strip()]
         prompts = [
             self.build_prompt(
                 source_text=source_items[idx],
@@ -281,34 +267,35 @@ class HyMT3Service:
 
         with vram_manager.acquire("hy_mt3", auto_load=False, task_id=task_id):
             task_manager.check_cancelled(task_id)
-            task_manager.add_event(task_id, "模型推理", f"Hy-MT3-7B 已就绪（设备 {self._device or 'cuda'}），开始翻译 {len(prompts)} 条非空文本")
+            task_manager.add_event(
+                task_id,
+                "模型推理",
+                f"Hy-MT3-7B 已就绪（设备 {self._device or 'cuda'}），开始翻译 {len(prompts)} 条非空文本",
+            )
             tok = self._tokenizer
             mdl = self._model
 
             # token 级真中断：收到取消信号后在下一个解码步立即中止
-            stopping_criteria = None
-            try:
-                from transformers import StoppingCriteria, StoppingCriteriaList
+            from transformers import StoppingCriteria, StoppingCriteriaList
 
-                class _CancelStopping(StoppingCriteria):
-                    def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> bool:
-                        return task_manager.is_cancelled(task_id)
+            class GenerationProgress(StoppingCriteria):
+                def __call__(self, input_ids, scores, **kwargs):
+                    tokens = input_ids.shape[-1] - prompt_length
+                    vram_manager.set_stage(
+                        f"翻译第 {start + 1} 组 · 已生成 {tokens} token（上限 {req.max_new_tokens}）"
+                    )
+                    return task_manager.is_cancelled(task_id)
 
-                stopping_criteria = StoppingCriteriaList([_CancelStopping()])
-            except Exception:
-                stopping_criteria = None
+            stopping_criteria = StoppingCriteriaList([GenerationProgress()])
 
             do_sample = req.temperature > 0.0
             gen_kwargs: Dict[str, Any] = {
                 "max_new_tokens": req.max_new_tokens,
                 "repetition_penalty": req.repetition_penalty,
                 "do_sample": do_sample,
-                "pad_token_id": tok.pad_token_id
-                if tok.pad_token_id is not None
-                else tok.eos_token_id,
+                "pad_token_id": tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id,
             }
-            if stopping_criteria is not None:
-                gen_kwargs["stopping_criteria"] = stopping_criteria
+            gen_kwargs["stopping_criteria"] = stopping_criteria
             if do_sample:
                 gen_kwargs["temperature"] = req.temperature
                 gen_kwargs["top_p"] = req.top_p
@@ -339,13 +326,14 @@ class HyMT3Service:
                         input_ids = enc["input_ids"]
                         model_inputs = dict(enc)
 
+                    prompt_length = input_ids.shape[-1]
+                    vram_manager.set_stage(f"预填充 · {prompt_length} 个输入 token")
                     with torch.inference_mode():
                         out_ids = mdl.generate(**model_inputs, **gen_kwargs)
                     task_manager.check_cancelled(task_id)
-                    decoded = tok.decode(
-                        out_ids[0, input_ids.shape[-1] :], skip_special_tokens=True
-                    ).strip()
+                    decoded = tok.decode(out_ids[0, input_ids.shape[-1] :], skip_special_tokens=True).strip()
                     translated_non_empty.append(decoded)
+                    del model_inputs, input_ids, enc, out_ids
                 else:
                     rendered = [
                         tok.apply_chat_template(
@@ -361,13 +349,15 @@ class HyMT3Service:
                         padding=True,
                         truncation=False,
                     ).to(mdl.device)
-                    input_len = enc["input_ids"].shape[-1]
+                    prompt_length = input_len = enc["input_ids"].shape[-1]
+                    vram_manager.set_stage(f"预填充 · {prompt_length} 个输入 token")
                     with torch.inference_mode():
                         out_ids = mdl.generate(**enc, **gen_kwargs)
                     task_manager.check_cancelled(task_id)
                     for row in out_ids:
                         decoded = tok.decode(row[input_len:], skip_special_tokens=True).strip()
                         translated_non_empty.append(decoded)
+                    del enc, out_ids, row
                 vram_manager.set_stage(
                     f"翻译推理中 ({min(len(prompts), start + len(chunk))}/{len(prompts)} 条)",
                     progress_pct=round((min(len(prompts), start + len(chunk)) / total_p) * 100.0, 1),
