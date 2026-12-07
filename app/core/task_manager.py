@@ -18,6 +18,11 @@ from app.errors import GatewayError
 
 logger = logging.getLogger("gateway.tasks")
 
+
+class TaskCancelledError(Exception):
+    """用户手动停止任务时抛出的受控中断信号。"""
+
+
 _DATA_URI_RE = re.compile(r"^data:([^;,]+);base64,(.+)$", re.DOTALL)
 _RAW_B64_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
 
@@ -100,6 +105,8 @@ class TaskRecord:
     result: Optional[Dict[str, Any]] = None
     error: Optional[Dict[str, Any]] = None
     output_files: List[str] = field(default_factory=list)
+    cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    cancel_hook: Optional[Callable[[], None]] = field(default=None, repr=False)
 
     def append_event(self, stage: str, message: str, status: str = "info") -> None:
         if len(self.timeline) >= 120:
@@ -162,12 +169,82 @@ class TaskManager:
         while len(self._tasks) > limit:
             evict_id = None
             for tid, rec in self._tasks.items():
-                if rec.status in ("succeeded", "failed"):
+                if rec.status in ("succeeded", "failed", "cancelled"):
                     evict_id = tid
                     break
             if evict_id is None:
                 break
             self._tasks.pop(evict_id, None)
+
+    def is_cancelled(self, task_id: Optional[str]) -> bool:
+        """检查指定任务是否已收到用户停止信号。"""
+        if not task_id:
+            return False
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            return bool(rec is not None and (rec.cancel_event.is_set() or rec.status == "cancelled"))
+
+    def check_cancelled(self, task_id: Optional[str]) -> None:
+        """若任务已被手动停止，立刻抛出 TaskCancelledError 中止执行。"""
+        if self.is_cancelled(task_id):
+            raise TaskCancelledError("任务已被用户手动停止")
+
+    def set_cancel_hook(
+        self, task_id: Optional[str], hook: Optional[Callable[[], None]]
+    ) -> None:
+        """为正在执行的推理任务注册即时中断钩子（如 ComfyUI /interrupt）。"""
+        if not task_id:
+            return
+        already_cancelled = False
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if rec is not None:
+                rec.cancel_hook = hook
+                already_cancelled = rec.cancel_event.is_set() and hook is not None
+        if already_cancelled and hook is not None:
+            try:
+                hook()
+            except Exception:
+                pass
+
+    def cancel(self, task_id: str, base_url: Optional[str] = None) -> Dict[str, Any]:
+        """手动停止排队中或运行中的任务。"""
+        hook_to_call: Optional[Callable[[], None]] = None
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if rec is None:
+                raise GatewayError(
+                    code="task_not_found",
+                    message=f"任务不存在: {task_id}",
+                    status_code=404,
+                )
+            if rec.status == "queued":
+                rec.cancel_event.set()
+                rec.status = "cancelled"
+                rec.finished_at = time.time()
+                rec.error = {"code": "task_cancelled", "message": "已手动取消排队任务", "details": None}
+                rec.append_event(
+                    stage="已手动停止",
+                    status="warn",
+                    message="任务在排队阶段已手动取消，不会执行",
+                )
+                return rec.to_dict(base_url=base_url)
+            if rec.status == "running":
+                if not rec.cancel_event.is_set():
+                    rec.cancel_event.set()
+                    rec.append_event(
+                        stage="请求停止",
+                        status="warn",
+                        message="已下发中断信号，正在停止当前推理并释放执行权...",
+                    )
+                hook_to_call = rec.cancel_hook
+                snap = rec.to_dict(base_url=base_url)
+            else:
+                return rec.to_dict(base_url=base_url)
+
+        if hook_to_call is not None:
+            threading.Thread(target=hook_to_call, daemon=True, name=f"cancel-{task_id}").start()
+        return snap
 
     def add_event(
         self,
@@ -215,10 +292,17 @@ class TaskManager:
             self._prune_locked()
 
         def _runner() -> None:
+            with self._lock:
+                rec = self._tasks.get(task_id)
+                if rec is None or rec.cancel_event.is_set() or rec.status == "cancelled":
+                    if rec is not None and rec.status != "cancelled":
+                        rec.status = "cancelled"
+                        rec.finished_at = time.time()
+                    return
             before_snap = _capture_resource_snapshot()
             with self._lock:
                 rec = self._tasks.get(task_id)
-                if rec is None:
+                if rec is None or rec.cancel_event.is_set() or rec.status == "cancelled":
                     return
                 rec.status = "running"
                 rec.started_at = time.time()
@@ -237,12 +321,15 @@ class TaskManager:
                     message=f"已获取工作线程执行权（排队 {wait_sec}s）" + (f" · {v_info}" if v_info else ""),
                 )
             try:
+                self.check_cancelled(task_id)
                 result = fn(task_id)
+                self.check_cancelled(task_id)
                 output_files = self._extract_output_files(result)
                 after_snap = _capture_resource_snapshot()
                 with self._lock:
                     rec = self._tasks.get(task_id)
                     if rec is not None:
+                        rec.cancel_hook = None
                         rec.status = "succeeded"
                         rec.finished_at = time.time()
                         rec.result = result
@@ -260,12 +347,34 @@ class TaskManager:
                             status="ok",
                             message=f"任务执行成功（推理耗时 {run_sec}s，{tail}）",
                         )
+            except TaskCancelledError as exc:
+                logger.info("任务 %s (%s) 已手动停止", task_id, model)
+                after_snap = _capture_resource_snapshot()
+                with self._lock:
+                    rec = self._tasks.get(task_id)
+                    if rec is not None:
+                        rec.cancel_hook = None
+                        rec.status = "cancelled"
+                        rec.finished_at = time.time()
+                        if after_snap:
+                            rec.vram_snapshot["after"] = after_snap
+                        rec.error = {
+                            "code": "task_cancelled",
+                            "message": str(exc) or "任务已手动停止",
+                            "details": None,
+                        }
+                        rec.append_event(
+                            stage="已手动停止",
+                            status="warn",
+                            message=str(exc) or "任务已手动停止并释放 GPU 执行权",
+                        )
             except GatewayError as exc:
                 logger.warning("任务 %s (%s) 业务失败: %s", task_id, model, exc.message)
                 after_snap = _capture_resource_snapshot()
                 with self._lock:
                     rec = self._tasks.get(task_id)
                     if rec is not None:
+                        rec.cancel_hook = None
                         rec.status = "failed"
                         rec.finished_at = time.time()
                         if after_snap:
@@ -286,6 +395,7 @@ class TaskManager:
                 with self._lock:
                     rec = self._tasks.get(task_id)
                     if rec is not None:
+                        rec.cancel_hook = None
                         rec.status = "failed"
                         rec.finished_at = time.time()
                         if after_snap:
@@ -360,6 +470,19 @@ class TaskManager:
                         message=f"同步执行成功（耗时 {run_sec}s，{tail}）",
                     )
             return result
+        except TaskCancelledError as exc:
+            after_snap = _capture_resource_snapshot()
+            with self._lock:
+                rec = self._tasks.get(task_id)
+                if rec is not None:
+                    rec.cancel_hook = None
+                    rec.status = "cancelled"
+                    rec.finished_at = time.time()
+                    if after_snap:
+                        rec.vram_snapshot["after"] = after_snap
+                    rec.error = {"code": "task_cancelled", "message": str(exc) or "任务已手动停止", "details": None}
+                    rec.append_event(stage="已手动停止", status="warn", message=str(exc) or "同步任务已手动停止")
+            raise GatewayError("task_cancelled", str(exc) or "任务已手动停止", status_code=499) from exc
         except GatewayError as exc:
             after_snap = _capture_resource_snapshot()
             with self._lock:

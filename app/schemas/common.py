@@ -64,6 +64,30 @@ class RamUnloadRequest(BaseModel):
     )
 
 
+class DiskSyncRequest(BaseModel):
+    model: ModelIdLiteral = Field(..., description="需要从云盘拉取到本地高速磁盘的模型 ID")
+
+
+class DiskClearRequest(BaseModel):
+    model: Optional[ModelIdLiteral] = Field(
+        default=None, description="指定清理本地磁盘缓存的模型 ID，留空则清理全部已缓存模型"
+    )
+
+
+class DiskSyncStatus(BaseModel):
+    status: Literal["idle", "running", "succeeded", "failed", "cancelled"] = "idle"
+    progress_pct: float = 0.0
+    copied_gb: float = 0.0
+    total_gb: float = 0.0
+    speed_mb_s: float = 0.0
+    eta_sec: Optional[float] = None
+    done_files: int = 0
+    total_files: int = 0
+    current_file: Optional[str] = None
+    message: Optional[str] = None
+    error: Optional[str] = None
+
+
 class ResourceOpStatus(BaseModel):
     op_id: Optional[str] = None
     status: Literal["idle", "running", "succeeded", "failed"] = "idle"
@@ -72,6 +96,7 @@ class ResourceOpStatus(BaseModel):
     started_at: Optional[float] = None
     finished_at: Optional[float] = None
     elapsed_sec: Optional[float] = None
+    progress_pct: Optional[float] = None
     message: Optional[str] = None
     error: Optional[str] = None
 
@@ -97,11 +122,14 @@ class SystemHealthResponse(BaseModel):
     disk_utilization_pct: float = 0.0
     resident_model: Optional[str] = None
     resident_since: Optional[float] = None
+    vram_models: List[str] = Field(default_factory=list)
     ram_models: List[str] = Field(default_factory=list)
     busy: bool = False
     active_model: Optional[str] = None
     busy_detail: Optional[str] = None
+    busy_progress_pct: Optional[float] = None
     resource_op: Optional[ResourceOpStatus] = None
+    disk_ops: Dict[str, DiskSyncStatus] = Field(default_factory=dict)
     subservices: Dict[str, str] = Field(default_factory=dict)
     queue_length: int
     running_tasks: int
@@ -119,6 +147,12 @@ class ModelStatusItem(BaseModel):
     ram_hint_gb: float
     isolated_venv: bool
     disk_ready: bool
+    drive_ready: bool = False
+    local_disk_ready: bool = False
+    needs_disk_sync: bool = False
+    local_cached_gb: float = 0.0
+    total_size_gb: float = 0.0
+    disk_sync: Optional[DiskSyncStatus] = None
     resident: bool
     in_vram: bool
     in_ram: bool
@@ -129,6 +163,7 @@ class ModelStatusItem(BaseModel):
 
 class ModelsListResponse(BaseModel):
     resident_model: Optional[str] = None
+    vram_models: List[str] = Field(default_factory=list)
     ram_models: List[str] = Field(default_factory=list)
     models: List[ModelStatusItem]
 
@@ -146,7 +181,7 @@ class TaskInfoResponse(BaseModel):
     model: str
     mode: Literal["async", "sync"] = "async"
     endpoint: Optional[str] = None
-    status: Literal["queued", "running", "succeeded", "failed"]
+    status: Literal["queued", "running", "succeeded", "failed", "cancelled"]
     created_at: float
     started_at: Optional[float] = None
     finished_at: Optional[float] = None

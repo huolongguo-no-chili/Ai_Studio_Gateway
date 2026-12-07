@@ -17,7 +17,7 @@ VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".flv", ".ts"}
 
 from app.config import settings
 from app.core.media import cleanup_temp_files, resolve_media_source
-from app.core.model_cache import ensure_local_model_dir
+from app.core.model_cache import disk_sync_manager
 from app.core.subtitles import group_timestamps_to_segments, render_srt, render_vtt
 from app.core.task_manager import task_manager
 from app.core.vram_manager import vram_manager
@@ -311,35 +311,22 @@ class Qwen3IsolatedClient:
 
     @staticmethod
     def _resolve_asr_dir() -> str:
-        return str(
-            ensure_local_model_dir(
-                "qwen3_asr",
-                settings.qwen3_asr_dir,
-                progress_cb=vram_manager.set_stage,
-            )
-        )
+        return str(disk_sync_manager.resolve_local_model_dir("qwen3_asr"))
 
     @staticmethod
     def _resolve_aligner_dir() -> str:
-        return str(
-            ensure_local_model_dir(
-                "qwen3_aligner",
-                settings.qwen3_aligner_dir,
-                progress_cb=vram_manager.set_stage,
-            )
-        )
+        return str(disk_sync_manager.resolve_local_model_dir("qwen3_aligner"))
 
     def preload_asr(self) -> None:
-        disk = settings.check_model_disk_status("qwen3_asr")
-        if not disk["disk_ready"]:
+        """从守护进程系统内存将 Qwen3-ASR 迁入 GPU 显存（不干扰同进程 Aligner 状态）。"""
+        if not self._is_daemon_alive() or self._asr_dev not in ("cpu", "cuda"):
             raise GatewayError(
-                code="model_not_ready",
-                message="Qwen3-ASR-1.7B 模型权重未就绪",
-                status_code=503,
-                details=disk,
+                code="ram_required",
+                message="Qwen3-ASR-1.7B 尚未入驻系统内存，请先点击「入驻内存」",
+                status_code=409,
             )
         asr_dir = self._resolve_asr_dir()
-        vram_manager.set_stage("加载 Qwen3-ASR 至显存")
+        vram_manager.set_stage("从系统内存迁入 GPU 显存", progress_pct=45.0)
         data = self._rpc(
             {
                 "cmd": "preload_asr",
@@ -350,20 +337,15 @@ class Qwen3IsolatedClient:
         )
         dev = str(data.get("device") or "")
         self._asr_dev = "cuda" if dev.startswith("cuda") else "cpu"
-        if self._asr_dev == "cuda" and self._aligner_dev == "cuda":
-            self._aligner_dev = None
+        vram_manager.set_stage("Qwen3-ASR 显存就绪", progress_pct=95.0)
 
     def preload_asr_ram(self) -> None:
-        disk = settings.check_model_disk_status("qwen3_asr")
-        if not disk["disk_ready"]:
-            raise GatewayError(
-                code="model_not_ready",
-                message="Qwen3-ASR-1.7B 模型权重未就绪",
-                status_code=503,
-                details=disk,
-            )
+        """从本地高速 SSD 将 Qwen3-ASR 读入守护进程 CPU 内存（或从显存退回内存）。"""
         asr_dir = self._resolve_asr_dir()
-        vram_manager.set_stage("加载 Qwen3-ASR 至系统内存")
+        if self._is_daemon_alive() and self._asr_dev == "cuda":
+            vram_manager.set_stage("将 Qwen3-ASR 从显存退回内存", progress_pct=45.0)
+        else:
+            vram_manager.set_stage("从本地磁盘加载 Qwen3-ASR 至内存", progress_pct=35.0)
         self._rpc(
             {
                 "cmd": "preload_asr_ram",
@@ -373,18 +355,18 @@ class Qwen3IsolatedClient:
             }
         )
         self._asr_dev = "cpu"
+        vram_manager.set_stage("Qwen3-ASR 内存就绪", progress_pct=95.0)
 
     def preload_aligner(self) -> None:
-        disk = settings.check_model_disk_status("qwen3_aligner")
-        if not disk["disk_ready"]:
+        """从守护进程系统内存将 ForcedAligner 迁入 GPU 显存（不干扰同进程 ASR 状态）。"""
+        if not self._is_daemon_alive() or self._aligner_dev not in ("cpu", "cuda"):
             raise GatewayError(
-                code="model_not_ready",
-                message="Qwen3-ForcedAligner-0.6B 模型权重未就绪",
-                status_code=503,
-                details=disk,
+                code="ram_required",
+                message="Qwen3-ForcedAligner-0.6B 尚未入驻系统内存，请先点击「入驻内存」",
+                status_code=409,
             )
         aligner_dir = self._resolve_aligner_dir()
-        vram_manager.set_stage("加载 ForcedAligner 至显存")
+        vram_manager.set_stage("从系统内存迁入 GPU 显存", progress_pct=45.0)
         data = self._rpc(
             {
                 "cmd": "preload_aligner",
@@ -393,20 +375,15 @@ class Qwen3IsolatedClient:
         )
         dev = str(data.get("device") or "")
         self._aligner_dev = "cuda" if dev.startswith("cuda") else "cpu"
-        if self._aligner_dev == "cuda" and self._asr_dev == "cuda":
-            self._asr_dev = None
+        vram_manager.set_stage("ForcedAligner 显存就绪", progress_pct=95.0)
 
     def preload_aligner_ram(self) -> None:
-        disk = settings.check_model_disk_status("qwen3_aligner")
-        if not disk["disk_ready"]:
-            raise GatewayError(
-                code="model_not_ready",
-                message="Qwen3-ForcedAligner-0.6B 模型权重未就绪",
-                status_code=503,
-                details=disk,
-            )
+        """从本地高速 SSD 将 ForcedAligner 读入守护进程 CPU 内存（或从显存退回内存）。"""
         aligner_dir = self._resolve_aligner_dir()
-        vram_manager.set_stage("加载 ForcedAligner 至系统内存")
+        if self._is_daemon_alive() and self._aligner_dev == "cuda":
+            vram_manager.set_stage("将 ForcedAligner 从显存退回内存", progress_pct=45.0)
+        else:
+            vram_manager.set_stage("从本地磁盘加载 ForcedAligner 至内存", progress_pct=35.0)
         self._rpc(
             {
                 "cmd": "preload_aligner_ram",
@@ -414,6 +391,7 @@ class Qwen3IsolatedClient:
             }
         )
         self._aligner_dev = "cpu"
+        vram_manager.set_stage("ForcedAligner 内存就绪", progress_pct=95.0)
 
     def transcribe(
         self,
@@ -451,17 +429,10 @@ class Qwen3IsolatedClient:
                     )
 
             with vram_manager.acquire("qwen3_asr", auto_load=False, task_id=task_id):
-                disk = settings.check_model_disk_status("qwen3_asr")
-                if not disk["disk_ready"]:
-                    raise GatewayError(
-                        code="model_not_ready",
-                        message="Qwen3-ASR-1.7B 模型权重未就绪",
-                        status_code=503,
-                        details=disk,
-                    )
+                task_manager.check_cancelled(task_id)
                 asr_dir = self._resolve_asr_dir()
                 aligner_dir = self._resolve_aligner_dir() if need_timestamps else str(settings.qwen3_aligner_dir)
-                vram_manager.set_stage("语音识别推理中")
+                vram_manager.set_stage("语音识别推理中", progress_pct=50.0)
                 task_manager.add_event(
                     task_id,
                     "隔离推理",
@@ -482,8 +453,7 @@ class Qwen3IsolatedClient:
                 )
                 dev = str(raw.get("device") or "")
                 self._asr_dev = "cuda" if dev.startswith("cuda") else "cpu"
-                if self._asr_dev == "cuda" and self._aligner_dev == "cuda":
-                    self._aligner_dev = None
+                task_manager.check_cancelled(task_id)
 
             text = str(raw.get("text", "")).strip()
             timestamps = list(raw.get("timestamps", []))
@@ -537,16 +507,9 @@ class Qwen3IsolatedClient:
             audio_path = self._ensure_audio_wav(audio_path, temp_files)
 
             with vram_manager.acquire("qwen3_aligner", auto_load=False, task_id=task_id):
-                disk = settings.check_model_disk_status("qwen3_aligner")
-                if not disk["disk_ready"]:
-                    raise GatewayError(
-                        code="model_not_ready",
-                        message="Qwen3-ForcedAligner-0.6B 模型权重未就绪",
-                        status_code=503,
-                        details=disk,
-                    )
+                task_manager.check_cancelled(task_id)
                 aligner_dir = self._resolve_aligner_dir()
-                vram_manager.set_stage("强制对齐推理中")
+                vram_manager.set_stage("强制对齐推理中", progress_pct=50.0)
                 task_manager.add_event(
                     task_id,
                     "隔离对齐",
@@ -564,8 +527,7 @@ class Qwen3IsolatedClient:
                 )
                 dev = str(raw.get("device") or "")
                 self._aligner_dev = "cuda" if dev.startswith("cuda") else "cpu"
-                if self._aligner_dev == "cuda" and self._asr_dev == "cuda":
-                    self._asr_dev = None
+                task_manager.check_cancelled(task_id)
 
             alignments = list(raw.get("alignments", []))
             segments = group_timestamps_to_segments(alignments)

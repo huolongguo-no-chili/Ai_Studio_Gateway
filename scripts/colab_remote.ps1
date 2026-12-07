@@ -454,12 +454,31 @@ if do_pull:
     head = subprocess.check_output(["git", "log", "-1", "--oneline"], cwd=str(remote_dir), text=True).strip()
     print(f"[代码版本] {head}", flush=True)
 
-# 停止旧网关、旧隧道及可能遗留的隔离守护/ComfyUI 孤儿进程，杜绝重启后幽灵显存与内存占用
-subprocess.run(["pkill", "-f", "uvicorn app.main:app"], check=False)
-subprocess.run(["pkill", "-f", "/content/cloudflared"], check=False)
-subprocess.run(["pkill", "-f", "app/workers/asr_daemon.py"], check=False)
-subprocess.run(["pkill", "-f", "main.py --listen 127.0.0.1 --port 8188"], check=False)
-time.sleep(1.5)
+# 停止旧网关、旧隧道及可能遗留的隔离守护/ComfyUI 孤儿进程（SIGTERM 优雅停止，超时自动补 SIGKILL 彻底防幽灵显存）
+def _stop_patterns(patterns, grace_sec=2.5):
+    for pat in patterns:
+        subprocess.run(["pkill", "-TERM", "-f", pat], check=False)
+    deadline = time.monotonic() + grace_sec
+    while time.monotonic() < deadline:
+        alive = [
+            pat for pat in patterns
+            if subprocess.run(["pgrep", "-f", pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        ]
+        if not alive:
+            return
+        time.sleep(0.25)
+    for pat in patterns:
+        if subprocess.run(["pgrep", "-f", pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            print(f"[清理] 进程未在 {grace_sec}s 内退出，执行 SIGKILL 强杀：{pat}", flush=True)
+            subprocess.run(["pkill", "-KILL", "-f", pat], check=False)
+    time.sleep(0.8)
+
+_stop_patterns([
+    "uvicorn app.main:app",
+    "/content/cloudflared",
+    "app/workers/asr_daemon.py",
+    "main.py --listen 127.0.0.1 --port 8188",
+])
 
 # 脱离当前内核会话静默拉起 uvicorn（使用当前 sys.executable 确保依赖一致，exec 退出后持续常驻）
 env = os.environ.copy()

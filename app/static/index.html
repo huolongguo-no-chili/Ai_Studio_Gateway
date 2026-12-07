@@ -75,12 +75,12 @@
           <div class="hero-head">
             <div>
               <h1 class="gemini-title">AI Studio 模型网关</h1>
-              <p class="hero-sub">6 套云端多模态模型独立调度，支持 GPU 显存与系统内存分开驻留和一键卸载</p>
+              <p class="hero-sub">云盘 → 本地高速磁盘 → 系统内存 → GPU 显存，四级显式手动调度，支持显存与内存多模型共存</p>
             </div>
             <div class="row-inline">
               <button type="button" class="btn sm tonal" id="btnRefreshOverview">刷新状态</button>
-              <button type="button" class="btn sm" id="btnUnloadOverview" title="释放全部 GPU 显存占用">清空显存</button>
-              <button type="button" class="btn sm" id="btnUnloadRamOverview" title="清空全部常驻系统内存并归还操作系统">清空内存</button>
+              <button type="button" class="btn sm" id="btnUnloadOverview" title="将全部显存模型退回系统内存保留，立刻腾空 GPU 显存">显存退回内存</button>
+              <button type="button" class="btn sm" id="btnUnloadRamOverview" title="彻底卸载全部常驻系统内存并归还操作系统">清空内存</button>
             </div>
           </div>
 
@@ -255,6 +255,7 @@
                 <button type="button" class="seg-btn" data-task-filter="running">运行中</button>
                 <button type="button" class="seg-btn" data-task-filter="queued">排队中</button>
                 <button type="button" class="seg-btn" data-task-filter="succeeded">已完成</button>
+                <button type="button" class="seg-btn" data-task-filter="cancelled">已取消</button>
                 <button type="button" class="seg-btn" data-task-filter="failed">失败</button>
               </div>
               <button type="button" class="btn sm tonal" id="btnRefreshTasks">刷新</button>

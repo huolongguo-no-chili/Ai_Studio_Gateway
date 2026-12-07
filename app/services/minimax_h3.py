@@ -17,7 +17,7 @@ from PIL import Image
 from app.auth import build_file_url
 from app.config import settings
 from app.core.media import cleanup_temp_files, resolve_media_source
-from app.core.model_cache import ensure_local_model_dir
+from app.core.model_cache import disk_sync_manager
 from app.core.task_manager import task_manager
 from app.core.vram_manager import free_ram_memory, vram_manager
 from app.errors import GatewayError
@@ -215,20 +215,12 @@ class MiniMaxH3Service:
         )
 
     def _ensure_model_symlinks(self) -> None:
-        """确保 MiniMax-H3 权重在 ComfyUI/models 下具备软链接（本地 SSD 空间充足时优先指向高速本地缓存）。"""
-        if not settings.comfy_dir.exists() or not settings.minimax_h3_dir.exists():
+        """确保 ComfyUI/models 下软链接严格指向本地高速 SSD 缓存目录（未拉取到本地磁盘时直接拦截）。"""
+        if not settings.comfy_dir.exists():
             return
-        spec_files = settings.model_specs["minimax_h3"].required_files
-        base_dir = ensure_local_model_dir(
-            "minimax_h3",
-            settings.minimax_h3_dir,
-            required_rel_paths=spec_files,
-            progress_cb=vram_manager.set_stage,
-        )
+        base_dir = disk_sync_manager.resolve_local_model_dir("minimax_h3")
         for folder in ("diffusion_models", "text_encoders", "vae", "loras"):
             src_dir = base_dir / folder
-            if not src_dir.is_dir():
-                src_dir = settings.minimax_h3_dir / folder
             if not src_dir.is_dir():
                 continue
             dst_dir = settings.comfy_dir / "models" / folder
@@ -361,28 +353,40 @@ class MiniMaxH3Service:
                 logger.info("MiniMax-H3 权重已真实加载至 ComfyUI 显存/内存缓存")
                 return
 
+    def _interrupt_comfy(self, prompt_id: Optional[str] = None) -> None:
+        """向本地 ComfyUI 发送即时中断指令并移除排队中的 prompt。"""
+        try:
+            if prompt_id:
+                requests.post(
+                    f"{settings.comfy_url}/queue",
+                    json={"delete": [prompt_id]},
+                    timeout=5,
+                )
+            requests.post(f"{settings.comfy_url}/interrupt", timeout=5)
+        except requests.RequestException as exc:
+            logger.warning("向 ComfyUI 发送 /interrupt 失败: %s", exc)
+
     def ensure_ready_only(self) -> None:
-        """仅确保云盘权重、软链接与无头 ComfyUI 引擎就绪（供 generate 直接提交正式工作流前调用）。"""
-        disk = settings.check_model_disk_status("minimax_h3")
-        if not disk["disk_ready"]:
-            raise GatewayError(
-                code="model_not_ready",
-                message="MiniMax-H3 模型权重未就绪",
-                status_code=503,
-                details=disk,
-            )
+        """仅确保本地 SSD 权重、软链接与无头 ComfyUI 引擎就绪。"""
         self._ensure_model_symlinks()
-        vram_manager.set_stage("启动无头 ComfyUI 服务")
+        vram_manager.set_stage("启动无头 ComfyUI 引擎", progress_pct=20.0)
         self.ensure_comfy_running()
 
     def preload(self) -> None:
-        """预热启动 ComfyUI 并真正将 MiniMax-H3 权重加载入 GPU 显存。"""
+        """从系统内存将 MiniMax-H3 激活迁入 GPU 显存（须先完成入驻内存）。"""
+        if not self._models_warmed and self._location != "ram":
+            raise GatewayError(
+                code="ram_required",
+                message="MiniMax-H3 尚未入驻系统内存，请先点击「入驻内存」",
+                status_code=409,
+            )
         self.ensure_ready_only()
-        if not self._models_warmed or self._location != "vram":
-            vram_manager.set_stage("预热 MiniMax-H3 权重至显存")
+        if self._location != "vram":
+            vram_manager.set_stage("从内存缓存迁入 GPU 显存", progress_pct=55.0)
             self._warmup_models_in_comfy()
         self._location = "vram"
         self._invalidate_probe_cache()
+        vram_manager.set_stage("MiniMax-H3 显存就绪", progress_pct=96.0)
 
     def unload(self) -> None:
         """通知 ComfyUI 释放全部已加载 GPU 模型与显存缓存（保留 ComfyUI 引擎进程待命）。"""
@@ -402,13 +406,26 @@ class MiniMaxH3Service:
             logger.warning("调用 ComfyUI /free 失败: %s", exc)
 
     def load_to_ram(self) -> None:
-        """将 MiniMax-H3 权重预热读入 ComfyUI 后仅卸载 GPU 显存，把模型保留在系统内存 (RAM) 缓存中。"""
+        """将 MiniMax-H3 从本地高速磁盘预热读入 ComfyUI 后撤出显存，保留在系统内存 (RAM) 缓存中。"""
         self.ensure_ready_only()
         if not self._models_warmed:
+            gpu = vram_manager.get_gpu_stats(force=True)
+            if gpu.get("cuda_available") and float(gpu.get("vram_total_gb") or 0) > 0:
+                free_v = float(gpu.get("vram_free_gb") or 0)
+                if free_v < 10.0:
+                    raise GatewayError(
+                        code="vram_insufficient_for_comfy_warmup",
+                        message=(
+                            f"ComfyUI 初始化 MiniMax-H3 内存缓存需短暂 ~10 GB 显存工作区（当前仅余 {free_v:.1f} GB）。"
+                            "请先将部分显存模型手动「退回内存」腾出临时空间后再入驻内存"
+                        ),
+                        status_code=409,
+                    )
+            vram_manager.set_stage("从本地磁盘加载 MiniMax-H3 权重至 ComfyUI", progress_pct=45.0)
             self._warmup_models_in_comfy()
         if self._is_comfy_alive():
+            vram_manager.set_stage("撤出 GPU 显存并保留系统内存缓存", progress_pct=82.0)
             try:
-                # unload_models=True + free_memory=False：仅撤出 GPU 显存，保留节点/CPU 内存缓存
                 requests.post(
                     f"{settings.comfy_url}/free",
                     json={"unload_models": True, "free_memory": False},
@@ -419,7 +436,8 @@ class MiniMaxH3Service:
                 logger.warning("ComfyUI 撤回系统内存失败: %s", exc)
         self._location = "ram"
         self._invalidate_probe_cache()
-        logger.info("MiniMax-H3 已转入系统内存缓存，GPU 显存已清空")
+        vram_manager.set_stage("MiniMax-H3 内存就绪", progress_pct=96.0)
+        logger.info("MiniMax-H3 已常驻系统内存缓存，GPU 显存已清空")
 
     def unload_ram(self) -> None:
         """释放 ComfyUI 显存并终止无头 ComfyUI 进程，100% 归还系统内存 (RAM)。"""
@@ -730,6 +748,7 @@ class MiniMaxH3Service:
                         status_code=500,
                     )
                 prompt_id = resp.json()["prompt_id"]
+                task_manager.set_cancel_hook(task_id, lambda pid=prompt_id: self._interrupt_comfy(pid))
                 task_manager.add_event(
                     task_id,
                     "提交工作流",
@@ -739,49 +758,56 @@ class MiniMaxH3Service:
                 deadline = time.monotonic() + settings.minimax_timeout_sec
                 consecutive_err = 0
                 hist_entry: Dict[str, Any] = {}
-                while True:
-                    if time.monotonic() > deadline:
-                        raise GatewayError(
-                            code="comfy_timeout",
-                            message=f"MiniMax-H3 视频渲染超时（>{settings.minimax_timeout_sec}s）",
-                            status_code=504,
-                        )
-                    if self._comfy_proc is not None and self._comfy_proc.poll() is not None:
-                        self._comfy_proc = None
-                        raise GatewayError(
-                            code="comfy_crashed",
-                            message="ComfyUI 引擎进程异常退出（可能触发显存 OOM），请查看 comfyui.log",
-                            status_code=500,
-                        )
-                    time.sleep(2)
-                    try:
-                        hist_resp = requests.get(
-                            f"{settings.comfy_url}/history/{prompt_id}", timeout=10
-                        )
-                        consecutive_err = 0
-                    except requests.RequestException as exc:
-                        consecutive_err += 1
-                        if consecutive_err >= 5:
+                try:
+                    while True:
+                        task_manager.check_cancelled(task_id)
+                        if time.monotonic() > deadline:
+                            self._interrupt_comfy(prompt_id)
                             raise GatewayError(
-                                code="comfy_unreachable",
-                                message=f"轮询 ComfyUI 连续失败: {exc}",
-                                status_code=503,
+                                code="comfy_timeout",
+                                message=f"MiniMax-H3 视频渲染超时（>{settings.minimax_timeout_sec}s）",
+                                status_code=504,
                             )
-                        continue
-                    if hist_resp.status_code != 200:
-                        continue
-                    hist = hist_resp.json()
-                    if prompt_id in hist:
-                        hist_entry = hist[prompt_id]
-                        status_info = hist_entry.get("status", {})
-                        if status_info.get("status_str") == "error":
+                        if self._comfy_proc is not None and self._comfy_proc.poll() is not None:
+                            self._comfy_proc = None
                             raise GatewayError(
-                                code="comfy_execution_error",
-                                message="ComfyUI 视频渲染失败",
+                                code="comfy_crashed",
+                                message="ComfyUI 引擎进程异常退出（可能触发显存 OOM），请查看 comfyui.log",
                                 status_code=500,
-                                details=status_info.get("messages"),
                             )
-                        break
+                        time.sleep(1.5)
+                        task_manager.check_cancelled(task_id)
+                        try:
+                            hist_resp = requests.get(
+                                f"{settings.comfy_url}/history/{prompt_id}", timeout=10
+                            )
+                            consecutive_err = 0
+                        except requests.RequestException as exc:
+                            consecutive_err += 1
+                            if consecutive_err >= 5:
+                                raise GatewayError(
+                                    code="comfy_unreachable",
+                                    message=f"轮询 ComfyUI 连续失败: {exc}",
+                                    status_code=503,
+                                )
+                            continue
+                        if hist_resp.status_code != 200:
+                            continue
+                        hist = hist_resp.json()
+                        if prompt_id in hist:
+                            hist_entry = hist[prompt_id]
+                            status_info = hist_entry.get("status", {})
+                            if status_info.get("status_str") == "error":
+                                task_manager.check_cancelled(task_id)
+                                raise GatewayError(
+                                    code="comfy_execution_error",
+                                    message="ComfyUI 视频渲染失败",
+                                    status_code=500,
+                                    details=status_info.get("messages"),
+                                )
+                            break
+                finally:
+                    task_manager.set_cancel_hook(task_id, None)
 
                 src_video = self._resolve_output_video(hist_entry, task_id)
                 self._models_warmed = True
