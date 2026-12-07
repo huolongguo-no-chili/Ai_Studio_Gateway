@@ -14,6 +14,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from app.config import settings
 from app.errors import GatewayError
+from app.schemas.common import DiskSyncStatus
 
 logger = logging.getLogger("gateway.model_cache")
 
@@ -25,6 +26,7 @@ _MIN_FREE_RESERVE_BYTES = 10 * 1024 * 1024 * 1024
 _SYNC_WORKERS = 4
 # 本地盘就绪扫描缓存 TTL（避免高频轮询反复 stat Drive FUSE）
 _STATUS_CACHE_TTL = 15.0
+_IDLE_SYNC_STATE = DiskSyncStatus().model_dump()
 
 
 class _SyncCancelledError(Exception):
@@ -120,22 +122,7 @@ class ModelDiskSyncManager:
 
     def get_sync_state(self, model_id: str) -> Dict[str, Any]:
         with self._lock:
-            st = self._sync_states.get(model_id)
-            if st is None:
-                return {
-                    "status": "idle",
-                    "progress_pct": 0.0,
-                    "copied_gb": 0.0,
-                    "total_gb": 0.0,
-                    "speed_mb_s": 0.0,
-                    "eta_sec": None,
-                    "done_files": 0,
-                    "total_files": 0,
-                    "current_file": None,
-                    "message": None,
-                    "error": None,
-                }
-            return dict(st)
+            return dict(self._sync_states.get(model_id, _IDLE_SYNC_STATE))
 
     def get_all_sync_states(self) -> Dict[str, Dict[str, Any]]:
         out: Dict[str, Dict[str, Any]] = {}
@@ -336,28 +323,34 @@ class ModelDiskSyncManager:
         def _worker() -> None:
             cache_root = get_cache_root()
             target_dir = cache_root / model_id
+            total_bytes = 0
+            total_files = 0
+            completed_bytes_committed = 0
+            completed_files = 0
             try:
                 cache_root.mkdir(parents=True, exist_ok=True)
                 target_dir.mkdir(parents=True, exist_ok=True)
 
                 req_paths = _required_rel_paths_for(model_id)
                 entries = _collect_source_entries(spec.directory, required_rel_paths=req_paths)
+                if cancel_ev.is_set():
+                    raise _SyncCancelledError()
                 if not entries:
                     raise GatewayError("disk_sync_empty", f"云盘目录 {spec.directory} 内无可拉取文件", status_code=500)
 
                 total_bytes = sum(e[2] for e in entries)
                 total_files = len(entries)
                 pending: List[Tuple[Path, Path, int]] = []
-                cached_bytes = 0
-                done_files = 0
 
                 for src, rel, size in entries:
+                    if cancel_ev.is_set():
+                        raise _SyncCancelledError()
                     dst = target_dir / rel
                     if dst.is_file():
                         try:
                             if dst.stat().st_size == size:
-                                cached_bytes += size
-                                done_files += 1
+                                completed_bytes_committed += size
+                                completed_files += 1
                                 continue
                         except OSError:
                             pass
@@ -365,6 +358,8 @@ class ModelDiskSyncManager:
 
                 if not pending:
                     with self._lock:
+                        if cancel_ev.is_set():
+                            raise _SyncCancelledError()
                         self._sync_states[model_id] = {
                             "status": "succeeded",
                             "progress_pct": 100.0,
@@ -399,8 +394,7 @@ class ModelDiskSyncManager:
 
                 progress_lock = threading.Lock()
                 copied_run = 0
-                completed_files = done_files
-                completed_bytes_committed = cached_bytes
+                cached_bytes = completed_bytes_committed
                 t_start = time.monotonic()
                 last_emit = 0.0
                 active_file = pending[0][1].name
@@ -432,6 +426,8 @@ class ModelDiskSyncManager:
                         else f"拉取到磁盘 {pct:.0f}% ({done_gb:.1f}/{tot_gb:.1f} GB)"
                     )
                     with self._lock:
+                        if cancel_ev.is_set():
+                            return
                         self._sync_states[model_id] = {
                             "status": "running",
                             "progress_pct": pct,
@@ -499,14 +495,9 @@ class ModelDiskSyncManager:
                 elapsed_total = max(0.05, time.monotonic() - t_start)
                 avg_mbs = round((copied_run / (1024 * 1024)) / elapsed_total, 1)
                 tot_gb = round(total_bytes / (1024**3), 2)
-                logger.info(
-                    "模型 [%s] 拉取到本地 SSD 完成：%.2f GB 耗时 %.1fs (均速 %.1f MB/s)",
-                    model_id,
-                    copied_run / (1024**3),
-                    elapsed_total,
-                    avg_mbs,
-                )
                 with self._lock:
+                    if cancel_ev.is_set():
+                        raise _SyncCancelledError()
                     self._sync_states[model_id] = {
                         "status": "succeeded",
                         "progress_pct": 100.0,
@@ -521,22 +512,27 @@ class ModelDiskSyncManager:
                         "error": None,
                     }
                     self._local_status_cache.pop(model_id, None)
+                logger.info(
+                    "模型 [%s] 拉取到本地 SSD 完成：%.2f GB 耗时 %.1fs (均速 %.1f MB/s)",
+                    model_id,
+                    copied_run / (1024**3),
+                    elapsed_total,
+                    avg_mbs,
+                )
             except _SyncCancelledError:
                 logger.info("模型 [%s] 拉取到本地磁盘已由用户取消（已落盘文件已保留支持续传）", model_id)
-                committed_gb = round(completed_bytes_committed / (1024**3), 2) if "completed_bytes_committed" in locals() else 0.0
-                tot_b = total_bytes if "total_bytes" in locals() else 0
-                committed_pct = round((completed_bytes_committed * 100.0) / max(1, tot_b), 1) if tot_b > 0 and "completed_bytes_committed" in locals() else 0.0
+                committed_gb = round(completed_bytes_committed / (1024**3), 2)
+                committed_pct = round(completed_bytes_committed * 100.0 / max(1, total_bytes), 1)
                 with self._lock:
-                    prev = self._sync_states.get(model_id, {})
                     self._sync_states[model_id] = {
                         "status": "cancelled",
                         "progress_pct": committed_pct,
                         "copied_gb": committed_gb,
-                        "total_gb": float(prev.get("total_gb") or 0.0),
+                        "total_gb": round(total_bytes / (1024**3), 2),
                         "speed_mb_s": 0.0,
                         "eta_sec": None,
-                        "done_files": int(prev.get("done_files") or 0),
-                        "total_files": int(prev.get("total_files") or 0),
+                        "done_files": completed_files,
+                        "total_files": total_files,
                         "current_file": None,
                         "message": "已取消拉取（已落盘文件已保留，下次点击可断点续传）",
                         "error": None,
@@ -571,12 +567,14 @@ class ModelDiskSyncManager:
             raise GatewayError("invalid_model", f"未知模型标识: {model_id}", status_code=400)
         with self._lock:
             ev = self._cancel_events.get(model_id)
-            st = self._sync_states.get(model_id)
-            if ev is None or not st or st.get("status") != "running":
-                return {"cancelled": False, "model": model_id, "sync": self.get_sync_state(model_id)}
-            ev.set()
-            st["message"] = "正在取消拉取..."
-        return {"cancelled": True, "model": model_id, "sync": self.get_sync_state(model_id)}
+            state = self._sync_states.get(model_id, _IDLE_SYNC_STATE)
+            cancelling = False
+            if ev is not None and state["status"] == "running":
+                ev.set()
+                state["message"] = "正在取消拉取..."
+                cancelling = True
+            snapshot = dict(state)
+        return {"cancelled": cancelling, "model": model_id, "sync": snapshot}
 
     def clear_local_cache(self, model_id: Optional[str] = None) -> Dict[str, Any]:
         """手动清理指定模型或全部模型的本地高速 SSD 缓存目录（绝不触碰 Google Drive 源文件）。"""

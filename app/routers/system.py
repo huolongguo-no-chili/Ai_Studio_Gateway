@@ -243,7 +243,10 @@ async def list_tasks(
 async def get_task(task_id: str, request: Request) -> Dict[str, Any]:
     """查询单个异步任务的实时状态与执行结果。"""
     base_url = build_base_url(request)
-    return task_manager.get(task_id, base_url=base_url)
+    task = task_manager.get(task_id, base_url=base_url)
+    if task["status"] == "running":
+        task["progress"] = vram_manager.get_task_progress(task_id)
+    return task
 
 
 @router.post(
