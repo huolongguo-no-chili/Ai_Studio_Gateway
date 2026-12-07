@@ -17,8 +17,10 @@ find_python() {
   for cand in \
     "${PYTHON_BIN:-}" \
     "${REPO_ROOT}/.venv/bin/python" \
+    "${REPO_ROOT}/.venv/Scripts/python.exe" \
     "/tmp/gateway_preview_venv/bin/python" \
-    "$(command -v python3 2>/dev/null || true)"; do
+    "$(command -v python3 2>/dev/null || true)" \
+    "$(command -v python 2>/dev/null || true)"; do
     if [[ -n "${cand}" && -x "${cand}" ]]; then
       if "${cand}" -c "import uvicorn, fastapi" >/dev/null 2>&1; then
         echo "${cand}"
@@ -62,7 +64,7 @@ cmd_start() {
   fi
 
   mkdir -p "$(dirname "${LOG_FILE}")"
-  # 使用 start_new_session + close_fds 彻底脱离父进程会话与标准流，确保调用方命令立刻退出
+  # 脱离父进程会话与标准流静默启动，兼容 macOS/Linux 与 Windows Git Bash
   pid="$("${py_bin}" - "${py_bin}" "${REPO_ROOT}" "${HOST}" "${PORT}" "${LOG_FILE}" <<'PY'
 import os
 import subprocess
@@ -70,15 +72,25 @@ import sys
 
 py_bin, repo_root, host, port, log_file = sys.argv[1:6]
 with open(log_file, "ab") as lf:
-    proc = subprocess.Popen(
-        [py_bin, "-m", "uvicorn", "app.main:app", "--host", host, "--port", port],
+    kwargs = dict(
         cwd=repo_root,
         stdin=subprocess.DEVNULL,
         stdout=lf,
         stderr=subprocess.STDOUT,
-        start_new_session=True,
-        close_fds=True,
         env=os.environ.copy(),
+    )
+    if sys.platform == "win32":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+    else:
+        kwargs["start_new_session"] = True
+        kwargs["close_fds"] = True
+    proc = subprocess.Popen(
+        [py_bin, "-m", "uvicorn", "app.main:app", "--host", host, "--port", port],
+        **kwargs,
     )
 print(proc.pid)
 PY
