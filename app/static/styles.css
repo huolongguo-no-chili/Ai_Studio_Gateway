@@ -8,9 +8,9 @@
   --border: #dfe5ee;
   --border-soft: #eaeff6;
 
-  --text-primary: #1f1f1f;
-  --text-secondary: #444746;
-  --text-muted: #5f6368;
+  --text-primary: #1f2328;
+  --text-secondary: #4a5058;
+  --text-muted: #656d76;
 
   /* 统一 Google Blue 主色系 */
   --accent: #1a73e8;
@@ -23,12 +23,12 @@
   --gemini-grad: linear-gradient(90deg, #4285f4 0%, #7b61ff 52%, #d96570 100%);
 
   /* 克制语义状态色 */
-  --ok: #137333;
-  --ok-bg: #e6f4ea;
-  --warn: #b06000;
+  --ok: #1b6e39;
+  --ok-bg: #eaf5ee;
+  --warn: #a15c07;
   --warn-bg: #fef7e0;
-  --err: #c5221f;
-  --err-bg: #fce8e6;
+  --err: #b82924;
+  --err-bg: #fceae8;
 
   --code-bg: #1e1f20;
   --code-head: #28292a;
@@ -43,8 +43,10 @@
   --shadow-float: 0 2px 12px rgba(15, 23, 42, 0.05), 0 0 0 1px rgba(15, 23, 42, 0.04);
   --shadow-focus: 0 6px 24px rgba(26, 115, 232, 0.12), 0 0 0 1.5px rgba(26, 115, 232, 0.35);
 
-  --font-sans: "Google Sans", "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
-  --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+  /* 跨平台无衬线字体栈：macOS 走 SF + PingFang SC，Windows 走 Segoe UI + Microsoft YaHei UI */
+  --font-sans: "Google Sans", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", sans-serif;
+  /* 等宽字体栈显式追加现代中文无衬线回退，彻底避免 Windows 等宽容器内中文掉回锯齿宋体 */
+  --font-mono: "JetBrains Mono", "Cascadia Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", monospace;
 }
 
 * {
@@ -61,6 +63,8 @@ html, body {
   font-size: 14px;
   line-height: 1.6;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
 }
 
 /* 细腻滚动条 */
@@ -81,7 +85,8 @@ a {
 }
 
 .hidden { display: none !important; }
-.mono { font-family: var(--font-mono); }
+.mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.tabular { font-variant-numeric: tabular-nums; }
 
 /* 隐藏丑陋原生 file input */
 .sr-file-input {
@@ -321,7 +326,7 @@ a {
 
 .nav-item.active .nav-item-title {
   color: var(--accent-on-soft);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .vendor-logo {
@@ -563,6 +568,7 @@ a {
 .stat-value {
   font-size: 20px;
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
   color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -677,8 +683,54 @@ a {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
+  gap: 10px;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.model-meta-spec {
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.model-meta-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-meta-status::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #b0b8c4;
+  flex-shrink: 0;
+}
+
+.model-meta-status.ready {
+  color: var(--text-secondary);
+}
+
+.model-meta-status.ready::before {
+  background: #34a853;
+}
+
+.model-meta-status.unready {
+  color: var(--text-muted);
+}
+
+.model-meta-dev {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
   color: var(--text-muted);
 }
 
@@ -725,9 +777,9 @@ a {
 }
 .res-btn.active-vram {
   background: var(--ok-bg);
-  border-color: #b7dfc4;
+  border-color: #c2e2cc;
   color: var(--ok);
-  font-weight: 600;
+  font-weight: 500;
 }
 .res-btn.active-vram:hover:not(:disabled) {
   background: var(--err-bg);
@@ -738,7 +790,7 @@ a {
   background: var(--accent-soft-2);
   border-color: #bdd6fb;
   color: var(--accent);
-  font-weight: 600;
+  font-weight: 500;
 }
 .res-btn.active-ram:hover:not(:disabled) {
   background: var(--err-bg);
@@ -749,7 +801,7 @@ a {
   background: var(--warn-bg);
   border-color: #f5d68b;
   color: var(--warn);
-  font-weight: 600;
+  font-weight: 500;
   opacity: 1 !important;
   cursor: wait;
 }
@@ -1178,7 +1230,8 @@ a {
 }
 
 .field-val {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
   font-size: 12.5px;
   color: var(--accent);
   font-weight: 500;
@@ -1260,6 +1313,11 @@ a {
   min-height: 76px;
 }
 
+.input::placeholder, .textarea::placeholder {
+  font-family: var(--font-sans);
+  color: #8b949e;
+}
+
 .input:focus, .select:focus, .textarea:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft-2);
@@ -1305,7 +1363,7 @@ a {
   background: var(--accent-soft);
   border-color: transparent;
   color: var(--accent-on-soft);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 /* Material 3 滑动开关（彻底取代原生丑方框 checkbox） */
@@ -1613,8 +1671,9 @@ details.adv-group:not([open]) .adv-toggle-hint::before { content: "展开"; }
 }
 
 .meta-chip {
-  font-family: var(--font-mono);
-  font-size: 12px;
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  font-size: 12.5px;
   color: var(--text-secondary);
   background: var(--bg-surface);
   border-radius: var(--radius-pill);
@@ -1720,8 +1779,9 @@ details.adv-group:not([open]) .adv-toggle-hint::before { content: "展开"; }
   border-radius: var(--radius-md);
   background: var(--err-bg);
   color: var(--err);
-  font-family: var(--font-mono);
-  font-size: 13px;
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -2216,7 +2276,7 @@ details.adv-group:not([open]) .adv-toggle-hint::before { content: "展开"; }
   padding: 2px 8px;
   border-radius: var(--radius-pill);
   font-size: 11.5px;
-  font-weight: 600;
+  font-weight: 500;
   white-space: nowrap;
 }
 .tier-pill.primary {
@@ -2440,7 +2500,8 @@ details.adv-group:not([open]) .adv-toggle-hint::before { content: "展开"; }
 
 .modal-kpi-val {
   font-size: 14px;
-  font-weight: 600;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
   color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2587,8 +2648,9 @@ details.adv-group:not([open]) .adv-toggle-hint::before { content: "展开"; }
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
   color: var(--text-muted);
 }
 
