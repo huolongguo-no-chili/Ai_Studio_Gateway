@@ -222,7 +222,7 @@ window.GATEWAY_SPECS = (() => {
         result: {
           model: "minimax_h3",
           filename: "minimax_h3_8f4c1a2e9b01.mp4",
-          url: "https://your-gateway/api/v1/files/minimax_h3_8f4c1a2e9b01.mp4?api_key=...",
+          url: "https://your-gateway/api/v1/files/minimax_h3_8f4c1a2e9b01.mp4?expires=...&sig=...",
           width: 1344,
           height: 768,
           frame_length: 124,
@@ -312,7 +312,7 @@ window.GATEWAY_SPECS = (() => {
           {
             index: 0,
             filename: "flux3_a1b2c3d4e5f6.png",
-            url: "https://your-gateway/api/v1/files/flux3_a1b2c3d4e5f6.png?api_key=...",
+            url: "https://your-gateway/api/v1/files/flux3_a1b2c3d4e5f6.png?expires=...&sig=...",
             seed: 882741029,
             width: 2048,
             height: 1152,
@@ -591,13 +591,13 @@ window.GATEWAY_SPECS = (() => {
           {
             stem: "Vocals",
             filename: "roformer_9c21ab_vocals_0.wav",
-            url: "https://your-gateway/api/v1/files/roformer_9c21ab_vocals_0.wav?api_key=...",
+            url: "https://your-gateway/api/v1/files/roformer_9c21ab_vocals_0.wav?expires=...&sig=...",
             format: "wav",
           },
           {
             stem: "Instrumental",
             filename: "roformer_9c21ab_instrumental_1.wav",
-            url: "https://your-gateway/api/v1/files/roformer_9c21ab_instrumental_1.wav?api_key=...",
+            url: "https://your-gateway/api/v1/files/roformer_9c21ab_instrumental_1.wav?expires=...&sig=...",
             format: "wav",
           },
         ],

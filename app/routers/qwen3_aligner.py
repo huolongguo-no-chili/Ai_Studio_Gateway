@@ -10,7 +10,8 @@ from fastapi.responses import PlainTextResponse
 
 from app.auth import build_base_url, verify_api_key
 from app.core.media import build_dual_openapi_extra, parse_dual_request
-from app.core.task_manager import task_manager
+from app.core.vram_manager import vram_manager
+from app.core.task_manager import task_manager, idempotency_key
 from app.errors import GatewayError
 from app.schemas.qwen3_aligner import Qwen3AlignerRequest
 from app.services.qwen3_asr_client import qwen3_asr_client
@@ -31,6 +32,8 @@ async def create_alignment(request: Request, response: Response) -> Any:
     独立调用 Qwen/Qwen3-ForcedAligner-0.6B 对已知文本与音频进行毫秒级强制对齐，
     绝不重跑 ASR 改写原词，严格校验官方支持的 11 种语言。
     """
+    if not task_manager.known_key(idempotency_key(request)):
+        await run_in_threadpool(vram_manager.require_ready, "qwen3_aligner")
     req, single_files, _ = await parse_dual_request(
         request,
         Qwen3AlignerRequest,
@@ -75,7 +78,8 @@ async def create_alignment(request: Request, response: Response) -> Any:
 
     response.status_code = status.HTTP_202_ACCEPTED
     base_url = build_base_url(request)
-    return task_manager.submit(
+    return await run_in_threadpool(
+        task_manager.submit,
         model="qwen3_aligner",
         fn=lambda tid: qwen3_asr_client.align(req, uploaded, task_id=tid),
         params_summary=summary,

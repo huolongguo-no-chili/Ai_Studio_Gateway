@@ -67,7 +67,16 @@ def _max_bytes() -> int:
     return settings.max_upload_mb * 1024 * 1024
 
 
-def save_bytes_to_tmp(data: bytes, ext: str) -> str:
+def _media_temp_dir(task_id):
+    if task_id:
+        from app.core.task_manager import task_manager
+
+        return task_manager.output_dir(task_id)
+    settings.ensure_runtime_dirs()
+    return settings.tmp_dir
+
+
+def save_bytes_to_tmp(data: bytes, ext: str, task_id=None) -> str:
     """将字节内容安全落盘至临时目录。"""
     if len(data) > _max_bytes():
         raise GatewayError(
@@ -77,7 +86,7 @@ def save_bytes_to_tmp(data: bytes, ext: str) -> str:
         )
     settings.ensure_runtime_dirs()
     safe_ext = ext if ext.startswith(".") else f".{ext}"
-    dst = settings.tmp_dir / f"{uuid.uuid4().hex}{safe_ext}"
+    dst = _media_temp_dir(task_id) / f"{uuid.uuid4().hex}{safe_ext}"
     dst.write_bytes(data)
     return str(dst)
 
@@ -91,27 +100,35 @@ async def save_upload_file(upload: StarletteUploadFile, default_ext: str) -> str
     dst = settings.tmp_dir / f"{uuid.uuid4().hex}{ext}"
     total = 0
     limit = _max_bytes()
-    with open(dst, "wb") as out:
-        while True:
-            chunk = await upload.read(1024 * 1024)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > limit:
-                out.close()
-                if dst.exists():
-                    dst.unlink()
-                raise GatewayError(
-                    code="payload_too_large",
-                    message=f"上传文件超过大小限制 ({settings.max_upload_mb} MB)",
-                    status_code=413,
-                )
-            out.write(chunk)
-    await upload.close()
+    from app.core.task_manager import register_upload
+
+    register_upload(dst)
+    try:
+        with open(dst, "wb") as out:
+            while True:
+                chunk = await upload.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    out.close()
+                    if dst.exists():
+                        dst.unlink()
+                    raise GatewayError(
+                        code="payload_too_large",
+                        message=f"上传文件超过大小限制 ({settings.max_upload_mb} MB)",
+                        status_code=413,
+                    )
+                out.write(chunk)
+    except BaseException:
+        dst.unlink(missing_ok=True)
+        raise
+    finally:
+        await upload.close()
     return str(dst)
 
 
-def resolve_media_source(source: str, default_ext: str) -> str:
+def resolve_media_source(source: str, default_ext: str, task_id=None) -> str:
     """
     解析公网 URL、本地临时文件路径或 Base64 / Data URI 为本地临时文件路径。
     调用方负责在使用完成后清理返回的临时文件。
@@ -125,12 +142,14 @@ def resolve_media_source(source: str, default_ext: str) -> str:
     if match:
         mime = match.group("mime")
         raw_b64 = re.sub(r"\s+", "", match.group("data"))
+        if len(raw_b64) > ((_max_bytes() + 2) // 3) * 4:
+            raise GatewayError("payload_too_large", "媒体超出大小限制", status_code=413)
         try:
             data = base64.b64decode(raw_b64, validate=True)
         except (binascii.Error, ValueError) as exc:
             raise GatewayError("invalid_base64", f"Base64 解码失败: {exc}", status_code=400)
         ext = _guess_ext_from_mime(mime, default_ext)
-        return save_bytes_to_tmp(data, ext)
+        return save_bytes_to_tmp(data, ext, task_id)
 
     # 2. HTTP / HTTPS URL
     if value.startswith("http://") or value.startswith("https://"):
@@ -140,7 +159,7 @@ def resolve_media_source(source: str, default_ext: str) -> str:
                 value,
                 stream=True,
                 timeout=settings.request_download_timeout,
-                headers={"User-Agent": "AI-Studio-Gateway/3.0"},
+                headers={"User-Agent": "AI-Studio-Gateway/4"},
             )
             resp.raise_for_status()
         except requests.RequestException as exc:
@@ -150,42 +169,55 @@ def resolve_media_source(source: str, default_ext: str) -> str:
                 status_code=400,
             )
 
-        ext = _guess_ext_from_mime(resp.headers.get("content-type"), "")
-        ctype_low = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
-        if ctype_low in ("text/html", "application/xhtml+xml"):
-            raise GatewayError(
-                code="invalid_media_url",
-                message="远程 URL 返回的是 HTML 网页而非媒体直链，请检查链接地址",
-                status_code=400,
-            )
-        if not ext:
-            ext = _guess_ext_from_url(value, default_ext)
-        dst = settings.tmp_dir / f"{uuid.uuid4().hex}{ext}"
-        total = 0
-        limit = _max_bytes()
-        with open(dst, "wb") as out:
-            for chunk in resp.iter_content(chunk_size=1024 * 1024):
-                if not chunk:
-                    continue
-                total += len(chunk)
-                if total > limit:
-                    out.close()
-                    if dst.exists():
-                        dst.unlink()
-                    raise GatewayError(
-                        code="payload_too_large",
-                        message=f"远程媒体大小超过限制 ({settings.max_upload_mb} MB)",
-                        status_code=413,
-                    )
-                out.write(chunk)
-        return str(dst)
+        dst = None
+        try:
+            ext = _guess_ext_from_mime(resp.headers.get("content-type"), "")
+            ctype_low = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+            if ctype_low in ("text/html", "application/xhtml+xml"):
+                raise GatewayError(
+                    code="invalid_media_url",
+                    message="远程 URL 返回的是 HTML 网页而非媒体直链，请检查链接地址",
+                    status_code=400,
+                )
+            if not ext:
+                ext = _guess_ext_from_url(value, default_ext)
+            dst = _media_temp_dir(task_id) / f"{uuid.uuid4().hex}{ext}"
+            total = 0
+            limit = _max_bytes()
+            with open(dst, "wb") as out:
+                for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                    from app.core.task_manager import task_manager
+
+                    task_manager.check_cancelled(task_id)
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > limit:
+                        out.close()
+                        if dst.exists():
+                            dst.unlink()
+                        raise GatewayError(
+                            code="payload_too_large",
+                            message=f"远程媒体大小超过限制 ({settings.max_upload_mb} MB)",
+                            status_code=413,
+                        )
+                    out.write(chunk)
+            return str(dst)
+        except BaseException:
+            if dst is not None:
+                dst.unlink(missing_ok=True)
+            raise
+        finally:
+            resp.close()
 
     # 3. 裸 Base64 字符串
     cleaned = re.sub(r"\s+", "", value)
     if len(cleaned) >= 16:
+        if len(cleaned) > ((_max_bytes() + 2) // 3) * 4:
+            raise GatewayError("payload_too_large", "媒体超出大小限制", status_code=413)
         try:
             data = base64.b64decode(cleaned, validate=True)
-            return save_bytes_to_tmp(data, default_ext)
+            return save_bytes_to_tmp(data, default_ext, task_id)
         except (binascii.Error, ValueError):
             pass
 
@@ -312,10 +344,7 @@ async def parse_dual_request(
     try:
         validated = schema_cls.model_validate(raw_data)
     except ValidationError as exc:
-        cleanup_temp_files(
-            list(saved_single.values())
-            + [p for paths in saved_multi.values() for p in paths]
-        )
+        cleanup_temp_files(list(saved_single.values()) + [p for paths in saved_multi.values() for p in paths])
         raise GatewayError(
             code="validation_error",
             message="请求参数校验失败",

@@ -1,0 +1,250 @@
+"""Linux-side process supervision shared by both Colab clients."""
+
+import contextlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+import uuid
+
+import requests
+
+STATE = Path("/content/.ai-studio-runtime")
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def identity(pid):
+    try:
+        fields = (Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
+        if fields[0] == "Z":
+            return None
+        return (int(fields[2]), int(fields[19]))
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def owned(pid, boot):
+    try:
+        tag = ("AI_STUDIO_BOOT_ID=" + boot).encode()
+        return tag in (Path("/proc") / str(pid) / "environ").read_bytes().split(b"\0")
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        return False
+
+
+def members(boot):
+    return {
+        int(p.name): ident
+        for p in Path("/proc").iterdir()
+        if p.name.isdecimal() and (ident := identity(int(p.name))) and owned(p.name, boot)
+    }
+
+
+def stop(record):
+    boot = record.get("boot")
+    if not boot:
+        return
+    for sig, seconds in ((signal.SIGTERM, 12), (signal.SIGKILL, 5)):
+        targets = members(boot)
+        if not targets:
+            return
+        for pid, (pgid, ticks) in targets.items():
+            if pid == os.getpid() or pgid == os.getpgrp():
+                raise RuntimeError("进程归属与运维调用者冲突")
+            # Verify on a pidfd to avoid signalling a recycled PID. Children inherit the boot tag.
+            try:
+                fd = os.pidfd_open(pid)
+            except ProcessLookupError:
+                continue
+            try:
+                if identity(pid) == (pgid, ticks) and owned(pid, boot):
+                    with contextlib.suppress(ProcessLookupError):
+                        signal.pidfd_send_signal(fd, sig)
+            finally:
+                os.close(fd)
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if not members(boot):
+                return
+            time.sleep(0.2)
+    if members(boot):
+        raise RuntimeError("旧服务树仍有存活成员")
+
+
+def save(record):
+    tmp = STATE / "processes.tmp"
+    with tmp.open("w") as stream:
+        json.dump(record, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(tmp, STATE / "processes.json")
+
+
+def spawn(role, args, log, record, env):
+    with open(log, "wb") as output:
+        proc = subprocess.Popen(
+            args,
+            cwd=ROOT,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    ident = identity(proc.pid)
+    if not ident or ident[0] != proc.pid:
+        raise RuntimeError(f"{role} 提前退出")
+    record[role] = dict(pid=proc.pid, pgid=ident[0], start_ticks=ident[1])
+    save(record)
+    return proc
+
+
+def owns_listener(pid, port):
+    inodes = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        if not Path(table).exists():
+            continue
+        for line in Path(table).read_text().splitlines()[1:]:
+            row = line.split()
+            if row[3] == "0A" and int(row[1].split(":")[1], 16) == port:
+                inodes.add("socket:[" + row[9] + "]")
+    for fd in (Path("/proc") / str(pid) / "fd").iterdir():
+        with contextlib.suppress(OSError):
+            if os.readlink(fd) in inodes:
+                return True
+    return False
+
+
+def wait_ready(proc, record, base, seconds):
+    deadline = time.monotonic() + seconds
+    last = "尚无响应"
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"进程提前退出 {proc.returncode}")
+        try:
+            r = requests.get(base + "/api/v1/system/ready", timeout=(2, 3), allow_redirects=False)
+            r.raise_for_status()
+            obj = r.json()
+            if (obj.get("boot_id"), obj.get("commit")) == (record["boot"], record["commit"]):
+                return
+            last = "就绪实例身份不符"
+        except (requests.RequestException, ValueError) as exc:
+            last = str(exc)
+        time.sleep(0.5)
+    raise RuntimeError(f"就绪检查超时 {last}")
+
+
+def deploy():
+    import fcntl
+
+    port = int(os.environ.get("REMOTE_PORT", "8000"))
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    with (STATE / "deploy.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        key = os.environ.get("API_KEY")
+        if not key:
+            sys.path.insert(0, str(ROOT))
+            from app.core.local_access import private_key
+
+            path = STATE / "admin.key"
+            first = not path.exists()
+            key = private_key(path)
+            if first:
+                print(f"管理密钥已保存于本实例私有文件 {path}", flush=True)
+        if len(key) < 32:
+            raise RuntimeError("公网管理密钥至少需要 32 字符")
+        previous = STATE / "processes.json"
+        if previous.exists():
+            stop(json.loads(previous.read_text()))
+        with socket.socket() as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError as exc:
+                raise RuntimeError(f"端口 {port} 已有外来监听者，请核对归属") from exc
+        record = dict(
+            boot=uuid.uuid4().hex,
+            port=port,
+            commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+        )
+        env = {
+            **os.environ,
+            "API_KEY": key,
+            "AI_STUDIO_BOOT_ID": record["boot"],
+            "AI_STUDIO_COMMIT": record["commit"],
+            "AI_STUDIO_PUBLIC_ORIGIN_FILE": str(previous),
+        }
+        save(record)
+        base = f"http://127.0.0.1:{port}"
+        try:
+            gateway = spawn(
+                "gateway",
+                [
+                    sys.executable,
+                    "-m",
+                    "uvicorn",
+                    "app.main:app",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--no-access-log",
+                ],
+                "/content/api_server.log",
+                record,
+                env,
+            )
+            wait_ready(gateway, record, base, 90)
+            if not owns_listener(gateway.pid, port):
+                raise RuntimeError("监听端口归属未确认")
+            log = Path("/content/cloudflared.log")
+            tunnel = spawn(
+                "tunnel",
+                ["/content/cloudflared", "tunnel", "--no-autoupdate", "--url", base],
+                log,
+                record,
+                env,
+            )
+            end = time.monotonic() + 60
+            while time.monotonic() < end:
+                if tunnel.poll() is not None:
+                    raise RuntimeError("隧道进程提前退出")
+                found = re.search(
+                    r"https://[a-z0-9-]+\.trycloudflare\.com\b", log.read_text(errors="replace")
+                )
+                if found:
+                    break
+                time.sleep(0.5)
+            else:
+                raise TimeoutError("新隧道未获得 URL")
+            url = found.group()
+            wait_ready(tunnel, record, url, 75)
+            record["public_origin"] = url
+            save(record)
+            print(f"控制台 {url}/  ·  boot {record['boot']}  ·  {record['commit'][:12]}", flush=True)
+        except BaseException:
+            stop(record)
+            raise
+
+
+def health():
+    base = "http://127.0.0.1:" + os.environ.get("REMOTE_PORT", "8000")
+    key = os.environ.get("API_KEY") or (STATE / "admin.key").read_text().strip()
+    headers = {"X-API-Key": key}
+    for path in ("health", "models"):
+        r = requests.get(base + "/api/v1/system/" + path, headers=headers, timeout=15)
+        r.raise_for_status()
+        data = r.json()
+        if path == "health":
+            print(json.dumps(data, ensure_ascii=False))
+        else:
+            for m in data["models"]:
+                drive = m["drive_ready"] if m["drive_checked"] else "未探测"
+                print(f"{m['id']}  Drive={drive}  SSD={m['local_disk_ready']}  {m['device_detail']}")
+
+
+if __name__ == "__main__":
+    {"deploy": deploy, "health": health}[sys.argv[1]]()

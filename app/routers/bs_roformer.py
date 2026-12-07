@@ -9,7 +9,8 @@ from fastapi.concurrency import run_in_threadpool
 
 from app.auth import build_base_url, verify_api_key
 from app.core.media import build_dual_openapi_extra, parse_dual_request
-from app.core.task_manager import task_manager
+from app.core.vram_manager import vram_manager
+from app.core.task_manager import task_manager, idempotency_key
 from app.errors import GatewayError
 from app.schemas.bs_roformer import BSRoFormerRequest
 from app.services.bs_roformer import bs_roformer_service
@@ -30,6 +31,8 @@ async def create_separation(request: Request, response: Response) -> Dict[str, A
     使用 BS-RoFormer Viperx-1297 执行人声与伴奏分离。
     支持文件上传 / URL / Base64，完整暴露输出格式、采样率、单轨导出、归一化与 MDXC 高级参数。
     """
+    if not task_manager.known_key(idempotency_key(request)):
+        await run_in_threadpool(vram_manager.require_ready, "bs_roformer")
     req, single_files, _ = await parse_dual_request(
         request,
         BSRoFormerRequest,
@@ -73,7 +76,8 @@ async def create_separation(request: Request, response: Response) -> Dict[str, A
         )
 
     response.status_code = status.HTTP_202_ACCEPTED
-    return task_manager.submit(
+    return await run_in_threadpool(
+        task_manager.submit,
         model="bs_roformer",
         fn=lambda tid: bs_roformer_service.separate(
             task_id=tid,

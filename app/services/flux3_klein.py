@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import logging
+from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional
 
 from PIL import Image
 
 from app.auth import build_file_url
+from app.core.residency import inspect_components, materialize_cpu_weights
 from app.config import settings
 from app.core.media import cleanup_temp_files, resolve_media_source
 from app.core.model_cache import disk_sync_manager
@@ -43,9 +45,7 @@ _DIFFUSERS_VAE_TO_FLUX2_MAP: Dict[str, str] = {
 }
 
 
-def convert_flux2_vae_state_dict(
-    vae_state_dict: Dict[str, Any], config: Any
-) -> Dict[str, Any]:
+def convert_flux2_vae_state_dict(vae_state_dict: Dict[str, Any], config: Any) -> Dict[str, Any]:
     """将 Black Forest Labs 原始 ae.safetensors 权重字典转换为 Diffusers AutoencoderKLFlux2 格式。"""
     # 若权重本身已是 Diffusers 键名格式，直接返回
     if any(k.startswith("encoder.down_blocks.") for k in vae_state_dict):
@@ -93,9 +93,7 @@ def convert_flux2_vae_state_dict(
 
     num_down = len(_cfg_get("down_block_types", [None, None, None, None]))
     for i in range(num_down):
-        resnets = [
-            k for k in vae_state_dict if f"down.{i}" in k and f"down.{i}.downsample" not in k
-        ]
+        resnets = [k for k in vae_state_dict if f"down.{i}" in k and f"down.{i}.downsample" not in k]
         _update_resnet(resnets, f"down.{i}.block", f"down_blocks.{i}.resnets")
         if f"encoder.down.{i}.downsample.conv.weight" in vae_state_dict:
             new_ckpt[f"encoder.down_blocks.{i}.downsamplers.0.conv.weight"] = vae_state_dict[
@@ -115,9 +113,7 @@ def convert_flux2_vae_state_dict(
     num_up = len(_cfg_get("up_block_types", [None, None, None, None]))
     for i in range(num_up):
         block_id = num_up - 1 - i
-        resnets = [
-            k for k in vae_state_dict if f"up.{block_id}" in k and f"up.{block_id}.upsample" not in k
-        ]
+        resnets = [k for k in vae_state_dict if f"up.{block_id}" in k and f"up.{block_id}.upsample" not in k]
         _update_resnet(resnets, f"up.{block_id}.block", f"up_blocks.{i}.resnets")
         if f"decoder.up.{block_id}.upsample.conv.weight" in vae_state_dict:
             new_ckpt[f"decoder.up_blocks.{i}.upsamplers.0.conv.weight"] = vae_state_dict[
@@ -146,7 +142,7 @@ class Flux3KleinService:
     def __init__(self) -> None:
         self._pipe: Any = None
         self._manager: Any = None
-        self._gpu_enabled: bool = False
+
         self._offload_mode: bool = False
         vram_manager.register_model(
             model_id="flux3_klein",
@@ -166,15 +162,35 @@ class Flux3KleinService:
         return float(gpu.get("vram_total_gb") or 0.0) < 36.0
 
     def probe_state(self) -> Dict[str, Any]:
-        """真实探测 FLUX.3 Pipeline 是否在内存中存活以及当前 GPU 驻留/动态卸载策略。"""
-        if self._pipe is None:
-            return {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
-        if self._gpu_enabled:
-            detail = "cuda:offload(RAM→GPU)" if self._offload_mode else "cuda:full"
-            return {"in_vram": True, "in_ram": False, "device_detail": detail}
-        return {"in_vram": False, "in_ram": True, "device_detail": "cpu:ram"}
+        parts = (
+            {k: getattr(self._pipe, k, None) for k in ("transformer", "vae", "text_encoder")}
+            if self._pipe
+            else {}
+        )
+        state = inspect_components(parts)
+        state["hook_counts"] = {
+            k: sum(
+                1 for m in v.modules() if getattr(m, "_hf_hook", None) or getattr(m, "_diffusers_hook", None)
+            )
+            for k, v in parts.items()
+            if v is not None
+        }
+        state["offload_hooks"] = self._offload_mode
+        if self._offload_mode:
+            if not all(state["hook_counts"].get(k, 0) for k in ("transformer", "vae", "text_encoder")):
+                state.update(
+                    in_vram=False,
+                    in_ram=False,
+                    evidence_status="unknown",
+                    device_detail="diffusers:hooks_incomplete",
+                )
+            elif state["in_vram"]:
+                state["device_detail"] = "cuda:managed_resident"
+            elif not state["in_ram"]:
+                state["device_detail"] = "diffusers:mixed"
+        return state
 
-    def _build_pipeline(self, enable_cuda_offload: bool) -> None:
+    def _build_pipeline(self) -> None:
         local_dir = disk_sync_manager.resolve_local_model_dir("flux3_klein")
 
         import safetensors.torch
@@ -190,21 +206,24 @@ class Flux3KleinService:
             flux_dir = str(local_dir)
 
             # 1. 先加载轻量 VAE（~335MB），内置官方 BFL->Diffusers 键映射
-            vram_manager.set_stage("[1/3] 从本地磁盘加载 VAE 权重", progress_pct=12.0)
-            vae = AutoencoderKLFlux2.from_config(f"{flux_dir}/vae/config.json")
+            vram_manager.set_stage("[1/3] 从本地磁盘加载 VAE 权重")
+            vae = AutoencoderKLFlux2.from_config(
+                AutoencoderKLFlux2.load_config(f"{flux_dir}/vae", local_files_only=True)
+            )
             vae_raw_sd = safetensors.torch.load_file(f"{flux_dir}/ae.safetensors")
             vae_sd = convert_flux2_vae_state_dict(vae_raw_sd, vae.config)
             incompat = vae.load_state_dict(vae_sd, strict=False)
             if incompat.missing_keys:
-                logger.warning("FLUX.3 VAE 存在缺失键 (%d): %s", len(incompat.missing_keys), incompat.missing_keys[:6])
+                raise ValueError(f"FLUX VAE 缺少必需权重 {incompat.missing_keys[:6]}")
             vae.to(torch.float32).eval()
             del vae_raw_sd, vae_sd
 
             # 2. 再加载根目录单文件 BF16 蒸馏版 DiT
-            vram_manager.set_stage("[2/3] 从本地磁盘加载 DiT 主权重", progress_pct=32.0)
+            vram_manager.set_stage("[2/3] 从本地磁盘加载 DiT 主权重")
             transformer = Flux3Transformer2DModel.from_single_file(
                 f"{flux_dir}/model.safetensors",
                 config=flux_dir,
+                local_files_only=True,
                 subfolder="transformer",
                 torch_dtype=torch.bfloat16,
             )
@@ -214,34 +233,33 @@ class Flux3KleinService:
                 blocks.sub_blocks.pop("prompt_upsampler")
 
             mgr = ComponentsManager()
-            use_cuda = bool(enable_cuda_offload and torch.cuda.is_available())
-            use_offload = bool(use_cuda and self._should_use_cpu_offload())
-            if use_offload:
-                mgr.enable_auto_cpu_offload(device="cuda")
-
-            vram_manager.set_stage("[3/3] 从本地磁盘加载文本编码器", progress_pct=68.0)
+            vram_manager.set_stage("[3/3] 从本地磁盘加载文本编码器")
             pipe = blocks.init_pipeline(flux_dir, components_manager=mgr)
-            pipe.load_components(
-                names=["text_encoder", "tokenizer"], dtype={"default": torch.bfloat16}
-            )
+            needed = ["text_encoder", "tokenizer"]
+            if pipe.scheduler is None:
+                needed.append("scheduler")
+            for name in needed:
+                spec = pipe.get_component_spec(name)
+                source = Path(str(spec.pretrained_model_name_or_path))
+                component_dir = (source / (spec.subfolder or "")).resolve()
+                if (
+                    not source.is_absolute()
+                    or not component_dir.is_relative_to(local_dir)
+                    or not component_dir.is_dir()
+                ):
+                    raise ValueError(f"FLUX {name} 未绑定已验证的 SSD 快照")
+            pipe.load_components(names=needed, local_files_only=True, dtype={"text_encoder": torch.bfloat16})
+            if any(getattr(pipe, name, None) is None for name in needed):
+                raise ValueError("FLUX 本地组件不完整")
             pipe.update_components(transformer=transformer, vae=vae)
 
-            if use_cuda and not use_offload:
-                vram_manager.set_stage("迁入 GPU 显存", progress_pct=88.0)
-                for attr in ("transformer", "vae", "text_encoder"):
-                    comp = getattr(pipe, attr, None)
-                    if comp is not None and hasattr(comp, "to"):
-                        comp.to("cuda")
-
+            materialize_cpu_weights(
+                {name: getattr(pipe, name) for name in ("transformer", "vae", "text_encoder")}
+            )
             self._pipe = pipe
             self._manager = mgr
-            self._gpu_enabled = use_cuda
-            self._offload_mode = use_offload
-            vram_manager.set_stage("FLUX.3 加载完成", progress_pct=96.0)
-            logger.info(
-                "FLUX.3 Image Klein 加载完成 (%s)",
-                "GPU auto_cpu_offload" if use_offload else ("GPU 全量显存驻留" if use_cuda else "CPU RAM 常驻"),
-            )
+            self._offload_mode = False
+            vram_manager.set_stage("FLUX.3 内存就绪")
         except Exception:
             self.unload()
             raise
@@ -256,51 +274,41 @@ class Flux3KleinService:
                 message="FLUX.3 Image Klein 尚未入驻系统内存，请先点击「入驻内存」",
                 status_code=409,
             )
-        if not self._gpu_enabled and torch.cuda.is_available():
-            use_offload = self._should_use_cpu_offload()
-            if use_offload and self._manager is not None:
-                vram_manager.set_stage("激活 GPU 动态显存调度", progress_pct=65.0)
-                self._manager.enable_auto_cpu_offload(device="cuda")
+        if not self.probe_state()["in_vram"] and torch.cuda.is_available():
+            if self._should_use_cpu_offload() and self._manager is not None and not self._offload_mode:
+                vram_manager.set_stage("绑定 L4 组件钩子")
                 self._offload_mode = True
-                logger.info("FLUX.3 Image Klein 已从系统内存激活 GPU 动态卸载调度")
-            else:
-                comps = ("transformer", "vae", "text_encoder")
-                for idx, attr in enumerate(comps):
-                    comp = getattr(self._pipe, attr, None)
-                    if comp is not None and hasattr(comp, "to"):
-                        vram_manager.set_stage(
-                            f"迁入显存 [{idx + 1}/{len(comps)}] {attr}",
-                            progress_pct=25.0 + idx * 25.0,
-                        )
-                        comp.to("cuda")
-                self._offload_mode = False
-                logger.info("FLUX.3 Image Klein 已从系统内存全量迁入 GPU 显存")
-            self._gpu_enabled = True
-            vram_manager.set_stage("FLUX.3 显存就绪", progress_pct=96.0)
+
+                def require_manual_move(**kwargs):
+                    raise GatewayError(
+                        "residency_changed", "FLUX 组件已回迁，请手动重新加载显存", status_code=409
+                    )
+
+                self._manager.enable_auto_cpu_offload(device="cuda", offload_strategy=require_manual_move)
+            comps = ("transformer", "vae", "text_encoder")
+            for idx, name in enumerate(comps):
+                vram_manager.set_stage(f"迁入显存 [{idx + 1}/{len(comps)}] {name}", 100.0 * idx / len(comps))
+                getattr(self._pipe, name).to("cuda")
+
+            vram_manager.set_stage("FLUX.3 显存就绪")
 
     def load_to_ram(self) -> None:
         """将 FLUX.3 Klein 从本地高速磁盘加载（或从显存退回）至系统内存 CPU RAM。"""
         if self._pipe is not None:
-            vram_manager.set_stage("将 FLUX.3 从显存退回系统内存", progress_pct=45.0)
-            if self._manager is not None and hasattr(self._manager, "disable_auto_cpu_offload"):
-                try:
-                    self._manager.disable_auto_cpu_offload()
-                except Exception:
-                    pass
-            for attr in ("transformer", "vae", "text_encoder"):
-                comp = getattr(self._pipe, attr, None)
-                if comp is not None and hasattr(comp, "to"):
-                    try:
-                        comp.to("cpu")
-                    except Exception:
-                        pass
-            self._gpu_enabled = False
+            vram_manager.set_stage("将 FLUX.3 从显存退回系统内存")
+            if self._offload_mode:
+                self._manager.disable_auto_cpu_offload()
+            for name in ("transformer", "vae", "text_encoder"):
+                getattr(self._pipe, name).to("cpu")
+
             self._offload_mode = False
             free_cuda_memory()
-            vram_manager.set_stage("FLUX.3 已退回系统内存", progress_pct=95.0)
+            vram_manager.set_stage("FLUX.3 已退回系统内存")
             logger.info("FLUX.3 Image Klein 已撤回至系统内存 (RAM)，GPU 显存已释放")
             return
-        self._build_pipeline(enable_cuda_offload=False)
+        if not vram_manager.allow_cold_ram:
+            raise GatewayError("residency_lost", "原模型实例已丢失，请手动重新入驻内存", status_code=409)
+        self._build_pipeline()
 
     def unload(self) -> None:
         """彻底释放 FLUX.3 Pipeline、GPU 显存与 15~22GB 系统内存。"""
@@ -312,7 +320,7 @@ class Flux3KleinService:
                 pass
         self._pipe = None
         self._manager = None
-        self._gpu_enabled = False
+
         self._offload_mode = False
         free_cuda_memory()
         free_ram_memory()
@@ -355,7 +363,7 @@ class Flux3KleinService:
 
         try:
             for src in req.reference_images:
-                resolved = resolve_media_source(src, ".png")
+                resolved = resolve_media_source(src, ".png", task_id)
                 temp_files.append(resolved)
                 ref_paths.append(resolved)
 
@@ -399,7 +407,9 @@ class Flux3KleinService:
                         progress_pct=base_pct,
                     )
 
-                    def _on_step_end(_pipe: Any, step_index: int, _ts: Any, cb_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+                    def _on_step_end(
+                        _pipe: Any, step_index: int, _ts: Any, cb_kwargs: Dict[str, Any]
+                    ) -> Dict[str, Any]:
                         task_manager.check_cancelled(task_id)
                         step_no = step_index + 1
                         pct = ((idx + step_no / max(1, req.num_inference_steps)) / total_imgs) * 100.0
@@ -416,19 +426,38 @@ class Flux3KleinService:
                         "num_inference_steps": req.num_inference_steps,
                         "generator": torch.Generator("cpu").manual_seed(cur_seed),
                         "output": "images",
-                        "callback_on_step_end": _on_step_end,
                     }
-                    if req.max_sequence_length != 512:
-                        kwargs["max_sequence_length"] = req.max_sequence_length
+                    kwargs["max_sequence_length"] = req.max_sequence_length
                     if ref_pil_images:
                         kwargs["image"] = ref_pil_images
 
+                    scheduler = pipe.scheduler
+                    step = scheduler.step
+                    previous = scheduler.__dict__.get("step")
+                    calls = 0
+
+                    def sampling_step(*args, **kw):
+                        nonlocal calls
+                        task_manager.check_cancelled(task_id)
+                        res = step(*args, **kw)
+                        _on_step_end(pipe, calls, None, {})
+                        calls += 1
+                        return res
+
+                    scheduler.step = sampling_step
                     try:
                         out = pipe(**kwargs)
-                    except TypeError:
-                        kwargs.pop("callback_on_step_end", None)
-                        kwargs.pop("max_sequence_length", None)
-                        out = pipe(**kwargs)
+                        if calls != req.num_inference_steps:
+                            raise GatewayError(
+                                "sampling_capability_mismatch",
+                                f"采样回调 {calls}/{req.num_inference_steps}",
+                                status_code=500,
+                            )
+                    finally:
+                        if previous is None:
+                            del scheduler.step
+                        else:
+                            scheduler.step = previous
                     task_manager.check_cancelled(task_id)
                     if isinstance(out, list):
                         img = out[0]
@@ -440,7 +469,7 @@ class Flux3KleinService:
                         img = out[0]
                     suffix = f"_{idx}" if req.num_images > 1 else ""
                     fname = f"flux3_{task_id}{suffix}.{ext}"
-                    dst_path = str(settings.output_dir / fname)
+                    dst_path = str(task_manager.output_dir(task_id) / fname)
                     self._save_image(img, dst_path, req.output_format, req.output_quality)
                     images_out.append(
                         {

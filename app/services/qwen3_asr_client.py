@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections import deque
 import json
+import os
+import queue
 import logging
 import shutil
 import subprocess
@@ -15,7 +18,10 @@ from typing import Any, Deque, Dict, List, Optional
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".flv", ".ts"}
 
+from app.workers.owned_process import owned_command
+
 from app.config import settings
+from app.core.engine_process import run_media_command
 from app.core.media import cleanup_temp_files, resolve_media_source
 from app.core.model_cache import disk_sync_manager
 from app.core.subtitles import group_timestamps_to_segments, render_srt, render_vtt
@@ -37,7 +43,10 @@ class Qwen3IsolatedClient:
     """
 
     def __init__(self) -> None:
-        self._proc_lock = threading.Lock()
+        self._proc_lock = threading.RLock()
+        self._io_lock = threading.Lock()
+        self._pending_lock = threading.Lock()
+        self._pending = {}
         self._proc: Optional[subprocess.Popen[str]] = None
         self._stderr_ring: Deque[str] = deque(maxlen=200)
         self._asr_dev: Optional[str] = None
@@ -66,29 +75,16 @@ class Qwen3IsolatedClient:
     def daemon_status(self) -> str:
         return "running" if self._is_daemon_alive() else "stopped"
 
-    def probe_asr_state(self) -> Dict[str, Any]:
-        """真实探测隔离守护进程是否存活及 Qwen3-ASR 所在设备。"""
+    def _probe(self, target):
         if not self._is_daemon_alive():
-            self._asr_dev = None
-            self._aligner_dev = None
-            return {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
-        if self._asr_dev == "cuda":
-            return {"in_vram": True, "in_ram": False, "device_detail": "daemon:cuda"}
-        if self._asr_dev == "cpu":
-            return {"in_vram": False, "in_ram": True, "device_detail": "daemon:cpu"}
-        return {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
+            return {"in_ram": False, "in_vram": False, "device_detail": "unloaded"}
+        return self._rpc({"cmd": "probe", "target": target})
 
-    def probe_aligner_state(self) -> Dict[str, Any]:
-        """真实探测隔离守护进程是否存活及 Qwen3-Aligner 所在设备。"""
-        if not self._is_daemon_alive():
-            self._asr_dev = None
-            self._aligner_dev = None
-            return {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
-        if self._aligner_dev == "cuda":
-            return {"in_vram": True, "in_ram": False, "device_detail": "daemon:cuda"}
-        if self._aligner_dev == "cpu":
-            return {"in_vram": False, "in_ram": True, "device_detail": "daemon:cpu"}
-        return {"in_vram": False, "in_ram": False, "device_detail": "unloaded"}
+    def probe_asr_state(self):
+        return self._probe("asr")
+
+    def probe_aligner_state(self):
+        return self._probe("aligner")
 
     def _drain_stderr(self, stream: Any) -> None:
         """持续排空子进程 stderr，彻底杜绝 Linux 64KB PIPE 缓冲写满导致死锁。"""
@@ -104,7 +100,7 @@ class Qwen3IsolatedClient:
         return "\n".join(list(self._stderr_ring)[-40:])[-1200:]
 
     @staticmethod
-    def _ensure_audio_wav(media_path: str, temp_files: List[Optional[str]]) -> str:
+    def _ensure_audio_wav(media_path: str, temp_files: List[Optional[str]], task_id=None) -> str:
         """若上传文件为视频容器格式，自动通过 ffmpeg 提取 16kHz 单声道 WAV 送入 ASR/Aligner。"""
         ext = Path(media_path).suffix.lower()
         if ext not in VIDEO_EXTS:
@@ -113,8 +109,12 @@ class Qwen3IsolatedClient:
         if not ffmpeg:
             return media_path
         settings.ensure_runtime_dirs()
-        wav_path = str(settings.tmp_dir / f"extract_{uuid.uuid4().hex}.wav")
-        proc = subprocess.run(
+        wav_path = str(
+            (task_manager.output_dir(task_id) if task_id else settings.tmp_dir)
+            / f"extract_{uuid.uuid4().hex}.wav"
+        )
+        temp_files.append(wav_path)
+        run_media_command(
             [
                 ffmpeg,
                 "-y",
@@ -129,17 +129,9 @@ class Qwen3IsolatedClient:
                 "pcm_s16le",
                 wav_path,
             ],
-            capture_output=True,
-            text=True,
-            timeout=180,
+            task_id,
+            180,
         )
-        if proc.returncode != 0 or not Path(wav_path).exists():
-            raise GatewayError(
-                code="audio_extract_failed",
-                message=f"从视频提取音轨失败: {proc.stderr[-400:]}",
-                status_code=400,
-            )
-        temp_files.append(wav_path)
         return wav_path
 
     def _start_daemon_locked(self) -> subprocess.Popen[str]:
@@ -156,11 +148,18 @@ class Qwen3IsolatedClient:
 
         self._stderr_ring.clear()
         proc = subprocess.Popen(
-            [str(python_bin), str(settings.asr_daemon_script)],
+            owned_command([str(python_bin), str(settings.asr_daemon_script)]),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf8",
+            env={
+                **os.environ,
+                "HF_HUB_OFFLINE": "1",
+                "TRANSFORMERS_OFFLINE": "1",
+                "PYTHONIOENCODING": "utf-8",
+            },
             bufsize=1,
         )
         if proc.stderr is not None:
@@ -170,83 +169,103 @@ class Qwen3IsolatedClient:
                 daemon=True,
                 name="asr-stderr-drain",
             ).start()
-        assert proc.stdout is not None
-        ready_line = proc.stdout.readline()
-        if not ready_line:
-            time.sleep(0.1)
-            stderr_tail = self._recent_stderr()
-            proc.kill()
-            raise GatewayError(
-                code="asr_daemon_start_failed",
-                message=f"ASR 守护进程启动失败: {stderr_tail}",
-                status_code=503,
-            )
-        try:
-            ready_msg = json.loads(ready_line)
-        except json.JSONDecodeError as exc:
-            proc.kill()
-            raise GatewayError(
-                code="asr_daemon_protocol_error",
-                message=f"ASR 守护进程握手异常: {ready_line[:300]} ({exc})",
-                status_code=503,
-            )
-        if not ready_msg.get("ok"):
-            proc.kill()
-            raise GatewayError(
-                code="asr_daemon_start_failed",
-                message=f"ASR 守护进程初始化失败: {ready_msg.get('error')}",
-                status_code=503,
-            )
+        ready = queue.Queue()
 
+        def receive():
+            try:
+                for line in proc.stdout:
+                    try:
+                        msg = json.loads(line)
+                    except ValueError:
+                        logger.warning("隔离引擎输出了一条无效协议消息")
+                        continue
+                    if msg.get("event") == "ready":
+                        ready.put(msg)
+                        continue
+                    with self._pending_lock:
+                        channel = self._pending.get((proc.pid, msg.get("request_id")))
+                    if channel:
+                        channel.put(msg)
+            finally:
+                ready.put(None)
+                with self._pending_lock:
+                    for (pid, _), channel in self._pending.items():
+                        if pid == proc.pid:
+                            channel.put(None)
+
+        threading.Thread(target=receive, daemon=True, name="asr-responses").start()
+        try:
+            hello = ready.get(timeout=60)
+            if not hello or hello.get("protocol") != 2:
+                raise RuntimeError("守护进程握手失败")
+        except Exception:
+            proc.kill()
+            proc.wait()
+            raise
         self._proc = proc
-        logger.info("Qwen3 隔离守护进程已启动 (PID=%s)", proc.pid)
         return proc
 
-    def _rpc(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """向常驻守护进程发送单条 JSON-RPC 指令并读取响应。"""
+    def _send(self, proc, payload):
+        with self._io_lock:
+            proc.stdin.write(json.dumps(payload, ensure_ascii=True) + chr(10))
+            proc.stdin.flush()
+
+    def _rpc(self, payload):
+        rid = uuid.uuid4().hex
+        tid = payload.get("task_id")
+        cmd = payload["cmd"]
         with self._proc_lock:
+            if not self._is_daemon_alive() and not (cmd.endswith("_ram") and vram_manager.allow_cold_ram):
+                raise GatewayError("daemon_unavailable", "守护进程未运行，请手动入驻内存", status_code=409)
             proc = self._start_daemon_locked()
-            assert proc.stdin is not None and proc.stdout is not None
-            try:
-                proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-                proc.stdin.flush()
-                resp_line = proc.stdout.readline()
-            except OSError as exc:
-                self._terminate_locked()
-                raise GatewayError(
-                    code="asr_daemon_io_error",
-                    message=f"ASR 守护进程通信中断: {exc}",
-                    status_code=500,
-                )
+        channel = queue.Queue()
+        key = (proc.pid, rid)
+        with self._pending_lock:
+            self._pending[key] = channel
+        try:
+            self._send(proc, dict(payload, request_id=rid, allow_cold=vram_manager.allow_cold_ram))
 
-            if not resp_line:
-                time.sleep(0.1)
-                stderr_tail = self._recent_stderr()
-                self._terminate_locked()
-                raise GatewayError(
-                    code="asr_daemon_crashed",
-                    message=f"ASR 守护进程异常退出: {stderr_tail or 'no stderr'}",
-                    status_code=500,
-                )
+            def cancel():
+                if proc.poll() is None:
+                    self._send(proc, dict(cmd="cancel", request_id=rid))
 
-            try:
-                resp = json.loads(resp_line)
-            except json.JSONDecodeError as exc:
-                self._terminate_locked()
-                raise GatewayError(
-                    code="asr_daemon_protocol_error",
-                    message=f"ASR 守护进程返回非法 JSON: {resp_line[:300]} ({exc})",
-                    status_code=500,
-                )
-
-            if not resp.get("ok"):
-                raise GatewayError(
-                    code="asr_inference_error",
-                    message=str(resp.get("error") or "ASR/Aligner 推理失败"),
-                    status_code=500,
-                    details={"traceback": resp.get("traceback")},
-                )
-            return resp.get("data", {})
+            if tid:
+                task_manager.set_cancel_hook(tid, cancel)
+            deadline = time.monotonic() + (3 if cmd == "probe" else 1800)
+            timed_out = False
+            while True:
+                try:
+                    msg = channel.get(timeout=0.5)
+                except queue.Empty:
+                    if time.monotonic() > deadline and not timed_out:
+                        if cmd == "probe":
+                            raise TimeoutError("守护进程探针超时")
+                        cancel()
+                        timed_out = True
+                        vram_manager.set_stage("守护进程超时，等待当前请求停止确认")
+                    continue
+                if msg is None:
+                    if cmd != "probe":
+                        with contextlib.suppress(OSError):
+                            cancel()
+                        while proc.poll() is None:
+                            vram_manager.set_stage("隔离进程失联，正在等待其停止，已保留执行权")
+                            time.sleep(0.5)
+                    raise RuntimeError("守护进程通信关闭")
+                if msg.get("event") == "progress":
+                    if tid:
+                        vram_manager.set_stage(msg["stage"], msg.get("progress_pct"))
+                    continue
+                if timed_out:
+                    raise TimeoutError("守护进程调用已超时")
+                if not msg.get("ok"):
+                    raise GatewayError("asr_engine_error", msg.get("error", "隔离引擎失败"), status_code=500)
+                return msg["data"]
+        finally:
+            if tid:
+                task_manager.set_cancel_hook(tid, None)
+            with self._pending_lock:
+                self._pending.pop(key, None)
 
     def _terminate_locked(self) -> None:
         proc = self._proc
@@ -269,7 +288,8 @@ class Qwen3IsolatedClient:
             except Exception:
                 try:
                     proc.kill()
-                except Exception:
+                    proc.wait()
+                except ProcessLookupError:
                     pass
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream:
@@ -283,31 +303,15 @@ class Qwen3IsolatedClient:
         with self._proc_lock:
             self._terminate_locked()
 
-    def unload_asr(self) -> None:
-        """卸载 ASR；若 Aligner 仍常驻 RAM 则仅卸载 ASR 模块，否则直接终止守护进程回收全部内存与显存。"""
+    def unload_asr(self):
+        if self._is_daemon_alive():
+            self._rpc({"cmd": "unload", "target": "asr"})
         self._asr_dev = None
-        if not self._is_daemon_alive():
-            return
-        if self._aligner_dev is not None:
-            try:
-                self._rpc({"cmd": "unload", "target": "asr"})
-                return
-            except Exception:
-                pass
-        self.stop_daemon()
 
-    def unload_aligner(self) -> None:
-        """卸载 Aligner；若 ASR 仍常驻 RAM 则仅卸载 Aligner 模块，否则直接终止守护进程回收全部内存与显存。"""
+    def unload_aligner(self):
+        if self._is_daemon_alive():
+            self._rpc({"cmd": "unload", "target": "aligner"})
         self._aligner_dev = None
-        if not self._is_daemon_alive():
-            return
-        if self._asr_dev is not None:
-            try:
-                self._rpc({"cmd": "unload", "target": "aligner"})
-                return
-            except Exception:
-                pass
-        self.stop_daemon()
 
     @staticmethod
     def _resolve_asr_dir() -> str:
@@ -326,7 +330,7 @@ class Qwen3IsolatedClient:
                 status_code=409,
             )
         asr_dir = self._resolve_asr_dir()
-        vram_manager.set_stage("从系统内存迁入 GPU 显存", progress_pct=45.0)
+        vram_manager.set_stage("从系统内存迁入 GPU 显存")
         data = self._rpc(
             {
                 "cmd": "preload_asr",
@@ -337,15 +341,15 @@ class Qwen3IsolatedClient:
         )
         dev = str(data.get("device") or "")
         self._asr_dev = "cuda" if dev.startswith("cuda") else "cpu"
-        vram_manager.set_stage("Qwen3-ASR 显存就绪", progress_pct=95.0)
+        vram_manager.set_stage("Qwen3-ASR 显存就绪")
 
     def preload_asr_ram(self) -> None:
         """从本地高速 SSD 将 Qwen3-ASR 读入守护进程 CPU 内存（或从显存退回内存）。"""
         asr_dir = self._resolve_asr_dir()
         if self._is_daemon_alive() and self._asr_dev == "cuda":
-            vram_manager.set_stage("将 Qwen3-ASR 从显存退回内存", progress_pct=45.0)
+            vram_manager.set_stage("将 Qwen3-ASR 从显存退回内存")
         else:
-            vram_manager.set_stage("从本地磁盘加载 Qwen3-ASR 至内存", progress_pct=35.0)
+            vram_manager.set_stage("从本地磁盘加载 Qwen3-ASR 至内存")
         self._rpc(
             {
                 "cmd": "preload_asr_ram",
@@ -355,7 +359,7 @@ class Qwen3IsolatedClient:
             }
         )
         self._asr_dev = "cpu"
-        vram_manager.set_stage("Qwen3-ASR 内存就绪", progress_pct=95.0)
+        vram_manager.set_stage("Qwen3-ASR 内存就绪")
 
     def preload_aligner(self) -> None:
         """从守护进程系统内存将 ForcedAligner 迁入 GPU 显存（不干扰同进程 ASR 状态）。"""
@@ -366,7 +370,7 @@ class Qwen3IsolatedClient:
                 status_code=409,
             )
         aligner_dir = self._resolve_aligner_dir()
-        vram_manager.set_stage("从系统内存迁入 GPU 显存", progress_pct=45.0)
+        vram_manager.set_stage("从系统内存迁入 GPU 显存")
         data = self._rpc(
             {
                 "cmd": "preload_aligner",
@@ -375,15 +379,15 @@ class Qwen3IsolatedClient:
         )
         dev = str(data.get("device") or "")
         self._aligner_dev = "cuda" if dev.startswith("cuda") else "cpu"
-        vram_manager.set_stage("ForcedAligner 显存就绪", progress_pct=95.0)
+        vram_manager.set_stage("ForcedAligner 显存就绪")
 
     def preload_aligner_ram(self) -> None:
         """从本地高速 SSD 将 ForcedAligner 读入守护进程 CPU 内存（或从显存退回内存）。"""
         aligner_dir = self._resolve_aligner_dir()
         if self._is_daemon_alive() and self._aligner_dev == "cuda":
-            vram_manager.set_stage("将 ForcedAligner 从显存退回内存", progress_pct=45.0)
+            vram_manager.set_stage("将 ForcedAligner 从显存退回内存")
         else:
-            vram_manager.set_stage("从本地磁盘加载 ForcedAligner 至内存", progress_pct=35.0)
+            vram_manager.set_stage("从本地磁盘加载 ForcedAligner 至内存")
         self._rpc(
             {
                 "cmd": "preload_aligner_ram",
@@ -391,7 +395,7 @@ class Qwen3IsolatedClient:
             }
         )
         self._aligner_dev = "cpu"
-        vram_manager.set_stage("ForcedAligner 内存就绪", progress_pct=95.0)
+        vram_manager.set_stage("ForcedAligner 内存就绪")
 
     def transcribe(
         self,
@@ -412,27 +416,18 @@ class Qwen3IsolatedClient:
                         message="请上传音频文件或提供 audio / audio_url / audio_base64",
                         status_code=400,
                     )
-                audio_path = resolve_media_source(audio_ref, ".wav")
+                audio_path = resolve_media_source(audio_ref, ".wav", task_id)
                 temp_files.append(audio_path)
-            audio_path = self._ensure_audio_wav(audio_path, temp_files)
+            audio_path = self._ensure_audio_wav(audio_path, temp_files, task_id)
 
             # 请求 SRT/VTT 字幕时自动启用时间戳对齐
             need_timestamps = bool(req.with_timestamps or req.response_format in ("srt", "vtt"))
             if need_timestamps:
-                aligner_disk = settings.check_model_disk_status("qwen3_aligner")
-                if not aligner_disk["disk_ready"]:
-                    raise GatewayError(
-                        code="model_not_ready",
-                        message="已启用时间戳对齐，但 Qwen3-ForcedAligner-0.6B 权重未就绪",
-                        status_code=503,
-                        details=aligner_disk,
-                    )
+                vram_manager.require_ready("qwen3_asr", {"with_timestamps": True})
 
             with vram_manager.acquire("qwen3_asr", auto_load=False, task_id=task_id):
                 task_manager.check_cancelled(task_id)
-                asr_dir = self._resolve_asr_dir()
-                aligner_dir = self._resolve_aligner_dir() if need_timestamps else ""
-                vram_manager.set_stage("语音识别推理中", progress_pct=50.0)
+                vram_manager.set_stage("语音识别推理中", progress_pct=None)
                 task_manager.add_event(
                     task_id,
                     "隔离推理",
@@ -441,9 +436,8 @@ class Qwen3IsolatedClient:
                 raw = self._rpc(
                     {
                         "cmd": "transcribe",
+                        "task_id": task_id,
                         "audio_path": audio_path,
-                        "asr_dir": asr_dir,
-                        "aligner_dir": aligner_dir,
                         "language": req.language,
                         "context": req.context or "",
                         "with_timestamps": need_timestamps,
@@ -502,14 +496,13 @@ class Qwen3IsolatedClient:
                         message="请上传音频文件或提供 audio / audio_url / audio_base64",
                         status_code=400,
                     )
-                audio_path = resolve_media_source(audio_ref, ".wav")
+                audio_path = resolve_media_source(audio_ref, ".wav", task_id)
                 temp_files.append(audio_path)
-            audio_path = self._ensure_audio_wav(audio_path, temp_files)
+            audio_path = self._ensure_audio_wav(audio_path, temp_files, task_id)
 
             with vram_manager.acquire("qwen3_aligner", auto_load=False, task_id=task_id):
                 task_manager.check_cancelled(task_id)
-                aligner_dir = self._resolve_aligner_dir()
-                vram_manager.set_stage("强制对齐推理中", progress_pct=50.0)
+                vram_manager.set_stage("强制对齐推理中", progress_pct=None)
                 task_manager.add_event(
                     task_id,
                     "隔离对齐",
@@ -518,8 +511,8 @@ class Qwen3IsolatedClient:
                 raw = self._rpc(
                     {
                         "cmd": "align",
+                        "task_id": task_id,
                         "audio_path": audio_path,
-                        "aligner_dir": aligner_dir,
                         "text": req.text,
                         "language": req.language,
                         "granularity": req.granularity,

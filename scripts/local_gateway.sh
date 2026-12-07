@@ -71,6 +71,9 @@ import subprocess
 import sys
 
 py_bin, repo_root, host, port, log_file = sys.argv[1:6]
+sys.path.insert(0, repo_root)
+from app.core.local_access import configure_local_key
+configure_local_key(host)
 with open(log_file, "ab") as lf:
     kwargs = dict(
         cwd=repo_root,
@@ -89,7 +92,7 @@ with open(log_file, "ab") as lf:
         kwargs["start_new_session"] = True
         kwargs["close_fds"] = True
     proc = subprocess.Popen(
-        [py_bin, "-m", "uvicorn", "app.main:app", "--host", host, "--port", port],
+        [py_bin, "-m", "uvicorn", "app.main:app", "--host", host, "--port", port, "--no-access-log"],
         **kwargs,
     )
 print(proc.pid)
