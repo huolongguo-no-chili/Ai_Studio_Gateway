@@ -103,33 +103,35 @@ def _normalize_timestamps(raw: Any) -> List[Dict[str, Any]]:
     return out
 
 
-def _source_words(text, items):
-    """Reattach the original spelling and punctuation to native forced-alignment units."""
+def _source_spans(text, tokens):
+    """Map upstream lexical units back to exact slices of the provided transcript."""
 
     def lexical(char):
         return "".join(c for c in unicodedata.normalize("NFKD", char).casefold() if c.isalnum())
 
     indexed = [(unit, i) for i, char in enumerate(text) for unit in lexical(char)]
     comparable = "".join(unit for unit, _ in indexed)
-    starts = []
-    cursor = 0
-    previous_end = 0.0
-    for item in items:
-        token = "".join(lexical(c) for c in item["text"])
-        if not token or not comparable.startswith(token, cursor):
+    starts, cursor = [], 0
+    for token in tokens:
+        key = "".join(lexical(c) for c in token)
+        if not key or not comparable.startswith(key, cursor):
             raise ValueError("对齐词与输入原文不一致，无法生成可信时间轴")
-        st, et = item["start_time"], item["end_time"]
+        starts.append(indexed[cursor][1] if starts else 0)
+        cursor += len(key)
+    if cursor != len(indexed) or not starts:
+        raise ValueError("对齐结果未覆盖所给原文")
+    return [text[a:b] for a, b in zip(starts, starts[1:] + [len(text)])]
+
+
+def _source_words(text, items):
+    spans = _source_spans(text, [row["text"] for row in items])
+    previous_end = 0.0
+    for row, span in zip(items, spans):
+        st, et = row["start_time"], row["end_time"]
         if not math.isfinite(st) or not math.isfinite(et) or st < previous_end or et < st:
             raise ValueError("引擎返回的时间轴倒序或越界")
         previous_end = et
-        starts.append(indexed[cursor][1])
-        cursor += len(token)
-    if cursor != len(indexed):
-        raise ValueError("对齐结果未覆盖所给原文")
-    for index, item in enumerate(items):
-        start = starts[index] if index else 0
-        end = starts[index + 1] if index + 1 < len(starts) else len(text)
-        item["text"] = text[start:end].strip()
+        row["text"] = span.strip()
     return items
 
 
@@ -245,12 +247,104 @@ def _asr_windows(path):
     )
 
     waveform = normalize_audios(path)[0]
-    chunks = split_audio_into_chunks(wav=waveform, sr=SAMPLE_RATE, max_chunk_sec=30)
+    chunks = split_audio_into_chunks(wav=waveform, sr=SAMPLE_RATE, max_chunk_sec=25, search_expand_sec=5)
     return (
-        [(samples, offset, len(samples) / SAMPLE_RATE) for samples, offset in chunks],
+        [
+            (samples, offset, min(len(samples) / SAMPLE_RATE, len(waveform) / SAMPLE_RATE - offset))
+            for samples, offset in chunks
+            if len(waveform) / SAMPLE_RATE > offset
+        ],
         SAMPLE_RATE,
         merge_languages,
     )
+
+
+def _align_windows(aligner, req, checkpoint, progress):
+    from qwen_asr.inference.utils import SAMPLE_RATE, normalize_audios
+
+    wav = normalize_audios(req["audio_path"])[0]
+    return _align_transcript(aligner, wav, SAMPLE_RATE, req["text"], req["language"], checkpoint, progress)
+
+
+def _align_transcript(aligner, wav, rate, text, language, checkpoint, progress):
+    """Use native word times and match an acoustic anchor across overlapping 30-second windows."""
+    words, _ = aligner.aligner_processor.encode_timestamp(text, language)
+    spans = _source_spans(text, words)
+    cursor, anchor = 0, None
+    rows = []
+    duration = len(wav) / rate
+    if not duration:
+        raise ValueError("音频为空")
+
+    def silent(samples):
+        return not len(samples) or max(abs(float(samples.min())), abs(float(samples.max()))) < 0.0001
+
+    for pos in range(0, len(wav), 24 * rate):
+        checkpoint()
+        samples = wav[pos : pos + 30 * rate]
+        start, end = pos / rate, (pos + len(samples)) / rate
+        final = pos + len(samples) == len(wav)
+        count = end - start
+        if anchor is None and silent(samples):
+            if not final:
+                progress("对齐", start + 24, duration)
+            if final:
+                break
+            continue
+        left = len(spans) - cursor
+        if not left:
+            raise ValueError("后续音频仍有信号，无法确认长音频末尾的原文边界")
+        # Text density sizes the input only. All published times come from the aligner.
+        take = left if final else min(left, max(12, math.ceil(1.5 * left * count / (duration - start))))
+        while True:
+            checkpoint()
+            fragment = "".join(spans[cursor : cursor + take])
+            result = aligner.align(audio=(samples, rate), text=fragment, language=language)
+            items = _source_words(fragment, _normalize_timestamps(result[0]))
+            if [r["text"] for r in items] != [span.strip() for span in spans[cursor : cursor + take]]:
+                raise ValueError("分窗处的原文分词不一致，无法确认对齐边界")
+            last_word = items[-1]
+            if (
+                take == left
+                or last_word["end_time"] >= count - 1
+                or last_word["end_time"] == last_word["start_time"]
+                or silent(samples[int(last_word["end_time"] * rate) :])
+            ):
+                break
+            take = min(left, take * 2)
+        if anchor is not None and any(
+            abs(start + items[0][key] - anchor[key]) > 0.75 for key in ("start_time", "end_time")
+        ):
+            raise ValueError("相邻音频窗口的原词时间不一致，请分段提交音频与对应原文")
+        anchor = None
+        if final:
+            keep = len(items)
+        else:
+            keep = next((i for i, row in enumerate(items) if row["end_time"] > 24), len(items))
+            if keep < len(items) and 24 <= items[keep]["start_time"] < items[keep]["end_time"] <= count - 0.2:
+                anchor = {k: start + items[keep][k] for k in ("start_time", "end_time")}
+            elif (
+                keep < len(items) and items[keep]["start_time"] < 24 < items[keep]["end_time"] <= count - 0.2
+            ):
+                # Keep a boundary-straddling word in the window containing its complete audio.
+                keep += 1
+                if keep < len(items) and items[keep]["end_time"] <= count - 0.2:
+                    anchor = {k: start + items[keep][k] for k in ("start_time", "end_time")}
+            if anchor is None and not silent(samples[24 * rate :]):
+                raise ValueError("窗口重叠区缺少可确认的原词，请分段提交音频与对应原文")
+        for row in items[:keep]:
+            if row["end_time"] > count + 0.001:
+                raise ValueError("对齐时间超出音频窗口")
+            rows.append({**row, **{k: round(start + row[k], 3) for k in ("start_time", "end_time")}})
+        cursor += keep
+        if not final:
+            progress("对齐", start + 24, duration)
+        if final:
+            break
+    checkpoint()
+    aligned = _source_words(text, rows)
+    progress("对齐", duration, duration)
+    return aligned
 
 
 def execute(state, req, cancel):
@@ -271,6 +365,19 @@ def execute(state, req, cancel):
     rid = req["request_id"]
     last = 0
     calls = 0
+    audio_pct = None
+
+    def progress(stage, done, total):
+        nonlocal audio_pct
+        audio_pct = 100 * done / total if total else None
+        _send(
+            dict(
+                request_id=rid,
+                event="progress",
+                stage=f"{stage}音频 {done:.1f}/{total:.1f} 秒",
+                progress_pct=audio_pct,
+            )
+        )
 
     def checkpoint(*args):
         nonlocal last, calls
@@ -278,7 +385,14 @@ def execute(state, req, cancel):
             raise InterruptedError("推理已在引擎检查点中止")
         calls += 1
         if time.monotonic() - last > 0.5:
-            _send(dict(request_id=rid, event="progress", stage=f"音频模型前向计算 · 检查点 {calls}"))
+            _send(
+                dict(
+                    request_id=rid,
+                    event="progress",
+                    stage=f"音频模型前向计算 · 检查点 {calls}",
+                    progress_pct=audio_pct,
+                )
+            )
             last = time.monotonic()
 
     def watch(stack, wrapper):
@@ -299,13 +413,12 @@ def execute(state, req, cancel):
 
     with ExitStack() as stack:
         checkpoint()
+        _send(dict(request_id=rid, event="progress", stage="读取音频并准备分窗", progress_pct=None))
         if cmd == "align":
             aligner = state.require("aligner")
             watch(stack, aligner)
-            results = aligner.align(audio=req["audio_path"], text=req["text"], language=req["language"])
-            raw = results[0] if isinstance(results, (tuple, list)) else results
             items = _apply_granularity(
-                _source_words(req["text"], _normalize_timestamps(raw)), req.get("granularity", "word")
+                _align_windows(aligner, req, checkpoint, progress), req.get("granularity", "word")
             )
             checkpoint()
             return dict(alignments=items, language=req["language"], device=state.aligner_device)
@@ -330,40 +443,28 @@ def execute(state, req, cancel):
         total = sum(length for _, _, length in windows)
         completed = 0.0
         texts, languages, alignment = [], [], []
-        group_size = max(1, req["max_inference_batch_size"])
-        for start in range(0, len(windows), group_size):
+        for samples, offset, length in windows:
             checkpoint()
-            group = windows[start : start + group_size]
-            rows = model.transcribe(
-                audio=[(samples, sample_rate) for samples, _, _ in group],
+            (row,) = model.transcribe(
+                audio=[(samples, sample_rate)],
                 language=lang,
                 context=req.get("context", ""),
                 return_time_stamps=timestamps,
             )
-            if len(rows) != len(group):
-                raise RuntimeError("识别窗口与输出数量不符")
-            for row, (_, offset, length) in zip(rows, group):
-                texts.append(row.text)
-                languages.append(row.language)
-                if timestamps:
-                    for item in _normalize_timestamps(row.time_stamps):
-                        alignment.append(
-                            {
-                                **item,
-                                "start_time": round(offset + item["start_time"], 3),
-                                "end_time": round(offset + item["end_time"], 3),
-                            }
-                        )
-                completed += length
+            texts.append(row.text)
+            languages.append(row.language)
+            if timestamps:
+                for item in _normalize_timestamps(row.time_stamps):
+                    alignment.append(
+                        {
+                            **item,
+                            "start_time": round(offset + item["start_time"], 3),
+                            "end_time": round(offset + item["end_time"], 3),
+                        }
+                    )
+            completed += length
             checkpoint()
-            _send(
-                dict(
-                    request_id=rid,
-                    event="progress",
-                    stage=f"识别音频 {completed:.1f}/{total:.1f} 秒",
-                    progress_pct=100 * completed / total if total else None,
-                )
-            )
+            progress("识别", completed, total)
         return dict(
             language=merge_languages(languages),
             effective_language_hint=lang,
@@ -398,6 +499,8 @@ def main():
                 with lock:
                     if rid in active:
                         active[rid].set()
+            elif req["cmd"] == "ping":
+                _send(dict(event="pong", request_id=rid))
             elif req["cmd"] == "probe":
                 try:
                     _send(dict(ok=True, request_id=rid, data=state.probe(req["target"])))

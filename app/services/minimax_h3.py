@@ -136,6 +136,9 @@ class MiniMaxH3Service:
                 **os.environ,
                 "AI_STUDIO_COMFY_TOKEN": self._token,
                 "AI_STUDIO_H3_SNAPSHOT": str(snapshot),
+                "AI_STUDIO_H3_COMPACT": "1"
+                if gpu.get("cuda_available") and 0 < float(gpu.get("vram_total_gb") or 0) < 36
+                else "0",
                 "AI_STUDIO_H3_FILES": json.dumps(settings.model_specs["minimax_h3"].required_files),
             }
             log_path = settings.comfy_log_path

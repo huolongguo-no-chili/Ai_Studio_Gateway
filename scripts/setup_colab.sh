@@ -40,5 +40,4 @@ python -V
 uv pip freeze --system | grep -Ei '^(torch|diffusers|transformers|audio-separator|accelerate)==' || true
 "$ASR_VENV/bin/python" -c 'from importlib.metadata import version; print("qwen-asr",version("qwen-asr"))'
 /content/cloudflared --version
-command -v rclone >/dev/null && rclone version
 echo "环境初始化完成。"

@@ -445,10 +445,6 @@ subprocess.run([sys.executable,str(root/"scripts/colab_runtime.py"),"deploy"],cw
         "API_KEY=$($script:ApiKey)",
         "DO_PULL=$DoPull"
     )
-    foreach ($name in @("AI_STUDIO_DRIVE_FOLDER_IDS", "AI_STUDIO_RCLONE_REMOTES", "AI_STUDIO_SOURCE_MANIFESTS")) {
-        $value = [Environment]::GetEnvironmentVariable($name)
-        if ($value) { $deployEnv += "$name=$value" }
-    }
     Invoke-ColabExec -Code $pyCode -Timeout "0" -EnvPairs $deployEnv
 }
 

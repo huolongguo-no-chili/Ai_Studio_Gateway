@@ -22,6 +22,8 @@ tensor_probe = importlib.util.module_from_spec(probe_spec)
 probe_spec.loader.exec_module(tensor_probe)
 
 weights = {}
+managed_handles = None
+compact = os.getenv("AI_STUDIO_H3_COMPACT") == "1"
 phase = None
 lock = threading.Lock()
 cpu = torch.device("cpu")
@@ -41,7 +43,17 @@ def state():
         return tensor_probe.inspect_components({})
     parts = {k: v.model for k, v in patchers().items()}
     parts["lora"] = TensorValues()
-    return tensor_probe.inspect_components(parts)
+    observed = tensor_probe.inspect_components(parts)
+    if compact:
+        observed["managed_activation_bytes"] = mm.minimum_inference_memory()
+        if managed_handles is not None:
+            current = patchers()
+            armed = all(
+                handle is current[name] and str(handle.load_device) == "cuda:0"
+                for name, handle in managed_handles.items()
+            )
+            return tensor_probe.managed_state(observed, "comfyui:managed_vram", armed)
+    return observed
 
 
 def patchers():
@@ -54,7 +66,7 @@ def patchers():
 
 
 def transition(action, allow_cold):
-    global phase
+    global phase, managed_handles
     with lock, torch.inference_mode():
         try:
             phase = "核对受管权重"
@@ -107,6 +119,11 @@ def transition(action, allow_cold):
                     raise ValueError("请先入驻系统内存")
                 target = cpu if action == "ram" else mm.get_torch_device()
                 patches = patchers()
+                if action == "ram":
+                    managed_handles = None
+                    # The /free unload_models operation, synchronously inside our private engine.
+                    # A queued /free flag could otherwise run after the next manual activation.
+                    mm.unload_all_models()
                 for name, patcher in patches.items():
                     phase = f"迁移 {name} 至 {target}"
                     patcher.offload_device = cpu
@@ -118,9 +135,19 @@ def transition(action, allow_cold):
                     if name in ("audio", "video"):
                         weights[name].device = target
                 if action == "vram":
-                    mm.load_models_gpu(list(patches.values()), force_full_load=True)
-                for name, value in weights["lora"].items():
-                    weights["lora"][name] = value.to(target)
+                    if compact:
+                        mm.load_models_gpu([patches["unet"]], force_full_load=False)
+                        if not any(
+                            entry.model is patches["unet"] and entry.device == target
+                            for entry in mm.current_loaded_models
+                        ):
+                            raise RuntimeError("ComfyUI 未登记本次加载的 UNET")
+                        managed_handles = patches
+                    else:
+                        mm.load_models_gpu(list(patches.values()), force_full_load=True)
+                if not compact or action == "ram":
+                    for name, value in weights["lora"].items():
+                        weights["lora"][name] = value.to(target)
             else:
                 raise ValueError("未知迁移目标")
         finally:

@@ -1,7 +1,7 @@
 """CPU-only end-to-end and fault-injection coverage for the manual gateway."""
 
 import contextlib
-import hashlib
+import json
 import os
 import threading
 import time
@@ -99,54 +99,113 @@ class DiskTests(unittest.TestCase):
         with self.assertRaises(GatewayError):
             self.manager.resolve_local_model_dir(self.mid)
 
-    def test_verified_blocks_resume_and_bad_range_rejected(self):
-        stage = self.root / "stage"
-        stage.mkdir()
-        cfg = dict(
+    def transfer_fixture(self):
+        stage = self.cache / (".gateway-transfer-" + self.mid)
+        stage.mkdir(parents=True, exist_ok=True)
+        return dict(
             stage=str(stage),
             model=self.mid,
             required=["config.json"],
-            local=str(self.cache),
+            local=str(self.cache / self.mid),
             streams=1,
             selected=None,
         )
-        src = transfer.FuseSource(self.src)
-        original = src.read
-        size = 0
 
-        def cancel(*args):
-            nonlocal size
-            if size:
-                raise InterruptedError()
-            chunk = original(*args)
-            size += len(chunk)
-            return chunk
+    def interrupt_after_one_block(self, cfg):
+        def stop(row):
+            if row.get("received_bytes"):
+                raise RuntimeError("interrupted")
 
-        with patch.object(transfer, "CHUNK", 3), patch.object(transfer.time, "sleep"):
-            with patch.object(src, "read", side_effect=cancel), self.assertRaises(InterruptedError):
-                transfer.transfer(cfg, src, lambda _: None, lambda _: None)
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            transfer.transfer(cfg, self.src, stop, lambda _: None)
+
+    def test_durable_offset_resumes_without_scanning_source_payload_or_copying_finished_files(self):
+        cfg = self.transfer_fixture()
+        local = Path(cfg["local"])
+        with patch.object(transfer, "CHUNK", 3):
+            self.interrupt_after_one_block(cfg)
+            self.assertFalse(self.manager.check_local_disk_status(self.mid)["local_disk_ready"])
+            part = local / "model.safetensors.part"
+            self.assertEqual(part.read_bytes(), b"ori")
+            with part.open("ab") as fh:
+                fh.write(b"uncommitted")
             rows = []
-            transfer.transfer(cfg, src, rows.append, lambda _: None)
-        self.assertLess(rows[-1]["received_bytes"], rows[-1]["total_bytes"])
-        self.assertEqual((stage / "payload/model.safetensors").read_bytes(), b"original")
-        from unittest.mock import MagicMock
+            transfer.transfer(cfg, self.src, rows.append, lambda _: None)
+        self.assertEqual(next(r["committed_bytes"] for r in rows if r["phase"] == "传输"), 3)
+        self.assertEqual(rows[-1]["received_bytes"], rows[-1]["total_bytes"] - 3)
+        self.assertEqual((local / "model.safetensors").read_bytes(), b"original")
+        self.assertFalse((local / ".manifest.json").exists())
+        state = self.sync()
+        self.assertEqual((state["status"], state["received_bytes"]), ("succeeded", 0))
+        self.assertEqual(len(list(local.glob("*.part*"))), 0)
+        manifest = json.loads((local / ".manifest.json").read_bytes())
+        self.assertEqual(
+            manifest["files"]["model.safetensors"]["mtime_ns"],
+            (self.src / "model.safetensors").stat().st_mtime_ns,
+        )
 
-        remote = object.__new__(transfer.DriveSource)
-        reply = MagicMock()
-        reply.__enter__.return_value = reply
-        reply.status_code = 200
-        with patch.object(remote, "get", return_value=reply), self.assertRaises(OSError):
-            remote.read("f", {"id": "mock", "size": 6}, 1, 3)
-        reply.raw.read.assert_not_called()
+    def test_changed_source_or_corrupt_part_restarts_at_zero(self):
+        cfg = self.transfer_fixture()
+        with patch.object(transfer, "CHUNK", 3):
+            self.interrupt_after_one_block(cfg)
+            part = Path(cfg["local"]) / "model.safetensors.part"
+            part.write_bytes(b"BAD")
+            self.interrupt_after_one_block(cfg)
+            self.assertEqual(part.read_bytes(), b"ori")
+            src = self.src / "model.safetensors"
+            src.write_bytes(b"replaced")
+            os.utime(src, ns=(src.stat().st_atime_ns, src.stat().st_mtime_ns + 2_000_000_000))
+            rows = []
+            transfer.transfer(cfg, self.src, rows.append, lambda _: None)
+            self.assertEqual(next(r["committed_bytes"] for r in rows if r["phase"] == "传输"), 0)
+            self.assertEqual((Path(cfg["local"]) / src.name).read_bytes(), b"replaced")
 
-    def test_trusted_manifest_and_shutdown_lease(self):
-        size = len(b"original")
-        trusted = {"model.safetensors": dict(size=size, sha256=hashlib.sha256(b"original").hexdigest())}
-        source = transfer.FuseSource(self.src, trusted)
-        info = source.inventory(["model.safetensors"])
-        self.assertEqual(info["model.safetensors"]["size"], size)
-        with self.assertRaises(ValueError):
-            source.inventory(None)
+    def test_offline_upgrade_of_published_snapshot_and_interrupted_update(self):
+        self.assertEqual(self.sync()["status"], "succeeded")
+        local = self.manager.resolve_local_model_dir(self.mid)
+        manifest = local / transfer.MANIFEST
+        data = json.loads(manifest.read_bytes())
+        data["format"] = 1
+        for name, item in data["files"].items():
+            item.pop("mtime_ns")
+            item["version"] = transfer.fingerprint(self.src / name)
+        manifest.unlink()
+        transfer.atomic_json(local / transfer.LEGACY_MANIFEST, data)
+        self.src.rename(self.root / "unmounted")
+        self.manager.recover()
+        self.assertEqual(self.manager.resolve_local_model_dir(self.mid), local)
+        self.assertTrue(manifest.is_file())
+        self.transfer_fixture()
+        self.manager.recover()
+        self.assertFalse(self.manager.check_local_disk_status(self.mid)["local_disk_ready"])
+
+    def test_recover_commit_after_manifest_rename_with_drive_unmounted(self):
+        state = self.sync()
+        cfg = self.transfer_fixture()
+        stage = Path(cfg["stage"])
+        self.src.rename(self.root / "unmounted")
+        transfer.atomic_json(stage / "operation.json", {"op_id": state["op_id"]})
+        restarted = ModelDiskSyncManager()
+        restarted.recover()
+        self.assertTrue(restarted.check_local_disk_status(self.mid)["local_disk_ready"])
+        self.assertEqual(restarted.get_sync_state(self.mid)["status"], "succeeded")
+        self.assertFalse(stage.exists())
+
+    def test_legacy_partial_survives_source_failure_until_successful_new_publication(self):
+        stage = Path(self.transfer_fixture()["stage"])
+        payload = stage / "payload"
+        payload.mkdir()
+        old = payload / "model.safetensors"
+        old.write_bytes(b"v1 partial")
+        offline = self.root / "offline"
+        self.src.rename(offline)
+        self.assertEqual(self.sync()["status"], "failed")
+        self.assertEqual(old.read_bytes(), b"v1 partial")
+        offline.rename(self.src)
+        self.assertEqual(self.sync()["status"], "succeeded")
+        self.assertFalse(stage.exists())
+
+    def test_single_runtime_owns_cache(self):
         with self.manager.exclusive_runtime():
             with self.assertRaisesRegex(RuntimeError, "另一个"):
                 with ModelDiskSyncManager().exclusive_runtime():
@@ -219,6 +278,69 @@ class Resources(unittest.TestCase):
         self.assertEqual(self.locations["qwen3_asr"], "vram")
         with self.assertRaises(GatewayError):
             self.m.require_ready("hy_mt3")
+
+    def test_failed_demotion_retains_last_occupant_and_never_reactivates(self):
+        self.m.require_ready("qwen3_asr")
+
+        def fail():
+            self.locations["qwen3_asr"] = "error"
+            raise RuntimeError("native migration failed")
+
+        self.m._ram_loaders["qwen3_asr"] = fail
+        with self.assertRaises(GatewayError) as err:
+            self.m.unload("qwen3_asr")
+        seen = err.exception.details["observed"]
+        self.assertFalse(seen["inference_ready"])
+        self.assertTrue(seen["last_verified_state"]["in_vram"])
+        self.assertIn("qwen3_asr", self.m.vram_models)
+        self.assertEqual(self.calls, [])
+        with self.assertRaises(GatewayError):
+            self.m.require_ready("qwen3_asr")
+
+    def test_async_resource_waits_behind_running_inference(self):
+        manager = TaskManager()
+        release = threading.Event()
+        entered = threading.Event()
+
+        def busy():
+            entered.set()
+            release.wait(5)
+
+        try:
+            with patch("app.core.task_manager.task_manager", manager):
+                manager.enqueue_resource(busy)
+                self.assertTrue(entered.wait(2))
+                self.m._busy = True
+                accepted = self.m.start_async_op("preload_ram", "hy_mt3")
+                self.assertTrue(accepted["accepted"])
+                self.assertEqual(self.calls, [])
+                self.m._busy = False
+                release.set()
+                wait_for(lambda: self.m.get_resource_op()["status"] == "succeeded")
+                self.assertEqual(self.calls, [("hy_mt3", "ram")])
+        finally:
+            release.set()
+            manager.shutdown()
+
+    def test_small_gpu_admission_uses_working_set(self):
+        m = VRAMManager()
+        gib = 1024**3
+        for mid, extra in (
+            ("minimax_h3", {"managed_activation_bytes": 2 * gib}),
+            ("flux3_klein", {"components": {"dit": {"cpu": 12 * gib}, "encoder": {"cpu": 8 * gib}}}),
+        ):
+            state = dict(device_bytes={"cpu": 30 * gib}, **extra)
+            for total, allowed in ((22.5, True), (36, False)):
+                with patch.object(
+                    m,
+                    "get_gpu_stats",
+                    return_value=dict(cuda_available=True, vram_free_gb=14, vram_total_gb=total),
+                ):
+                    if allowed:
+                        m._capacity(mid, "vram", state)
+                    else:
+                        with self.assertRaisesRegex(GatewayError, "余量"):
+                            m._capacity(mid, "vram", state)
 
 
 class QueueTests(unittest.TestCase):
@@ -371,7 +493,7 @@ class RestTests(unittest.TestCase):
         self.enterContext(patch.object(settings, "api_key", "private-test-key-just-for-this-session"))
         self.headers = {"X-API-Key": settings.api_key}
 
-    def test_scoped_range_session_rotation_and_minimal_ready(self):
+    def test_header_auth_scoped_range_rotation_and_minimal_ping(self):
         tmp = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.object(settings, "output_dir", Path(tmp)))
         (Path(tmp) / "movie.mp4").write_bytes(b"0123456789")
@@ -388,15 +510,45 @@ class RestTests(unittest.TestCase):
         )
         self.assertEqual(self.client.get("/api/v1/system/models").status_code, 401)
         self.assertEqual(
-            set(self.client.get("/api/v1/system/ready").json()), {"status", "commit", "boot_id", "version"}
+            set(self.client.get("/api/v1/system/ready", headers=self.headers).json()),
+            {"status", "commit", "boot_id", "version"},
         )
-        self.assertEqual(self.client.post("/api/v1/system/session", headers=self.headers).status_code, 200)
-        self.assertEqual(self.client.get("/api/v1/tasks?active=true").status_code, 200)
+        self.assertEqual(self.client.get("/api/v1/system/ready").status_code, 401)
+        self.assertEqual(set(self.client.get("/api/v1/system/health/ping").json()), {"boot_id", "status"})
+        response = self.client.get("/api/v1/tasks?active=true", headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("set-cookie", response.headers)
+        self.assertEqual(self.client.get("/api/v1/tasks?active=true").status_code, 401)
         with patch.object(settings, "api_key", "rotated-session"):
             self.assertEqual(self.client.get(signed).status_code, 401)
             self.assertEqual(self.client.get("/api/v1/tasks").status_code, 401)
         with patch("app.auth.time.time", return_value=time.time() + 7205):
             self.assertEqual(self.client.get(signed).status_code, 401)
+
+    def test_active_list_returns_all_and_explicit_pagination_still_works(self):
+        from app.routers import system
+
+        manager = TaskManager()
+        self.addCleanup(manager.shutdown)
+        for n in range(231):
+            rec = TaskRecord(task_id=str(n), model="hy_mt3")
+            manager._tasks[rec.task_id] = rec
+        manager._tasks["0"].status = "succeeded"
+        with patch.object(system, "task_manager", manager):
+
+            def page(query):
+                return self.client.get("/api/v1/tasks" + query, headers=self.headers).json()
+
+            self.assertEqual(page("")["count"], 50)
+            self.assertEqual(
+                (page("?active=true")["count"], page("?active=true")["next_cursor"]), (230, None)
+            )
+            first = page("?active=true&limit=100")
+            self.assertEqual(first["count"], 100)
+            second = page("?active=true&limit=100&cursor=" + first["next_cursor"])
+            self.assertTrue(
+                set(x["task_id"] for x in first["tasks"]).isdisjoint(x["task_id"] for x in second["tasks"])
+            )
 
     def test_all_business_routes_reject_before_receipt(self):
         paths = {m: spec.endpoint for m, spec in settings.model_specs.items()}

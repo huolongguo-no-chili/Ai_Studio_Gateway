@@ -1,4 +1,4 @@
-# AI Studio Gateway v4.0
+# AI Studio Gateway v5.0
 
 面向云端 GPU（Google Colab L4 22GB / A100 40GB+，Cloudflare Tunnel 公网 HTTPS）的 **6 模型独立 REST API 网关与可视化调度工作台**。
 
@@ -37,37 +37,25 @@ REPO_URL = "https://github.com/你的用户名/你的仓库名.git"
 
 ### 2. 启动网关与 Cloudflare 公网隧道
 
-在 Colab 私密数据中设置随机的 `MY_API_KEY`，长度至少 32 字符。控制台通过顶部密钥输入框建立同源会话。REST 管理请求使用 `X-API-Key` 或 Bearer 请求头。产物签名最长 2 小时，任务轮询签名最长 15 分钟，刷新已认证的任务详情可取得新产物链接。
+在 Colab 的运行环境中启动网关。部署器会生成随机管理密钥，首次启动时提示实例私有文件 `/content/.ai-studio-runtime/admin.key` 的位置。使用已有密钥时，设置环境变量 `API_KEY`（至少 32 个字符）。
 
 ```python
-import os
 import subprocess
 import sys
-from google.colab import userdata
 
-env = {**os.environ, "API_KEY": userdata.get("MY_API_KEY"), "REMOTE_PORT": "8000"}
-subprocess.run([sys.executable, "/content/gateway/scripts/colab_runtime.py", "deploy"], env=env, check=True)
+subprocess.run([sys.executable, "/content/gateway/scripts/colab_runtime.py", "deploy"], check=True)
 ```
 
-CLI 部署未传入密钥时会生成随机密钥，保存在实例私有的 /content/.ai-studio-runtime/admin.key。部署器核对本地与公网返回的启动标识和 Git 提交后打印控制台地址。再次部署时根据启动代次回收本实例的进程。旧版未登记的服务需要由其原操作者停止。
+在控制台顶部输入密钥。同一浏览器的同源标签页共用 `localStorage` 中的密钥，清空输入框可删除它。管理与推理请求通过 `X-API-Key` 或 Bearer 请求头认证。产物链接默认有效两小时，单任务轮询链接有效十五分钟。使用管理密钥刷新任务详情可取得新产物链接。
+
+部署器核对本网关监听端口、本地与公网 `/api/v1/system/health/ping` 返回的同一 `boot_id`，再输出公网地址和当前提交。携带管理密钥访问 `/api/v1/system/ready` 可以查版本和提交。
 
 ### 3. 手动加载和传输
 
-从控制台依次执行「拉取到磁盘」「入驻内存」「加载显存」。纯 CPU 或混合卸载状态会显示实际组件分布。开启 ASR 时间戳及 SRT/VTT 还需要单独激活 Aligner。
+从控制台依次执行「拉取到磁盘」「入驻内存」「加载显存」。低于 36 GiB 的 GPU 上，手动激活 FLUX 或 H3 后会显示「受管显存（按需迁移）」。悬停可查看上次探测的 CPU 与 CUDA 权重字节。大显存卡按实际全量驻留验收。开启 ASR 时间戳或生成 SRT/VTT 前，还需手动激活 Aligner。
 
-默认从已挂载的 Drive 读取。配置 `AI_STUDIO_DRIVE_FOLDER_IDS`（模型 ID 到 Drive 文件夹 ID 的 JSON 映射）后，传输进程可使用具有只读 Drive scope 的 Google ADC 和 `google-auth`，按 Range 下载并核对版本。已有 rclone 配置的环境可以通过 `AI_STUDIO_RCLONE_REMOTES` 指定模型到远端目录的映射。两者均未配置时使用 FUSE。磁盘取消保留已验证的分块，显式清理只作用于 SSD。GPU 验收矩阵见 [整改与验收方案](doc/inference-gateway-remediation-plan.md)。
+拉取使用 Colab 已挂载的 Google Drive，全网关最多同时传输四个文件。每个文件顺序读取，按 16 MiB 将断点刷到 SSD。取消保留 `.part` 和 `.part.meta`。进度含可复用字节，本次速率只计新传输的数据。只有完整模型提交 `.manifest.json` 后才允许加载，随后可以离线使用。云盘文件更新时应刷新修改时间，保留同一大小和修改时间的内容变更需要手动清理本地缓存并重新拉取。
 
-本地回环预览使用 `scripts/local_gateway.ps1` 或 `scripts/local_gateway.sh`。启动时优先读取 `API_KEY`，未设置时生成当前用户私有的 `~/.ai-studio-gateway/local.key`。首次在控制台顶部输入该文件中的密钥即可。
+4.x 已发布的 SSD 快照在启动时就地升级。旧版未发布的分块在下一次显式拉取时重新传输。浏览器首次使用新版需输入一次管理密钥。原先配置 Drive API 或 rclone 的部署需挂载项目约定的 Drive 目录。
 
-
-### 传输与验收
-
-设置多个来源时，传输器按 Drive API、rclone、FUSE 的顺序选择每个模型的来源。生成分块与任务账本需要可写的本地 SSD。默认断点块为 32 MiB，全网关最多 4 个传输流，预留 10 GiB 磁盘余量。可选的 Drive API 后端需要 google-auth 和具有 Drive 只读 scope 的应用默认凭据。rclone 后端需要已配置且支持文件摘要的 remote。两种后端的映射值都指向该模型的实际权重子目录。
-
-FUSE 可通过 `AI_STUDIO_SOURCE_MANIFESTS` 指定模型 ID 到可信本地发布清单绝对路径的 JSON 映射。清单格式见下例，摘要由发布者通过可信渠道提供。未配置时，传输器在本次拉取中读取源文件生成独立摘要，再校验 SSD 成品。同名同大小的变更会重新校验。断点与 SQLite 账本只能在同一块本地磁盘上恢复。
-
-```json
-{"format":1,"model":"hy_mt3","files":{"config.json":{"size":123,"sha256":"<64 位小写 SHA-256 十六进制值>"}}}
-```
-
-示例只展示格式，实际清单须列全该模型文件。各卡型性能、驻留循环和输出质量的实测判据见 [验收清单](doc/inference-gateway-remediation-plan.md#7-云端实机验收清单)。
+本地预览可使用 `scripts/local_gateway.ps1` 或 `scripts/local_gateway.sh`。启动时优先读取 `API_KEY`，未设置时使用当前用户的私有文件 `~/.ai-studio-gateway/local.key`。卡型、长音频及传输验收见[优化方案](doc/inference-gateway-optimization-plan.md)。

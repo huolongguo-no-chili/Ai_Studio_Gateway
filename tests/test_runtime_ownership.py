@@ -10,22 +10,22 @@ from scripts import colab_runtime as runtime
 
 
 class RuntimeOwnershipTests(unittest.TestCase):
-    def test_local_and_public_readiness_require_same_boot_and_commit(self):
+    def test_local_and_public_readiness_require_current_boot_and_healthy_ping(self):
         proc = Mock()
         proc.poll.return_value = None
         rec = {"boot": "new", "commit": "abc"}
         for base in ("http://127.0.0.1:8000", "https://fixture.invalid"):
             with self.subTest(base=base):
                 replies = [Mock(), Mock(), Mock()]
-                for reply, identity in zip(replies, (("old", "abc"), ("new", "old"), ("new", "abc"))):
-                    reply.json.return_value = dict(boot_id=identity[0], commit=identity[1])
+                for reply, identity in zip(replies, (("old", "ok"), ("new", "starting"), ("new", "ok"))):
+                    reply.json.return_value = dict(boot_id=identity[0], status=identity[1])
                 with (
                     patch.object(runtime.requests, "get", side_effect=replies) as get,
                     patch.object(runtime.time, "sleep"),
                 ):
                     runtime.wait_ready(proc, rec, base, 3)
                 self.assertEqual(get.call_count, 3)
-                self.assertEqual(get.call_args.args, (base + "/api/v1/system/ready",))
+                self.assertEqual(get.call_args.args, (base + "/api/v1/system/health/ping",))
                 self.assertFalse(get.call_args.kwargs["allow_redirects"])
 
     def test_shutdown_skips_reused_pid_and_caller_process_group(self):

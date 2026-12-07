@@ -17,7 +17,6 @@ from app.auth import (
     build_base_url,
     verify_api_key,
     verify_read,
-    issue_session,
     scoped_url,
     refresh_result_urls,
 )
@@ -41,25 +40,17 @@ from app.schemas.common import (
 
 APP_START_TIME = time.time()
 BOOT_ID = os.getenv("AI_STUDIO_BOOT_ID") or uuid.uuid4().hex
-APP_VERSION = "4.0.0"
+APP_VERSION = "5.0.0"
 
 router = APIRouter(prefix="/api/v1", tags=["System"])
 
 
-@router.post("/system/session")
-async def console_session(request: Request, response: Response):
-    issue_session(request, response)
-    return {"authenticated": True}
-
-
-@router.delete("/system/session")
-async def end_session(response: Response):
-    response.delete_cookie("gateway_session", path="/api/v1")
-    return {"authenticated": False}
-
-
 @router.get("/system/health/ping")
-@router.get("/system/ready")
+async def ping():
+    return {"status": "ok", "boot_id": BOOT_ID}
+
+
+@router.get("/system/ready", dependencies=[Depends(verify_api_key)])
 async def readiness():
     return {
         "status": "ok",
@@ -101,6 +92,7 @@ async def system_health(
         "vram_models": snap.get("vram_models", []),
         "ram_models": snap["ram_models"],
         "model_states": snap.get("model_states", {}),
+        "uncertain_models": snap.get("uncertain_models", []),
         "busy": snap["busy"],
         "active_model": snap["active_model"],
         "busy_detail": snap.get("busy_detail"),
@@ -117,15 +109,15 @@ async def system_health(
 def _collect_models_list(force_disk_refresh: bool) -> Dict[str, Any]:
     real_states = vram_manager.reconcile_all_states(force=force_disk_refresh)
     resident = vram_manager.resident_model
-    vram_models = [m for m, v in real_states.items() if v["in_vram"]]
-    ram_models = [m for m, v in real_states.items() if v["in_ram"]]
+    vram_models = vram_manager.vram_models
+    ram_models = vram_manager.ram_models
     items: List[ModelStatusItem] = []
     for model_id, spec in settings.model_specs.items():
         disk = disk_sync_manager.source_status(model_id, refresh=force_disk_refresh)
         local_st = disk_sync_manager.check_local_disk_status(model_id, force=force_disk_refresh)
         st = real_states.get(model_id, {})
-        in_vram = bool(st.get("in_vram", model_id in vram_models))
-        in_ram = bool(st.get("in_ram", model_id in ram_models)) and not in_vram
+        in_vram = bool(st.get("in_vram"))
+        in_ram = bool(st.get("in_ram")) and not in_vram
         device_detail = str(
             st.get("device_detail") or ("vram" if in_vram else ("ram" if in_ram else "unloaded"))
         )
@@ -163,6 +155,7 @@ def _collect_models_list(force_disk_refresh: bool) -> Dict[str, Any]:
         "vram_models": vram_models,
         "ram_models": ram_models,
         "models": items,
+        "uncertain_models": [m for m, v in real_states.items() if v["evidence_status"] != "verified"],
     }
 
 
@@ -249,7 +242,7 @@ async def list_tasks(
     status: Optional[str] = Query(default=None, description="按任务状态过滤"),
     active: bool = False,
     cursor: Optional[str] = None,
-    limit: int = Query(default=50, ge=1, le=200, description="最大返回条数"),
+    limit: Optional[int] = Query(default=None, ge=1, le=200, description="最大返回条数"),
 ) -> Dict[str, Any]:
     """查询异步任务列表。"""
     base_url = build_base_url(request)
@@ -260,15 +253,22 @@ async def list_tasks(
             position = (float(ts), tid)
         except ValueError as exc:
             raise GatewayError("invalid_cursor", "无效游标", status_code=400) from exc
+    if limit is None and (not active or cursor):
+        limit = 50
     items = task_manager.list_tasks(
-        model=model, status=status, active=active, cursor=position, limit=limit + 1, base_url=base_url
+        model=model,
+        status=status,
+        active=active,
+        cursor=position,
+        limit=limit + 1 if limit is not None else None,
+        base_url=base_url,
     )
     page = items[:limit]
     return {
         "tasks": page,
         "count": len(page),
         "next_cursor": (str(page[-1]["created_at"]) + ":" + page[-1]["task_id"])
-        if len(items) > limit
+        if limit is not None and len(items) > limit
         else None,
     }
 

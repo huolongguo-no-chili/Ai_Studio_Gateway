@@ -615,7 +615,7 @@ class TaskManager:
         self,
         model: Optional[str] = None,
         status: Optional[str] = None,
-        limit: int = 50,
+        limit: Optional[int] = 50,
         base_url: Optional[str] = None,
         active=False,
         cursor=None,
@@ -639,7 +639,7 @@ class TaskManager:
 
                     item["progress"] = vram_manager.get_task_progress(rec.task_id)
                 items.append(item)
-                if len(items) >= limit:
+                if limit is not None and len(items) >= limit:
                     break
             return items
 

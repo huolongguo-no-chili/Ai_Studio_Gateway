@@ -39,7 +39,7 @@ class Qwen3IsolatedClient:
     通过独立 Python 3.12 虚拟环境（/content/asr_venv/bin/python）运行常驻守护进程，
     同时服务 Qwen3-ASR-1.7B 与 Qwen3-ForcedAligner-0.6B：
     - 连续同模型请求：复用热驻留守护进程，免冷加载；
-    - 切换到外部大模型或手动释放显存：优雅退出守护进程，100% 归还 CUDA 上下文。
+    - 普通取消只中断当前请求。确认控制通道失联时回收失效进程。
     """
 
     def __init__(self) -> None:
@@ -222,21 +222,57 @@ class Qwen3IsolatedClient:
         key = (proc.pid, rid)
         with self._pending_lock:
             self._pending[key] = channel
+
+        def lost_engine(reason):
+            with self._proc_lock:
+                if self._proc is proc:
+                    self._terminate_locked()
+            raise GatewayError(
+                "asr_daemon_lost",
+                reason + "；请重新手动入驻所需的音频模型",
+                status_code=503,
+                details={"affected_models": ["qwen3_asr", "qwen3_aligner"]},
+            )
+
         try:
-            self._send(proc, dict(payload, request_id=rid, allow_cold=vram_manager.allow_cold_ram))
+            try:
+                self._send(proc, dict(payload, request_id=rid, allow_cold=vram_manager.allow_cold_ram))
+            except OSError:
+                if cmd == "probe":
+                    raise
+                lost_engine("隔离守护进程的控制管道已关闭")
+
+            cancel_lock = threading.Lock()
+            stop_at = None
 
             def cancel():
-                if proc.poll() is None:
-                    self._send(proc, dict(cmd="cancel", request_id=rid))
+                nonlocal stop_at
+                with cancel_lock:
+                    if stop_at is None and proc.poll() is None:
+                        stop_at = time.monotonic()
+                        with contextlib.suppress(OSError):
+                            self._send(proc, dict(cmd="cancel", request_id=rid))
 
             if tid:
                 task_manager.set_cancel_hook(tid, cancel)
             deadline = time.monotonic() + (3 if cmd == "probe" else 1800)
             timed_out = False
+            last_contact = time.monotonic()
+            last_ping = None
             while True:
                 try:
                     msg = channel.get(timeout=0.5)
                 except queue.Empty:
+                    if proc.poll() is not None:
+                        raise RuntimeError("隔离守护进程提前退出")
+                    now = time.monotonic()
+                    if stop_at is not None and now - max(stop_at, last_contact) > 15:
+                        if last_ping is not None and now - max(stop_at, last_contact) > 120:
+                            lost_engine("取消请求后控制通道连续 120 秒无响应")
+                        if last_ping is None or now - last_ping >= 10:
+                            last_ping = now
+                            with contextlib.suppress(OSError):
+                                self._send(proc, dict(cmd="ping", request_id=rid))
                     if time.monotonic() > deadline and not timed_out:
                         if cmd == "probe":
                             raise TimeoutError("守护进程探针超时")
@@ -245,14 +281,15 @@ class Qwen3IsolatedClient:
                         vram_manager.set_stage("守护进程超时，等待当前请求停止确认")
                     continue
                 if msg is None:
-                    if cmd != "probe":
-                        with contextlib.suppress(OSError):
-                            cancel()
-                        while proc.poll() is None:
-                            vram_manager.set_stage("隔离进程失联，正在等待其停止，已保留执行权")
-                            time.sleep(0.5)
-                    raise RuntimeError("守护进程通信关闭")
+                    if cmd == "probe":
+                        raise RuntimeError("守护进程通信关闭")
+                    lost_engine("隔离守护进程的响应管道已关闭")
+                last_contact = time.monotonic()
+                if msg.get("event") == "pong":
+                    vram_manager.set_stage("守护进程在线，正在等待当前音频检查点")
+                    continue
                 if msg.get("event") == "progress":
+                    deadline = last_contact + 1800
                     if tid:
                         vram_manager.set_stage(msg["stage"], msg.get("progress_pct"))
                     continue

@@ -152,62 +152,104 @@ class AdapterTests(unittest.TestCase):
                     bs_roformer_service._separate(req, "fixture", "source", "owned")
             self.assertEqual(len(original._forward_pre_hooks), 0)
 
-    def test_l4_hooks_require_physical_promotion_and_are_removed_on_demotion(self):
-        pipe = types.SimpleNamespace()
-
-        class Part:
-            device = "cpu"
-            _hf_hook = None
-
-            def modules(self):
-                return [self]
-
-            def to(self, device):
-                self.device = device
-
-        parts = {name: Part() for name in ("transformer", "vae", "text_encoder")}
-        vars(pipe).update(parts)
+    def test_l4_managed_hooks_survive_cpu_return_and_disarm_on_manual_demotion(self):
+        parts = {name: torch.nn.Linear(1, 1) for name in ("transformer", "vae", "text_encoder")}
+        pipe = types.SimpleNamespace(**parts)
 
         class Manager:
-            def enable_auto_cpu_offload(self, device, offload_strategy):
-                for part in parts.values():
-                    part._hf_hook = offload_strategy
+            def enable_auto_cpu_offload(self, device):
+                self.model_hooks = []
+                for model in parts.values():
+                    hook = types.SimpleNamespace(execution_device=device)
+                    model._hf_hook = hook
+                    self.model_hooks.append(types.SimpleNamespace(model=model, hook=hook))
 
             def disable_auto_cpu_offload(self):
-                for part in parts.values():
-                    part._hf_hook = None
-
-        def physical(devices):
-            only = {part.device for part in devices.values()}
-            return dict(
-                in_vram=only == {"cuda"},
-                in_ram=only == {"cpu"},
-                device_detail=str(only),
-                evidence_status="verified" if len(only) == 1 else "mixed",
-            )
+                for model in parts.values():
+                    del model._hf_hook
+                self.model_hooks = None
 
         svc = flux3_klein_service
-        with contextlib.ExitStack() as stack:
-            for key, value in (
-                ("_pipe", pipe),
-                ("_manager", Manager()),
-                ("_offload_mode", False),
-            ):
-                stack.enter_context(patch.object(svc, key, value))
-            stack.enter_context(patch.object(svc, "_should_use_cpu_offload", return_value=True))
-            stack.enter_context(patch.object(torch.cuda, "is_available", return_value=True))
-            stack.enter_context(patch("app.services.flux3_klein.inspect_components", side_effect=physical))
-            stack.enter_context(patch("app.services.flux3_klein.free_cuda_memory"))
-            for _ in range(10):
-                svc.load()
-                self.assertTrue(svc.probe_state()["in_vram"])
-                parts["vae"].to("cpu")
+        with (
+            patch.object(svc, "_pipe", pipe),
+            patch.object(svc, "_manager", Manager()),
+            patch.object(svc, "_offload_mode", False),
+            patch.object(svc, "_should_use_cpu_offload", return_value=True),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch("app.services.flux3_klein.free_cuda_memory"),
+        ):
+            original = pipe.transformer.weight
+            for _ in range(3):
                 self.assertFalse(svc.probe_state()["in_vram"])
-                with self.assertRaisesRegex(Exception, "手动"):
-                    parts["vae"]._hf_hook()
+                svc.load()
+                armed = svc.probe_state()
+                self.assertEqual(
+                    (armed["in_vram"], armed["in_ram"], armed["device_detail"]),
+                    (True, False, "cuda:auto_offload"),
+                )
+                self.assertEqual(armed["physical_device_detail"], "cpu")
+                with patch.object(svc, "_should_use_cpu_offload", return_value=False):
+                    self.assertFalse(svc.probe_state()["in_vram"])
+                with patch.object(pipe.vae._hf_hook, "execution_device", "cuda:1"):
+                    self.assertFalse(svc.probe_state()["in_vram"])
+                with patch.object(pipe.vae, "_hf_hook", None):
+                    self.assertFalse(svc.probe_state()["in_vram"])
                 svc.load_to_ram()
                 self.assertTrue(svc.probe_state()["in_ram"])
-                self.assertEqual(sum(svc.probe_state()["hook_counts"].values()), 0)
+                self.assertFalse(any(hasattr(model, "_hf_hook") for model in parts.values()))
+            self.assertIs(original, pipe.transformer.weight)
+
+    def test_overlapping_aligner_uses_native_times_retains_words_and_checks_cancellation(self):
+        from app.workers.asr_daemon import _align_transcript
+
+        words = ["W" + str(i) + ("," if i % 3 == 0 else "!") for i in range(34)]
+        waveform = torch.arange(68 * 10)
+        calls = []
+        aligner = types.SimpleNamespace()
+        aligner.aligner_processor = types.SimpleNamespace(
+            encode_timestamp=lambda text, lang: ([w[:-1].lower() for w in text.split()], "")
+        )
+        shifted = False
+
+        def align(audio, text, language):
+            samples, rate = audio
+            offset = samples[0].item() / rate
+            calls.append((offset, len(samples) / rate))
+            result = []
+            for word in text.split():
+                native = 2 * int(word[1:-1]) + 0.25 - offset
+                if shifted and offset:
+                    native += 1.5
+                bound = lambda point: min(len(samples) / rate, max(0, point))
+                result.append(
+                    dict(text=word[:-1].lower(), start_time=bound(native), end_time=bound(native + 0.6))
+                )
+            return [result]
+
+        aligner.align = align
+        event = threading.Event()
+
+        def check():
+            if event.is_set():
+                raise InterruptedError()
+
+        def run(progress):
+            return _align_transcript(aligner, waveform, 10, " ".join(words), "English", check, progress)
+
+        measures = []
+        rows = run(lambda _, done, total: measures.append((done, total)))
+        self.assertEqual([r["text"] for r in rows], words)
+        self.assertEqual([r["start_time"] for r in rows], [2 * i + 0.25 for i in range(34)])
+        self.assertTrue(all(length <= 30 for _, length in calls))
+        self.assertEqual(measures, [(24, 68), (48, 68), (68, 68)])
+        calls.clear()
+        with self.assertRaises(InterruptedError):
+            run(lambda *args: event.set())
+        self.assertEqual(len(calls), 1)
+        event.clear()
+        shifted = True
+        with self.assertRaisesRegex(ValueError, "相邻音频"):
+            run(lambda *args: None)
 
     def test_asr_window_offsets_and_real_audio_progress(self):
         from app.workers import asr_daemon as d
@@ -222,12 +264,18 @@ class AdapterTests(unittest.TestCase):
         aligner = types.SimpleNamespace(
             model=types.SimpleNamespace(thinker=thinker), get_supported_languages=lambda: ["English"]
         )
-        base.transcribe = lambda **kw: [
-            types.SimpleNamespace(
-                text="z", language="English", time_stamps=[dict(text="z", start_time=0.25, end_time=0.5)]
-            )
-            for _ in kw["audio"]
-        ]
+        batches = []
+
+        def transcribe(**kw):
+            batches.append(len(kw["audio"]))
+            return [
+                types.SimpleNamespace(
+                    text="z", language="English", time_stamps=[dict(text="z", start_time=0.25, end_time=0.5)]
+                )
+                for _ in kw["audio"]
+            ]
+
+        base.transcribe = transcribe
         state = d.DaemonState()
         state.require = lambda target: base if target == "asr" else aligner
         req = dict(
@@ -235,7 +283,7 @@ class AdapterTests(unittest.TestCase):
             audio_path="audio",
             request_id="r",
             max_new_tokens=6,
-            max_inference_batch_size=1,
+            max_inference_batch_size=12,
             with_timestamps=True,
             language="English",
         )
@@ -248,6 +296,7 @@ class AdapterTests(unittest.TestCase):
             result = d.execute(state, req, threading.Event())
         self.assertEqual([t["start_time"] for t in result["timestamps"]], [0.25, 30.25])
         self.assertEqual(result["text"], "zz")
+        self.assertEqual(batches, [1, 1])
         self.assertEqual(
             [c.args[0]["progress_pct"] for c in send.call_args_list if "progress_pct" in c.args[0]][-1], 100
         )
@@ -318,6 +367,53 @@ class ComfyTests(unittest.TestCase):
             self.assertIn("GatewayH3Weights", extension.NODE_CLASS_MAPPINGS)
             self.assertEqual(extension.state()["device_detail"], "unloaded")
 
+            # The pinned Comfy API can offload the UNET after VAEDecode. Its manual GPU target persists.
+            extension.compact = True
+            mm = fake_comfy.model_management
+            mm.minimum_inference_memory = lambda: 2 * 1024**3
+            mm.get_torch_device = lambda: torch.device("cuda:0")
+            mm.current_loaded_models = []
+
+            def load_native(patches, **_):
+                mm.current_loaded_models[:] = [
+                    types.SimpleNamespace(model=m, device=m.load_device) for m in patches
+                ]
+
+            mm.load_models_gpu = MagicMock(side_effect=load_native)
+            mm.unload_all_models = MagicMock()
+            mm.unload_model_and_clones = MagicMock()
+
+            def make_patcher():
+                return types.SimpleNamespace(
+                    model=torch.nn.Linear(1, 1), load_device=torch.device("cpu"), unpatch_model=MagicMock()
+                )
+
+            unet = make_patcher()
+            extension.weights.update(
+                unet=unet,
+                clip=types.SimpleNamespace(patcher=make_patcher()),
+                audio=types.SimpleNamespace(patcher=make_patcher()),
+                video=types.SimpleNamespace(patcher=make_patcher()),
+                lora={"weight": torch.tensor([1.0])},
+            )
+            self.assertTrue(extension.state()["in_ram"])
+            for _ in range(2):
+                armed = extension.transition("vram", False)
+                self.assertEqual((armed["in_vram"], armed["device_detail"]), (True, "comfyui:managed_vram"))
+                self.assertEqual(armed["physical_device_detail"], "cpu")
+                mm.current_loaded_models.clear()  # Decoder reclaimed the UNET GPU allocation.
+                self.assertIs(extension.GatewayH3Weights().get(0)[0], unet)
+                with patch.object(unet, "load_device", torch.device("cpu")):
+                    self.assertFalse(extension.state()["in_vram"])
+                mm.load_models_gpu.assert_called_with([unet], force_full_load=False)
+                self.assertTrue(extension.transition("ram", False)["in_ram"])
+                with self.assertRaisesRegex(RuntimeError, "显存"):
+                    extension.GatewayH3Weights().get(0)
+            self.assertEqual(mm.unload_all_models.call_count, 2)
+            with patch.object(mm, "load_models_gpu"), self.assertRaisesRegex(RuntimeError, "登记"):
+                extension.transition("vram", False)
+            self.assertFalse(extension.state()["in_vram"])
+
     def test_prompt_scoped_progress_and_history(self):
         import websocket
 
@@ -362,6 +458,21 @@ class ComfyTests(unittest.TestCase):
 
 
 class DaemonControlTests(unittest.TestCase):
+    def test_broken_control_channel_reaps_only_the_owned_daemon(self):
+        client = qwen3_asr_client
+        proc = MagicMock()
+        proc.poll.return_value = None
+        with (
+            patch.object(client, "_proc", proc),
+            patch.object(client, "_start_daemon_locked", return_value=proc),
+            patch.object(client, "_send", side_effect=BrokenPipeError()),
+            patch.object(client, "_terminate_locked") as terminate,
+        ):
+            with self.assertRaisesRegex(Exception, "管道已关闭"):
+                client._rpc({"cmd": "transcribe"})
+            terminate.assert_called_once_with()
+            self.assertFalse(client._pending)
+
     def test_independent_reader_can_probe_and_cancel_blocking_request(self):
         import textwrap
 

@@ -3,7 +3,21 @@
 > **文档定位**：本方案在保留原验收报告（[inference-gateway-remediation-plan.md](./inference-gateway-remediation-plan.md)）全部**真实缺陷修复**的基础上，针对 Colab 单卡真实运维场景与 [AGENTS.md](../AGENTS.md) 架构红线，**剔除 4 项过度设计（过拟合）**，形成成本可控、不废 L4 显卡、零额外云端授权负担的落地标准。
 
 
-**同日实施记录。** 对应版本为 4.0.0，逐项实现和本地验证见 [实施对照表](./inference-gateway-remediation-plan.md)。L4 的实际准入以用户指定的方案 A 为准。FLUX 手动激活时迁移三个必需组件并检查设备，H3 也按组件检查。仅剩 RAM 缓存或仅挂载钩子时关闭推理。默认拉取走 FUSE，其他来源由部署方显式选择。控制台使用同源会话，管理密钥可由启动器生成并保存在私有文件。产物链接最长两小时。单独对齐使用模型内的安全检查点，识别使用上游音频切分与累计偏移。第 4 节列出的卡型、吞吐和取消时延仍须实机测量。
+**实施与验收状态（5.0.0）**
+
+| 项目 | 已落地行为 | 验证范围 |
+| --- | --- | --- |
+| No.A-1、No.A-2、No.A-4、No.B-2 | 提交前及取得 GPU 执行权后复核模型与依赖。同步推理、异步推理和资源操作共用单卡 FIFO。活动任务可以一次取全，工作台按任务 ID 恢复进度和停止按钮。 | 本地 HTTP 与 Chromium 回归覆盖六模型提交、排队取消、多任务刷新和跨标签鉴权。 |
+| No.A-3、No.A-5 | L4 的 FLUX 绑定本管道真实的 CUDA 钩子，H3 激活时核验原 UNET 已登记进本实例的 ComfyUI。解码后权重可以回到 CPU，探针保留物理字节分布。显式退回 RAM 会同步完成 ComfyUI `/free` 的卸载操作，避免延迟处理的请求影响下一次激活。迁移失败仅处置当前模型。 | CPU 张量与引擎接口夹具覆盖反复激活、主动退回、钩子缺失和探针失联。实际显存峰值及连续两次生成质量留给 No.C-4。 |
+| No.A-5 音频 | 一个 Python 3.12 守护进程复用 ASR 与 Aligner。识别在 25 秒附近寻找低能量切点。独立对齐使用最长 30 秒的音频窗，以重叠区的原词和模型时间核对边界。原词或时间不一致时返回可操作的错误。取消按请求 ID 发送，处理下一窗前和模型层间均设检查点。 | 夹具核对音频偏移、原词标点、跨窗歧义、取消后的邻居模型。真实多语言长音频的词误差及停止延迟需实测。 |
+| No.A-6、No.B-3 | 控制台同源 `localStorage` 加请求头鉴权。产物使用两小时单文件签名，支持 HEAD 和 Range。部署器用本次 `boot_id` 验证本地与公网的最小探活端点。 | 本地覆盖签名篡改、过期、Range、进程归属与探活不匹配。 |
+| No.B-1 | 仅从已挂载的 Drive 流式读盘。每 16 MiB 提交连续偏移，续传核对源大小、修改时间及最后一个已提交的本地块。每文件原子转正，整模型最后提交清单。 | 本地 192 MiB 文件实测取消、重建调度器、从 80 MiB 处恢复。本次补传 112 MiB，成品与源 SHA-256 一致。Colab 的 21 GB 权重与 FUSE 实际速率待测。 |
+
+本地通过 44 项 Python 测试和 11 项 Chromium 用例。Bash 与 PowerShell 运维入口通过语法检查。第 4 节的真实 GPU、Drive FUSE 和公网隧道指标仍待 Colab 实测。
+
+**升级边界。** 已发布的 4.x 缓存可离线升级。旧版未完成的块日志缺少可核对的源版本，下一次显式拉取需重新传输。旧暂存数据在成功发布或手动清理后回收。发布者同名替换文件时应更新修改时间。若修改时间和大小都相同，需手动清理缓存重新拉取。浏览器原会话切换为密钥输入。匿名探活使用 `/api/v1/system/health/ping`，带版本和提交的 `/api/v1/system/ready` 需要管理请求头。旧版只读产物链接可继续用至过期。
+
+引擎适配依据为固定版本的组件管理与原生音频接口。[Diffusers ComponentsManager](https://github.com/huggingface/diffusers/blob/v0.42.0/src/diffusers/modular_pipelines/components_manager.py) · [ComfyUI 模型管理](https://github.com/Comfy-Org/ComfyUI/blob/237920dcce5b5c100e91789f9058c486ceeb60cc/comfy/model_management.py) · [Qwen3-ASR 音频切片](https://github.com/QwenLM/Qwen3-ASR/blob/main/qwen_asr/inference/utils.py)
 
 ---
 
