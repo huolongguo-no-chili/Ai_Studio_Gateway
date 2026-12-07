@@ -172,6 +172,12 @@ print(proc.pid)
     }
 
     if ($ok) {
+        # Windows .venv\Scripts\python.exe 为启动器存根，优先记录实际监听端口的 uvicorn 真实 PID
+        $portPids = @(Find-PortPids)
+        if ($portPids.Count -gt 0) {
+            $newPid = $portPids[0]
+            [System.IO.File]::WriteAllText($script:PidFile, "$newPid`n", $script:Utf8NoBom)
+        }
         Write-Output "AI Studio Gateway 已静默后台启动 (PID=$newPid) -> http://$($script:HostAddr):$($script:Port)/"
         Write-Output "日志文件：$($script:LogFile)"
         return
