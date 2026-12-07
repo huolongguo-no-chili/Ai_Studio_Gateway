@@ -186,6 +186,7 @@ class VRAMManager:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._state_lock = threading.Lock()
         self._vram_models: Dict[str, float] = {}
         self._ram_models: Dict[str, float] = {}
         self._busy: bool = False
@@ -255,19 +256,18 @@ class VRAMManager:
                 self._probes[model_id] = state_probe
 
     def set_stage(self, stage: Optional[str], progress_pct: Optional[float] = None) -> None:
-        """实时更新当前正在执行的加载/迁移/推理阶段文案与 0-100 进度百分比。"""
+        """实时更新当前正在执行的加载/迁移/推理阶段文案与 0-100 进度百分比（未传百分比时清零旧值防假死）。"""
         self._active_stage = stage
         if progress_pct is not None:
             self._active_progress_pct = round(max(0.0, min(100.0, float(progress_pct))), 1)
-        elif stage is None:
+        else:
             self._active_progress_pct = None
         with self._op_lock:
             if self._resource_op.get("status") == "running" and self._op_base_message:
                 self._resource_op["message"] = (
                     f"{self._op_base_message} · {stage}" if stage else self._op_base_message
                 )
-                if progress_pct is not None:
-                    self._resource_op["progress_pct"] = self._active_progress_pct
+                self._resource_op["progress_pct"] = self._active_progress_pct
 
     def probe_model_state(self, model_id: str) -> Dict[str, Any]:
         """向具体模型服务探测真实物理驻留状态（支持多模型同时在 VRAM 或 RAM 共存）。"""
@@ -290,15 +290,17 @@ class VRAMManager:
         # 单模型状态互斥：已在显存驻留时不再同时标为纯内存态
         in_ram = bool(real.get("in_ram")) and not in_vram
         if not self._busy:
-            if in_vram:
-                self._vram_models.setdefault(model_id, time.time())
-                self._ram_models.pop(model_id, None)
-            else:
-                self._vram_models.pop(model_id, None)
-                if in_ram:
-                    self._ram_models.setdefault(model_id, time.time())
-                else:
-                    self._ram_models.pop(model_id, None)
+            with self._state_lock:
+                if not self._busy:
+                    if in_vram:
+                        self._vram_models.setdefault(model_id, time.time())
+                        self._ram_models.pop(model_id, None)
+                    else:
+                        self._vram_models.pop(model_id, None)
+                        if in_ram:
+                            self._ram_models.setdefault(model_id, time.time())
+                        else:
+                            self._ram_models.pop(model_id, None)
         return {
             "in_vram": in_vram,
             "in_ram": in_ram,
@@ -327,23 +329,29 @@ class VRAMManager:
 
     @property
     def vram_models(self) -> List[str]:
-        return list(self._vram_models.keys())
+        with self._state_lock:
+            return list(self._vram_models.keys())
 
     @property
     def resident_model(self) -> Optional[str]:
         """向下兼容字段：返回最近一个进入 GPU 显存的模型 ID。"""
-        if not self._vram_models:
-            return None
-        return next(reversed(self._vram_models))
+        with self._state_lock:
+            if not self._vram_models:
+                return None
+            return next(reversed(self._vram_models))
 
     @property
     def resident_since(self) -> Optional[float]:
-        mid = self.resident_model
-        return self._vram_models.get(mid) if mid else None
+        with self._state_lock:
+            if not self._vram_models:
+                return None
+            mid = next(reversed(self._vram_models))
+            return self._vram_models.get(mid)
 
     @property
     def ram_models(self) -> List[str]:
-        return list(self._ram_models.keys())
+        with self._state_lock:
+            return list(self._ram_models.keys())
 
     @property
     def is_busy(self) -> bool:
@@ -856,9 +864,31 @@ class VRAMManager:
         model_id: Optional[str] = None,
         keep_in_ram: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """以非阻塞后台线程执行显存/内存装卸，前置完成快速校验，不合规立即返回 409。"""
+        """以非阻塞后台线程执行显存/内存装卸，先检繁忙态再做前置快速校验，不合规立即返回 409。"""
         if model_id is not None:
             self._validate_model_id(model_id)
+
+        # 优先快速拦截并发繁忙态，避免无谓触发磁盘与探针 I/O
+        with self._op_lock:
+            if self._resource_op.get("status") == "running":
+                cur_msg = self._resource_op.get("message") or "资源调度操作"
+                raise GatewayError(
+                    code="resource_op_busy",
+                    message=f"后台正在执行「{cur_msg}」，请等待完成后再操作",
+                    status_code=409,
+                    details=dict(self._resource_op),
+                )
+            if self._busy:
+                active = (
+                    settings.model_specs[self._active_model].name
+                    if self._active_model in settings.model_specs
+                    else (self._active_model or "模型")
+                )
+                raise GatewayError(
+                    code="gpu_busy",
+                    message=f"当前正在执行 {active} 推理或调度，请稍候或先停止任务后再操作",
+                    status_code=409,
+                )
 
         # 快速同步前置门槛校验（让前端立即收到清晰 409 提示而不是等后台线程失败）
         if action == "preload_ram":

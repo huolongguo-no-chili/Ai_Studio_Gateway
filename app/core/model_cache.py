@@ -7,6 +7,7 @@ import os
 import shutil
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -399,9 +400,12 @@ class ModelDiskSyncManager:
                 progress_lock = threading.Lock()
                 copied_run = 0
                 completed_files = done_files
+                completed_bytes_committed = cached_bytes
                 t_start = time.monotonic()
                 last_emit = 0.0
                 active_file = pending[0][1].name
+                # 滑动窗口记录最近 ~4s 的瞬时吞吐，真实反映云盘限速或停顿（而非虚假的历史均值）
+                speed_samples: deque[Tuple[float, int]] = deque([(t_start, 0)])
 
                 def _update_progress(force_emit: bool = False) -> None:
                     nonlocal last_emit
@@ -409,10 +413,14 @@ class ModelDiskSyncManager:
                     if not force_emit and (now - last_emit) < 0.35:
                         return
                     last_emit = now
+                    speed_samples.append((now, copied_run))
+                    while len(speed_samples) > 2 and (now - speed_samples[0][0]) > 4.0:
+                        speed_samples.popleft()
+                    win_dt = max(0.05, now - speed_samples[0][0])
+                    win_bytes = max(0, copied_run - speed_samples[0][1])
+                    speed_bps = win_bytes / win_dt
                     done_total = min(total_bytes, cached_bytes + copied_run)
                     pct = round((done_total * 100.0) / max(1, total_bytes), 1)
-                    elapsed = max(0.05, now - t_start)
-                    speed_bps = copied_run / elapsed
                     speed_mbs = round(speed_bps / (1024 * 1024), 1)
                     remain = max(0, total_bytes - done_total)
                     eta_sec = round(remain / speed_bps, 1) if speed_bps > 1024 else None
@@ -441,8 +449,8 @@ class ModelDiskSyncManager:
                 _update_progress(force_emit=True)
 
                 def _copy_one(entry: Tuple[Path, Path, int]) -> None:
-                    nonlocal copied_run, completed_files, active_file
-                    src, rel, _size = entry
+                    nonlocal copied_run, completed_files, completed_bytes_committed, active_file
+                    src, rel, fsize = entry
                     if cancel_ev.is_set():
                         raise _SyncCancelledError()
                     dst = target_dir / rel
@@ -467,6 +475,7 @@ class ModelDiskSyncManager:
                         os.replace(part_path, dst)
                         with progress_lock:
                             completed_files += 1
+                            completed_bytes_committed += fsize
                             _update_progress(force_emit=True)
                     except Exception:
                         try:
@@ -479,8 +488,13 @@ class ModelDiskSyncManager:
                 workers = min(_SYNC_WORKERS, max(1, len(pending)))
                 with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"sync-{model_id}") as pool:
                     futures = [pool.submit(_copy_one, item) for item in pending]
-                    for fut in as_completed(futures):
-                        fut.result()
+                    try:
+                        for fut in as_completed(futures):
+                            fut.result()
+                    except Exception:
+                        # 任一分片异常或取消时立即广播中止信号，避免 pool.__exit__ 苦等其余线程拷完大文件
+                        cancel_ev.set()
+                        raise
 
                 elapsed_total = max(0.05, time.monotonic() - t_start)
                 avg_mbs = round((copied_run / (1024 * 1024)) / elapsed_total, 1)
@@ -509,12 +523,15 @@ class ModelDiskSyncManager:
                     self._local_status_cache.pop(model_id, None)
             except _SyncCancelledError:
                 logger.info("模型 [%s] 拉取到本地磁盘已由用户取消（已落盘文件已保留支持续传）", model_id)
+                committed_gb = round(completed_bytes_committed / (1024**3), 2) if "completed_bytes_committed" in locals() else 0.0
+                tot_b = total_bytes if "total_bytes" in locals() else 0
+                committed_pct = round((completed_bytes_committed * 100.0) / max(1, tot_b), 1) if tot_b > 0 and "completed_bytes_committed" in locals() else 0.0
                 with self._lock:
                     prev = self._sync_states.get(model_id, {})
                     self._sync_states[model_id] = {
                         "status": "cancelled",
-                        "progress_pct": float(prev.get("progress_pct") or 0.0),
-                        "copied_gb": float(prev.get("copied_gb") or 0.0),
+                        "progress_pct": committed_pct,
+                        "copied_gb": committed_gb,
                         "total_gb": float(prev.get("total_gb") or 0.0),
                         "speed_mb_s": 0.0,
                         "eta_sec": None,

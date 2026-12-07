@@ -816,6 +816,26 @@ a {
   animation: shimmer 1.4s linear infinite;
 }
 
+.stage-progress-box.error {
+  background: var(--err-bg);
+  border-color: #f4c7c3;
+}
+.stage-progress-box.error .stage-progress-label {
+  color: var(--err);
+}
+
+.ws-progress-banner {
+  padding: 8px 24px;
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--bg-surface-2);
+  flex-shrink: 0;
+}
+.ws-progress-banner .stage-progress-box {
+  background: transparent;
+  border: none;
+  padding: 2px 0;
+}
+
 .model-meta-dev {
   font-family: var(--font-mono);
   font-size: 11.5px;

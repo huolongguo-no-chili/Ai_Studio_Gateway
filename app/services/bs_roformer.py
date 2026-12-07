@@ -168,7 +168,7 @@ class BSRoFormerService:
             return False
 
     def preload(self) -> None:
-        """从系统内存将 BS-RoFormer 原地迁入 GPU 显存（不重复读盘）。"""
+        """从系统内存将 BS-RoFormer 原地迁入 GPU 显存（不重复读盘，并同步对齐默认推理签名）。"""
         import torch
 
         if self._separator is None:
@@ -180,6 +180,15 @@ class BSRoFormerService:
         if torch.cuda.is_available():
             vram_manager.set_stage("从系统内存迁入 GPU 显存", progress_pct=45.0)
             if self._move_separator_device("cuda:0"):
+                # 同步开启 CUDA 混合精度并对齐默认 14 元组签名，确保首次推理 100% 命中热复用免重载
+                if hasattr(self._separator, "use_autocast"):
+                    self._separator.use_autocast = True
+                model_inst = getattr(self._separator, "model_instance", None)
+                if model_inst is not None and hasattr(model_inst, "use_autocast"):
+                    model_inst.use_autocast = True
+                self._config_sig = (
+                    "wav", None, 44100, None, 0.9, 0.0, False, True, False, 256, False, 8, 1, 0
+                )
                 self._device_mode = "vram"
                 vram_manager.set_stage("BS-RoFormer 显存就绪", progress_pct=96.0)
                 logger.info("BS-RoFormer 已从系统内存原地秒迁至 GPU 显存")
@@ -199,12 +208,17 @@ class BSRoFormerService:
         if self._separator is not None:
             vram_manager.set_stage("将 BS-RoFormer 从显存退回内存", progress_pct=45.0)
             self._move_separator_device("cpu")
+            if hasattr(self._separator, "use_autocast"):
+                self._separator.use_autocast = False
+            model_inst = getattr(self._separator, "model_instance", None)
+            if model_inst is not None and hasattr(model_inst, "use_autocast"):
+                model_inst.use_autocast = False
             self._device_mode = "ram"
             free_cuda_memory()
             vram_manager.set_stage("BS-RoFormer 已退回系统内存", progress_pct=96.0)
             logger.info("BS-RoFormer 已原地退回系统内存 (RAM)，GPU 显存已清空")
             return
-        ram_sig = ("ram", "wav", None, 44100, None, 0.9, 0.0, False, False, False, 256, False, 8, 1, 0)
+        ram_sig = ("wav", None, 44100, None, 0.9, 0.0, False, False, False, 256, False, 8, 1, 0)
         self._build_separator(ram_sig, str(settings.output_dir), None, force_cpu=True)
         self._move_separator_device("cpu")
         self._device_mode = "ram"
