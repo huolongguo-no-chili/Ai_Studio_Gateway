@@ -142,7 +142,9 @@
     modelsMeta: {},
     tasksList: [],
     resourceOp: null,
+    diskOps: {},
     lastNotifiedOpId: null,
+    lastNotifiedDiskSync: {},
     opPollTimer: null,
     taskListPollTimer: null,
     statusInFlight: false,
@@ -232,9 +234,19 @@
     return ts ? new Date(ts * 1000).toLocaleTimeString([], { hour12: false }) : "--";
   }
 
+  function fmtEta(sec) {
+    if (sec === null || sec === undefined || !Number.isFinite(Number(sec))) return "";
+    const s = Math.max(0, Math.round(Number(sec)));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${m}m${rem > 0 ? ` ${rem}s` : ""}`;
+  }
+
   function statusMeta(st) {
     if (st === "succeeded") return { label: "已完成", cls: "ok" };
     if (st === "failed") return { label: "失败", cls: "err" };
+    if (st === "cancelled") return { label: "已取消", cls: "cancelled" };
     if (st === "running") return { label: "运行中", cls: "warn" };
     if (st === "queued") return { label: "排队中", cls: "warn" };
     return { label: st || "未知", cls: "" };
@@ -520,7 +532,7 @@
     }
   }
 
-  /* ================= 健康与模型状态（防并发重入 + 自动跟踪后台装卸进度） ================= */
+  /* ================= 健康与模型状态（防并发重入 + 自动跟踪磁盘拉取与装卸进度） ================= */
   async function refreshAllStatus(showToast = false, forceDiskRefresh = false) {
     if (appState.statusInFlight && !showToast) return;
     appState.statusInFlight = true;
@@ -536,6 +548,7 @@
       const latency = Math.round(performance.now() - t0);
       appState.health = health;
       appState.resourceOp = health.resource_op || null;
+      appState.diskOps = health.disk_ops || {};
 
       if (mRes.ok) {
         const mData = await mRes.json();
@@ -544,7 +557,7 @@
         appState.modelsMeta = map;
       }
 
-      handleResourceOpTransition(appState.resourceOp, Boolean(health.busy));
+      handleResourceOpTransition(appState.resourceOp, Boolean(health.busy), appState.diskOps);
       updateHeaderTelemetry(health);
       renderSidebarModels();
       renderOverview(health, latency);
@@ -562,13 +575,35 @@
     }
   }
 
-  function handleResourceOpTransition(op, isBusy = false) {
+  function handleResourceOpTransition(op, isBusy = false, diskOps = {}) {
     const opRunning = Boolean(op && op.op_id && op.status === "running");
-    if (opRunning || isBusy) {
+    const hasDiskSyncing = Object.values(diskOps || {}).some((d) => d && d.status === "running");
+
+    if (opRunning || isBusy || hasDiskSyncing) {
       ensureResourceOpPolling();
     } else {
       stopResourceOpPolling();
     }
+
+    // 监听磁盘拉取从 running → 终态，及时给出用户通知
+    Object.entries(diskOps || {}).forEach(([mid, st]) => {
+      if (!st || !st.status) return;
+      const prev = appState.lastNotifiedDiskSync[mid];
+      if (st.status === "running") {
+        appState.lastNotifiedDiskSync[mid] = "running";
+      } else if (prev === "running" && ["succeeded", "failed", "cancelled"].includes(st.status)) {
+        appState.lastNotifiedDiskSync[mid] = st.status;
+        const name = MODELS[mid] ? MODELS[mid].shortName : mid;
+        if (st.status === "succeeded") {
+          toast(`${name} 已拉取到本地高速磁盘，可点击「入驻内存」`, "ok");
+        } else if (st.status === "cancelled") {
+          toast(`${name} 已取消拉取（已落盘文件保留，下次可续传）`);
+        } else {
+          toast(`${name} 拉取到磁盘失败：${st.error || st.message || "请检查磁盘空间与日志"}`, "err");
+        }
+      }
+    });
+
     if (!op || !op.op_id || opRunning) return;
     if (appState.lastNotifiedOpId !== op.op_id && (op.status === "succeeded" || op.status === "failed")) {
       appState.lastNotifiedOpId = op.op_id;
@@ -598,23 +633,41 @@
     $("appVersion").textContent = `v${h.version || "3.0"}`;
     const op = h.resource_op;
     const opRunning = Boolean(op && op.status === "running");
-    $("healthDot").className = (h.busy || opRunning) ? "dot warn" : "dot ok";
+    const runningDiskEntries = Object.entries(h.disk_ops || {}).filter(([, st]) => st && st.status === "running");
+    const hasDiskSync = runningDiskEntries.length > 0;
+    $("healthDot").className = (h.busy || opRunning || hasDiskSync) ? "dot warn" : "dot ok";
 
     const vTotal = Number(h.vram_total_gb || 0);
     const vUsed = Number(h.vram_used_gb || 0);
     const rTotal = Number(h.ram_total_gb || 0);
     const rUsed = Number(h.ram_used_gb || 0);
-    const resName = h.resident_model && MODELS[h.resident_model]
-      ? MODELS[h.resident_model].railName
-      : "";
+    const vramList = Array.isArray(h.vram_models) && h.vram_models.length
+      ? h.vram_models
+      : (h.resident_model ? [h.resident_model] : []);
+    let resLabel = "";
+    if (vramList.length === 1) {
+      resLabel = MODELS[vramList[0]] ? MODELS[vramList[0]].railName : vramList[0];
+    } else if (vramList.length > 1) {
+      const first = MODELS[vramList[0]] ? MODELS[vramList[0]].railName : vramList[0];
+      resLabel = `${first} +${vramList.length - 1}`;
+    }
 
     if (opRunning) {
       const sec = Math.floor(Number(op.elapsed_sec || 0));
-      $("topStatusLabel").innerHTML = `<span class="status-resident-tag">${esc(op.message || "处理中")} (${sec}s)</span>`;
+      const pctText = op.progress_pct != null ? ` ${Math.round(Number(op.progress_pct))}%` : "";
+      $("topStatusLabel").innerHTML = `<span class="status-resident-tag">${esc(op.message || "处理中")}${esc(pctText)} (${sec}s)</span>`;
     } else if (h.busy && h.active_model) {
       const actName = MODELS[h.active_model] ? MODELS[h.active_model].railName : h.active_model;
-      const detail = h.busy_detail ? ` · ${h.busy_detail}` : " · 推理/调度中";
-      $("topStatusLabel").innerHTML = `<span class="status-resident-tag">${esc(actName)}${esc(detail)}</span>`;
+      const detail = h.busy_detail ? ` · ${h.busy_detail}` : " · GPU 推理中";
+      const pctText = h.busy_progress_pct != null ? ` (${Math.round(Number(h.busy_progress_pct))}%)` : "";
+      $("topStatusLabel").innerHTML = `<span class="status-resident-tag">${esc(actName)}${esc(detail)}${esc(pctText)}</span>`;
+    } else if (hasDiskSync) {
+      const [mid, st] = runningDiskEntries[0];
+      const name = MODELS[mid] ? MODELS[mid].railName : mid;
+      const pct = Math.round(Number(st.progress_pct || 0));
+      const spd = Number(st.speed_mb_s || 0) > 0 ? ` · ${Number(st.speed_mb_s).toFixed(0)} MB/s` : "";
+      const more = runningDiskEntries.length > 1 ? ` 等${runningDiskEntries.length}项` : "";
+      $("topStatusLabel").innerHTML = `<span class="status-resident-tag">拉取磁盘 ${esc(name)} ${pct}%${esc(spd)}${esc(more)}</span>`;
     } else {
       const ramChunk = rTotal > 0
         ? ` <span class="status-sep">·</span> 内存 <span class="tabular">${rUsed.toFixed(1)}/${rTotal.toFixed(0)}G</span>`
@@ -622,9 +675,9 @@
 
       if (h.cuda_available && vTotal > 0) {
         const gpuShort = (h.gpu_name || "GPU").replace(/^NVIDIA\s+/i, "");
-        $("topStatusLabel").innerHTML = `${esc(gpuShort)} <span class="status-sep">·</span> 显存 <span class="tabular">${vUsed.toFixed(1)}/${vTotal.toFixed(0)}G</span>${ramChunk}${resName ? ` <span class="status-sep">·</span> <span class="status-resident-tag">${esc(resName)}</span>` : ""}`;
+        $("topStatusLabel").innerHTML = `${esc(gpuShort)} <span class="status-sep">·</span> 显存 <span class="tabular">${vUsed.toFixed(1)}/${vTotal.toFixed(0)}G</span>${ramChunk}${resLabel ? ` <span class="status-sep">·</span> <span class="status-resident-tag">${esc(resLabel)}</span>` : ""}`;
       } else {
-        $("topStatusLabel").innerHTML = `本地模式${ramChunk}${resName ? ` <span class="status-sep">·</span> <span class="status-resident-tag">${esc(resName)}</span>` : ""}`;
+        $("topStatusLabel").innerHTML = `本地模式${ramChunk}${resLabel ? ` <span class="status-sep">·</span> <span class="status-resident-tag">${esc(resLabel)}</span>` : ""}`;
       }
     }
 
@@ -634,18 +687,99 @@
     badge.classList.toggle("show", activeCount > 0);
   }
 
-  /* 通用：生成单模型的「显存」与「内存」分开独立控制按钮组（实时反映后台装卸与推理占用，杜绝误点 409） */
+  /* 单模型卡片内嵌实时进度条（磁盘拉取 / 内存装卸 / 显存迁移 / 推理进度） */
+  function renderModelProgressBarHtml(id, meta) {
+    const sync = (appState.diskOps && appState.diskOps[id]) || (meta && meta.disk_sync) || null;
+    if (sync && sync.status === "running") {
+      const pct = Math.min(100, Math.max(0, Number(sync.progress_pct || 0)));
+      const spd = Number(sync.speed_mb_s || 0);
+      const eta = fmtEta(sync.eta_sec);
+      const leftText = [
+        `拉取到磁盘 ${pct.toFixed(1)}%`,
+        spd > 0 ? `${spd.toFixed(0)} MB/s` : "",
+        eta ? `剩余 ${eta}` : "",
+      ].filter(Boolean).join(" · ");
+      const copied = Number(sync.copied_gb || 0).toFixed(2);
+      const total = Number(sync.total_gb || 0).toFixed(2);
+      const filesPart = sync.total_files > 0 ? ` · ${sync.done_files}/${sync.total_files}` : "";
+      const rightText = Number(sync.total_gb || 0) > 0
+        ? `${copied}/${total} GB${filesPart}`
+        : (sync.message || "扫描中...");
+      return `
+        <div class="stage-progress-box">
+          <div class="stage-progress-head">
+            <span class="stage-progress-label" title="${esc(sync.current_file || leftText)}">${esc(leftText)}</span>
+            <span class="stage-progress-meta">${esc(rightText)}</span>
+          </div>
+          <div class="stage-progress-track">
+            <div class="stage-progress-fill disk" style="width:${pct}%"></div>
+          </div>
+        </div>
+      `;
+    }
+
+    const op = appState.resourceOp;
+    const opRunning = Boolean(op && op.status === "running");
+    if (opRunning && op.model === id) {
+      const pct = op.progress_pct != null ? Math.min(100, Math.max(0, Number(op.progress_pct))) : null;
+      const sec = Math.floor(Number(op.elapsed_sec || 0));
+      const rightText = pct != null ? `${Math.round(pct)}% · ${sec}s` : `${sec}s`;
+      return `
+        <div class="stage-progress-box">
+          <div class="stage-progress-head">
+            <span class="stage-progress-label">${esc(op.message || "资源调度中...")}</span>
+            <span class="stage-progress-meta">${esc(rightText)}</span>
+          </div>
+          <div class="stage-progress-track">
+            <div class="stage-progress-fill${pct == null ? " indeterminate" : ""}" style="width:${pct != null ? pct : 45}%"></div>
+          </div>
+        </div>
+      `;
+    }
+
+    const h = appState.health || {};
+    if (!opRunning && h.busy && h.active_model === id) {
+      const pct = h.busy_progress_pct != null ? Math.min(100, Math.max(0, Number(h.busy_progress_pct))) : null;
+      const rightText = pct != null ? `${Math.round(pct)}%` : "推理中";
+      return `
+        <div class="stage-progress-box">
+          <div class="stage-progress-head">
+            <span class="stage-progress-label">${esc(h.busy_detail || "GPU 推理执行中...")}</span>
+            <span class="stage-progress-meta">${esc(rightText)}</span>
+          </div>
+          <div class="stage-progress-track">
+            <div class="stage-progress-fill${pct == null ? " indeterminate" : ""}" style="width:${pct != null ? pct : 45}%"></div>
+          </div>
+        </div>
+      `;
+    }
+
+    return "";
+  }
+
+  /* 通用：生成单模型的「本地磁盘 → 系统内存 → GPU 显存」四级门槛手动控制按钮组 */
   function buildModelResourceControlsHtml(id, meta) {
     const inVram = Boolean(meta && (meta.in_vram || meta.resident));
-    const inRam = Boolean(meta && meta.in_ram);
-    const diskReady = Boolean(meta && meta.disk_ready);
+    const inRam = Boolean(meta && meta.in_ram) && !inVram;
+    const driveReady = meta && meta.drive_ready !== undefined
+      ? Boolean(meta.drive_ready)
+      : Boolean(meta && meta.disk_ready);
+    const needsDiskSync = Boolean(meta && meta.needs_disk_sync);
+    const localDiskReady = meta && meta.local_disk_ready !== undefined
+      ? Boolean(meta.local_disk_ready)
+      : Boolean(meta && meta.disk_ready);
+    const cachedGb = Number((meta && meta.local_cached_gb) || 0);
+    const sync = (appState.diskOps && appState.diskOps[id]) || (meta && meta.disk_sync) || null;
+    const isSyncing = Boolean(sync && sync.status === "running");
+
     const op = appState.resourceOp;
     const opRunning = Boolean(op && op.status === "running");
     const opSec = opRunning ? Math.floor(Number(op.elapsed_sec || 0)) : 0;
+    const opPct = opRunning && op.progress_pct != null ? ` ${Math.round(Number(op.progress_pct))}%` : "";
     const h = appState.health || {};
     const gpuBusy = Boolean(h.busy);
     const activeModel = h.active_model || null;
-    const locked = opRunning || gpuBusy;
+    const opLocked = opRunning || gpuBusy;
     const busyTip = opRunning
       ? `后台正在执行：${op.message || "资源调度"}`
       : (gpuBusy && activeModel
@@ -658,52 +792,96 @@
     const isThisRamUnload = opRunning && op.action === "unload_ram" && (op.model === id || op.model === null);
     const isThisTaskBusy = !opRunning && gpuBusy && activeModel === id;
 
-    let vramBtn = "";
-    if (isThisVramLoad) {
-      vramBtn = `<button type="button" class="res-btn busy-op" disabled title="${esc(op.message || "")}">加载显存 ${opSec}s...</button>`;
-    } else if (isThisVramUnload) {
-      vramBtn = `<button type="button" class="res-btn busy-op" disabled title="${esc(op.message || "")}">卸载显存 ${opSec}s...</button>`;
-    } else if (isThisTaskBusy) {
-      vramBtn = `<button type="button" class="res-btn busy-op" disabled title="${esc(busyTip)}">调度执行中...</button>`;
-    } else if (inVram) {
-      vramBtn = `<button type="button" class="res-btn active-vram" data-unload-vram="${id}" ${locked ? "disabled" : ""} title="${esc(busyTip || "从 GPU 显存卸载释放")}">卸载显存</button>`;
-    } else {
-      const cls = diskReady ? "res-btn" : "res-btn unready";
-      const defaultTip = diskReady ? "后台加载到 GPU 显存热待命（自动卸载旧显存模型）" : "当前环境未检测到该模型权重，点击查看缺失详情";
-      vramBtn = `<button type="button" class="${cls}" data-preload-vram="${id}" ${locked ? "disabled" : ""} title="${esc(busyTip || defaultTip)}">加载显存</button>`;
+    // 1. 本地高速磁盘缓存按钮（仅云盘挂载模式展示）
+    let diskBtn = "";
+    if (needsDiskSync) {
+      if (isSyncing) {
+        const pct = Math.round(Number(sync.progress_pct || 0));
+        diskBtn = `<button type="button" class="res-btn disk-syncing" data-cancel-disk-sync="${id}" title="点击取消拉取（已落盘文件保留，下次可续传）">取消拉取 ${pct}%</button>`;
+      } else if (localDiskReady) {
+        const cantClear = inRam || inVram || opLocked;
+        const tip = inRam || inVram
+          ? "请先点击「卸载内存」后再清理本地磁盘缓存"
+          : (busyTip || "已落盘到本地高速 SSD，点击可清理本地缓存腾出磁盘空间（不删云盘原文件）");
+        diskBtn = `<button type="button" class="res-btn disk-ready" data-clear-disk="${id}" ${cantClear ? "disabled" : ""} title="${esc(tip)}">已落盘</button>`;
+      } else if (driveReady) {
+        const label = cachedGb > 0 ? "继续拉取" : "拉取到磁盘";
+        const tip = cachedGb > 0
+          ? `本地已缓存 ${cachedGb.toFixed(2)} GB，点击断点续传拉取剩余权重到本地 SSD`
+          : "从 Google Drive 多并发高速拉取到本地 SSD 磁盘（落盘后方可入驻内存）";
+        diskBtn = `<button type="button" class="res-btn" data-sync-disk="${id}" title="${esc(tip)}">${label}</button>`;
+      } else {
+        diskBtn = `<button type="button" class="res-btn unready" data-sync-disk="${id}" title="未检测到 Google 云盘权重文件，点击查看缺失详情">云盘缺失</button>`;
+      }
     }
 
+    // 2. 系统内存（RAM）按钮：严格依赖 localDiskReady
     let ramBtn = "";
     if (isThisRamLoad) {
-      ramBtn = `<button type="button" class="res-btn busy-op" disabled title="${esc(op.message || "")}">转入内存 ${opSec}s...</button>`;
+      ramBtn = `<button type="button" class="res-btn busy-op" disabled title="${esc(op.message || "")}">入驻内存${esc(opPct)} ${opSec}s</button>`;
     } else if (isThisRamUnload) {
-      ramBtn = `<button type="button" class="res-btn busy-op" disabled title="${esc(op.message || "")}">卸载内存 ${opSec}s...</button>`;
-    } else if (inRam) {
-      ramBtn = `<button type="button" class="res-btn active-ram" data-unload-ram="${id}" ${locked ? "disabled" : ""} title="${esc(busyTip || "从系统内存彻底卸载并归还操作系统")}">卸载内存</button>`;
+      ramBtn = `<button type="button" class="res-btn busy-op" disabled title="${esc(op.message || "")}">卸载内存${esc(opPct)} ${opSec}s</button>`;
+    } else if (inRam || inVram) {
+      const tip = inVram
+        ? "彻底清空该模型占用的显存与内存并归还操作系统（如只想腾显存请点「退回内存」）"
+        : "从系统内存彻底卸载并归还操作系统";
+      ramBtn = `<button type="button" class="res-btn active-ram" data-unload-ram="${id}" ${opLocked ? "disabled" : ""} title="${esc(busyTip || tip)}">卸载内存</button>`;
+    } else if (!localDiskReady || isSyncing) {
+      const tip = isSyncing
+        ? "正在拉取到本地高速磁盘，完成后自动解锁"
+        : (!driveReady
+          ? "云盘权重未就绪，请先确认挂载 Google Drive"
+          : "请先点击「拉取到磁盘」将模型落盘到本地 SSD 后再入驻内存");
+      ramBtn = `<button type="button" class="res-btn" disabled title="${esc(tip)}">入驻内存</button>`;
     } else {
-      const cls = diskReady ? "res-btn" : "res-btn unready";
-      const label = inVram ? "转入内存" : "入驻内存";
-      const defaultTip = diskReady
-        ? (inVram ? "从 GPU 显存撤回至系统内存 RAM 保留，立刻腾空显存" : "后台加载到系统内存 RAM 常驻，0 显存占用")
-        : "当前环境未检测到该模型权重，点击查看缺失详情";
-      ramBtn = `<button type="button" class="${cls}" data-preload-ram="${id}" ${locked ? "disabled" : ""} title="${esc(busyTip || defaultTip)}">${label}</button>`;
+      ramBtn = `<button type="button" class="res-btn" data-preload-ram="${id}" ${opLocked ? "disabled" : ""} title="${esc(busyTip || "从本地高速磁盘读入系统内存 RAM 常驻（0 显存占用，多模型可共存）")}">入驻内存</button>`;
     }
 
-    return `${vramBtn}${ramBtn}`;
+    // 3. GPU 显存（VRAM）按钮：严格要求先入驻内存，绝不允许绕过内存直接加载显存
+    let vramBtn = "";
+    if (isThisVramLoad) {
+      vramBtn = `<button type="button" class="res-btn busy-op" disabled title="${esc(op.message || "")}">加载显存${esc(opPct)} ${opSec}s</button>`;
+    } else if (isThisVramUnload) {
+      vramBtn = `<button type="button" class="res-btn busy-op" disabled title="${esc(op.message || "")}">退回内存${esc(opPct)} ${opSec}s</button>`;
+    } else if (isThisTaskBusy) {
+      vramBtn = `<button type="button" class="res-btn busy-op" disabled title="${esc(busyTip)}">推理中...</button>`;
+    } else if (inVram) {
+      vramBtn = `<button type="button" class="res-btn active-vram" data-unload-vram="${id}" ${opLocked ? "disabled" : ""} title="${esc(busyTip || "从 GPU 显存安全退回至系统内存保留，立刻腾出显存")}">退回内存</button>`;
+    } else if (inRam) {
+      vramBtn = `<button type="button" class="res-btn" data-preload-vram="${id}" ${opLocked ? "disabled" : ""} title="${esc(busyTip || "从系统内存极速迁入 GPU 显存（支持多模型共存，不自动卸载旧显存）")}">加载显存</button>`;
+    } else {
+      const tip = isSyncing
+        ? "正在拉取到本地磁盘，需先落盘再入驻内存，最后加载显存"
+        : (!localDiskReady
+          ? "请先拉取到磁盘，再入驻内存，最后加载显存"
+          : "默认不能直接加载到显存，请先点击「入驻内存」");
+      vramBtn = `<button type="button" class="res-btn" disabled title="${esc(tip)}">加载显存</button>`;
+    }
+
+    return `${diskBtn}${ramBtn}${vramBtn}`;
   }
 
   function bindResourceControlEvents(container) {
+    container.querySelectorAll("[data-sync-disk]").forEach((btn) => {
+      btn.addEventListener("click", () => syncModelToDisk(btn.dataset.syncDisk));
+    });
+    container.querySelectorAll("[data-cancel-disk-sync]").forEach((btn) => {
+      btn.addEventListener("click", () => cancelModelDiskSync(btn.dataset.cancelDiskSync));
+    });
+    container.querySelectorAll("[data-clear-disk]").forEach((btn) => {
+      btn.addEventListener("click", () => clearModelDiskCache(btn.dataset.clearDisk));
+    });
     container.querySelectorAll("[data-preload-vram]").forEach((btn) => {
-      btn.addEventListener("click", () => preloadModel(btn.dataset.preloadVram, btn));
+      btn.addEventListener("click", () => preloadModel(btn.dataset.preloadVram));
     });
     container.querySelectorAll("[data-unload-vram]").forEach((btn) => {
-      btn.addEventListener("click", () => unloadVram(btn.dataset.unloadVram, btn));
+      btn.addEventListener("click", () => unloadVram(btn.dataset.unloadVram));
     });
     container.querySelectorAll("[data-preload-ram]").forEach((btn) => {
-      btn.addEventListener("click", () => preloadRamModel(btn.dataset.preloadRam, btn));
+      btn.addEventListener("click", () => preloadRamModel(btn.dataset.preloadRam));
     });
     container.querySelectorAll("[data-unload-ram]").forEach((btn) => {
-      btn.addEventListener("click", () => unloadRam(btn.dataset.unloadRam, btn));
+      btn.addEventListener("click", () => unloadRam(btn.dataset.unloadRam));
     });
   }
 
@@ -747,9 +925,17 @@
 
     const op = h.resource_op;
     const opRunning = Boolean(op && op.status === "running");
-    $("ovResident").textContent = h.resident_model && MODELS[h.resident_model]
-      ? MODELS[h.resident_model].shortName
-      : "显存空闲";
+    const vramList = Array.isArray(h.vram_models) && h.vram_models.length
+      ? h.vram_models
+      : (h.resident_model ? [h.resident_model] : []);
+    const vramNames = vramList.map((mid) => (MODELS[mid] ? MODELS[mid].railName : mid)).join("、");
+    if (vramList.length === 0) {
+      $("ovResident").textContent = "显存空闲";
+    } else if (vramList.length === 1) {
+      $("ovResident").textContent = MODELS[vramList[0]] ? MODELS[vramList[0]].shortName : vramList[0];
+    } else {
+      $("ovResident").textContent = `${vramList.length} 个模型共存`;
+    }
 
     const diskFree = Number(h.disk_free_gb || 0);
     const diskTotal = Number(h.disk_total_gb || 0);
@@ -760,16 +946,17 @@
     }
     if (subSvc.asr_daemon === "running") activeSub.push("ASR 守护在线");
     const envMeta = [
+      vramList.length > 1 ? `显存：${vramNames}` : "",
       `响应 ${latency}ms`,
-      diskTotal > 0 ? `磁盘余 ${diskFree.toFixed(0)}G` : "",
+      diskTotal > 0 ? `本地盘余 ${diskFree.toFixed(0)}G` : "",
       activeSub.length ? activeSub.join(" / ") : "",
     ].filter(Boolean).join(" · ");
 
     const actName = h.active_model && MODELS[h.active_model] ? MODELS[h.active_model].shortName : (h.active_model || "");
     $("ovBusy").textContent = opRunning
-      ? `后台执行中：${op.message || ""} (${Math.floor(Number(op.elapsed_sec || 0))}s)`
+      ? `后台执行：${op.message || ""}${op.progress_pct != null ? ` ${Math.round(Number(op.progress_pct))}%` : ""} (${Math.floor(Number(op.elapsed_sec || 0))}s)`
       : h.busy
-      ? `执行中：${actName}${h.busy_detail ? ` · ${h.busy_detail}` : ""}`
+      ? `执行中：${actName}${h.busy_detail ? ` · ${h.busy_detail}` : ""}${h.busy_progress_pct != null ? ` (${Math.round(Number(h.busy_progress_pct))}%)` : ""}`
       : envMeta;
     $("ovQueue").textContent = String((h.queue_length || 0) + (h.running_tasks || 0));
     $("ovRunning").textContent = `排队 ${h.queue_length || 0} · 运行 ${h.running_tasks || 0}`;
@@ -783,6 +970,11 @@
       const meta = appState.modelsMeta[id] || {};
       const inVram = Boolean(meta.in_vram || meta.resident);
       const inRam = Boolean(meta.in_ram) && !inVram;
+      const driveReady = meta.drive_ready !== undefined ? Boolean(meta.drive_ready) : Boolean(meta.disk_ready);
+      const needsDiskSync = Boolean(meta.needs_disk_sync);
+      const localDiskReady = meta.local_disk_ready !== undefined ? Boolean(meta.local_disk_ready) : Boolean(meta.disk_ready);
+      const sync = (appState.diskOps && appState.diskOps[id]) || meta.disk_sync || null;
+      const isSyncing = Boolean(sync && sync.status === "running");
       const devDetail = meta.device_detail || "";
       const badges = [];
       if (inVram) {
@@ -790,18 +982,34 @@
         badges.push(`<span class="badge ok" title="${esc(vb.tip)}">${esc(vb.label)}</span>`);
       } else if (inRam) {
         badges.push(`<span class="badge accent" title="真实物理位置: ${esc(devDetail || "cpu:ram")}">内存常驻</span>`);
+      } else if (isSyncing) {
+        badges.push(`<span class="badge warn">拉取磁盘 ${Math.round(Number(sync.progress_pct || 0))}%</span>`);
       } else {
-        badges.push(meta.disk_ready ? `<span class="badge accent">${esc(spec.tag)}</span>` : `<span class="badge">${esc(spec.tag)}</span>`);
+        badges.push(localDiskReady ? `<span class="badge accent">${esc(spec.tag)}</span>` : `<span class="badge">${esc(spec.tag)}</span>`);
       }
 
       const vramHint = meta.vram_hint_gb ? `显存 ~${meta.vram_hint_gb}G` : "";
       const ramHint = meta.ram_hint_gb ? `内存 ~${meta.ram_hint_gb}G` : "";
       const hintLine = [vramHint, ramHint].filter(Boolean).join(" · ");
-      const statusHtml = (inVram || inRam) && devDetail && devDetail !== "unloaded"
-        ? `<span class="model-meta-status ready" title="真实物理位置: ${esc(devDetail)}"><span>权重已就绪</span><span class="model-meta-dev">· ${esc(devDetail)}</span></span>`
-        : (meta.disk_ready
-          ? `<span class="model-meta-status ready">权重已就绪</span>`
-          : `<span class="model-meta-status unready">待挂载权重</span>`);
+      const sizeSuffix = Number(meta.total_size_gb || 0) > 0 ? ` (${Number(meta.total_size_gb).toFixed(1)}G)` : "";
+
+      let statusHtml = "";
+      if (!driveReady) {
+        statusHtml = `<span class="model-meta-status unready">云盘待挂载</span>`;
+      } else if (isSyncing) {
+        statusHtml = `<span class="model-meta-status syncing">拉取磁盘 ${Math.round(Number(sync.progress_pct || 0))}%</span>`;
+      } else if (needsDiskSync && !localDiskReady) {
+        const cachedPart = Number(meta.local_cached_gb || 0) > 0
+          ? `已缓存 ${Number(meta.local_cached_gb).toFixed(1)}/${Number(meta.total_size_gb || 0).toFixed(1)}G`
+          : `云盘就绪${sizeSuffix} · 未拉磁盘`;
+        statusHtml = `<span class="model-meta-status pending-disk" title="权重位于慢速云盘，请先拉取到本地高速 SSD">${esc(cachedPart)}</span>`;
+      } else if ((inVram || inRam) && devDetail && devDetail !== "unloaded") {
+        statusHtml = `<span class="model-meta-status ready" title="真实物理位置: ${esc(devDetail)}"><span>磁盘就绪</span><span class="model-meta-dev">· ${esc(devDetail)}</span></span>`;
+      } else {
+        statusHtml = `<span class="model-meta-status ready">磁盘就绪${esc(sizeSuffix)}</span>`;
+      }
+
+      const progressBarHtml = renderModelProgressBarHtml(id, meta);
 
       return `
         <div class="model-card">
@@ -825,6 +1033,7 @@
               <span class="model-meta-spec">${esc(hintLine)}</span>
               ${statusHtml}
             </div>
+            ${progressBarHtml}
             <div class="model-card-actions">
               <div class="res-ctrl-group">${buildModelResourceControlsHtml(id, meta)}</div>
               <button type="button" class="btn sm tonal" data-open-model="${id}">打开</button>
@@ -840,15 +1049,79 @@
     bindResourceControlEvents(grid);
   }
 
-  function warnIfModelUnready(modelId) {
+  function warnIfDriveUnready(modelId) {
     const meta = appState.modelsMeta[modelId];
-    if (meta && meta.disk_ready) return false;
+    const driveReady = meta && (meta.drive_ready !== undefined ? meta.drive_ready : meta.disk_ready);
+    if (driveReady) return false;
     const name = MODELS[modelId] ? MODELS[modelId].shortName : modelId;
     const missing = meta && Array.isArray(meta.missing_files) && meta.missing_files.length
       ? `（缺少：${meta.missing_files[0]}）`
       : "（当前为本地预览环境或未挂载 Google 云盘）";
-    toast(`${name} 权重未就绪${missing}`, "err");
+    toast(`${name} 云盘权重未就绪${missing}`, "err");
     return true;
+  }
+
+  async function syncModelToDisk(modelId) {
+    if (warnIfDriveUnready(modelId)) return;
+    const name = MODELS[modelId] ? MODELS[modelId].shortName : modelId;
+    try {
+      const resp = await fetch(`${appState.origin}/api/v1/system/disk/sync`, {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ model: modelId }),
+      });
+      if (!resp.ok) throw new Error(await parseErrorResponse(resp));
+      const data = await resp.json();
+      if (data.sync) {
+        appState.diskOps[modelId] = data.sync;
+        appState.lastNotifiedDiskSync[modelId] = "running";
+      }
+      ensureResourceOpPolling();
+      toast(`已开始将 ${name} 多并发拉取到本地高速 SSD 磁盘`);
+      await refreshAllStatus(false, false);
+    } catch (err) {
+      toast(err.message, "err");
+      await refreshAllStatus(false, false);
+    }
+  }
+
+  async function cancelModelDiskSync(modelId) {
+    const name = MODELS[modelId] ? MODELS[modelId].shortName : modelId;
+    try {
+      const resp = await fetch(`${appState.origin}/api/v1/system/disk/cancel`, {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ model: modelId }),
+      });
+      if (!resp.ok) throw new Error(await parseErrorResponse(resp));
+      toast(`正在取消 ${name} 的本地磁盘拉取...`);
+      await refreshAllStatus(false, false);
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  }
+
+  async function clearModelDiskCache(modelId) {
+    const name = MODELS[modelId] ? MODELS[modelId].shortName : modelId;
+    const meta = appState.modelsMeta[modelId];
+    if (meta && (meta.in_ram || meta.in_vram || meta.resident)) {
+      toast(`${name} 当前仍在内存或显存中，请先点击「卸载内存」后再清理本地磁盘缓存`, "err");
+      return;
+    }
+    try {
+      const resp = await fetch(`${appState.origin}/api/v1/system/disk/clear`, {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ model: modelId }),
+      });
+      if (!resp.ok) throw new Error(await parseErrorResponse(resp));
+      const data = await resp.json();
+      const freed = Number(data.freed_gb || 0);
+      toast(`已清理 ${name} 本地 SSD 缓存${freed > 0 ? `（释放 ${freed.toFixed(2)} GB）` : ""}，云盘原文件未动`, "ok");
+      await refreshAllStatus(false, true);
+    } catch (err) {
+      toast(err.message, "err");
+    }
   }
 
   async function triggerAsyncResourceOp(endpoint, body, startTip) {
@@ -875,33 +1148,54 @@
 
   async function unloadVram(modelId = null) {
     const tip = modelId && MODELS[modelId]
-      ? `正在卸载 ${MODELS[modelId].shortName} 显存...`
-      : "正在清空全部 GPU 显存...";
-    await triggerAsyncResourceOp("/api/v1/system/vram/unload", modelId ? { model: modelId } : {}, tip);
+      ? `正在将 ${MODELS[modelId].shortName} 从显存退回系统内存保留...`
+      : "正在将全部显存模型退回系统内存保留...";
+    await triggerAsyncResourceOp(
+      "/api/v1/system/vram/unload",
+      modelId ? { model: modelId, keep_in_ram: true } : { keep_in_ram: true },
+      tip,
+    );
   }
 
   async function preloadModel(modelId) {
-    if (warnIfModelUnready(modelId)) return;
+    const meta = appState.modelsMeta[modelId];
+    const name = MODELS[modelId] ? MODELS[modelId].shortName : modelId;
+    if (!meta || !meta.in_ram) {
+      const localOk = meta && (meta.local_disk_ready !== undefined ? meta.local_disk_ready : meta.disk_ready);
+      toast(
+        localOk
+          ? `${name} 尚未入驻内存，默认不能直接加载到显存，请先点击「入驻内存」`
+          : `${name} 尚未拉取到本地磁盘，请先「拉取到磁盘」再「入驻内存」`,
+        "err",
+      );
+      return;
+    }
     await triggerAsyncResourceOp(
       "/api/v1/system/vram/preload",
       { model: modelId },
-      `已在后台开始加载 ${MODELS[modelId].shortName} 至 GPU 显存（从云盘读大权重需 20~90 秒，请看按钮秒表）`,
+      `正在将 ${name} 从系统内存迁入 GPU 显存（支持多模型共存，请看进度条）`,
     );
   }
 
   async function preloadRamModel(modelId) {
-    if (warnIfModelUnready(modelId)) return;
+    const meta = appState.modelsMeta[modelId];
+    const name = MODELS[modelId] ? MODELS[modelId].shortName : modelId;
+    const localOk = meta && (meta.local_disk_ready !== undefined ? meta.local_disk_ready : meta.disk_ready);
+    if (!localOk) {
+      toast(`${name} 尚未拉取到本地高速磁盘，请先点击「拉取到磁盘」`, "err");
+      return;
+    }
     await triggerAsyncResourceOp(
       "/api/v1/system/ram/preload",
       { model: modelId },
-      `已在后台开始将 ${MODELS[modelId].shortName} 入驻系统内存（不占 GPU 显存）`,
+      `正在将 ${name} 从本地高速磁盘读入系统内存（0 显存占用）`,
     );
   }
 
   async function unloadRam(modelId = null) {
     const tip = modelId && MODELS[modelId]
-      ? `正在彻底卸载 ${MODELS[modelId].shortName} 系统内存...`
-      : "正在清空全部系统内存缓存并归还操作系统...";
+      ? `正在彻底卸载 ${MODELS[modelId].shortName} 系统内存并归还操作系统...`
+      : "正在清空全部系统内存与显存并归还操作系统...";
     await triggerAsyncResourceOp("/api/v1/system/ram/unload", modelId ? { model: modelId } : {}, tip);
   }
 
@@ -1783,6 +2077,11 @@
       } else {
         const inVram = Boolean(meta.in_vram || meta.resident);
         const inRam = Boolean(meta.in_ram) && !inVram;
+        const driveReady = meta.drive_ready !== undefined ? Boolean(meta.drive_ready) : Boolean(meta.disk_ready);
+        const needsDiskSync = Boolean(meta.needs_disk_sync);
+        const localDiskReady = meta.local_disk_ready !== undefined ? Boolean(meta.local_disk_ready) : Boolean(meta.disk_ready);
+        const sync = (appState.diskOps && appState.diskOps[modelId]) || meta.disk_sync || null;
+        const isSyncing = Boolean(sync && sync.status === "running");
         const devDetail = meta.device_detail || "";
         const list = [];
         if (inVram) {
@@ -1790,8 +2089,16 @@
           list.push(`<span class="badge ok" title="${esc(vb.tip)}">${esc(vb.label)}${devDetail && devDetail !== "unloaded" ? ` · ${esc(devDetail)}` : ""}</span>`);
         } else if (inRam) {
           list.push(`<span class="badge accent" title="真实物理位置: ${esc(devDetail || "cpu:ram")}">内存常驻${devDetail && devDetail !== "unloaded" ? ` · ${esc(devDetail)}` : ""}</span>`);
+        } else if (isSyncing) {
+          const pct = Math.round(Number(sync.progress_pct || 0));
+          const spd = Number(sync.speed_mb_s || 0) > 0 ? ` · ${Number(sync.speed_mb_s).toFixed(0)} MB/s` : "";
+          list.push(`<span class="badge warn">拉取磁盘 ${pct}%${esc(spd)}</span>`);
+        } else if (!driveReady) {
+          list.push(`<span class="badge">云盘待挂载</span>`);
+        } else if (needsDiskSync && !localDiskReady) {
+          list.push(`<span class="badge warn">未拉取到本地磁盘</span>`);
         } else {
-          list.push(meta.disk_ready ? `<span class="badge accent">磁盘就绪</span>` : `<span class="badge">待挂载权重</span>`);
+          list.push(`<span class="badge accent">本地磁盘就绪</span>`);
         }
         badgesEl.innerHTML = list.join("");
       }
@@ -2435,15 +2742,27 @@
     const realFiles = files.filter((f) => !f.placeholder && f.file);
     const useMultipart = realFiles.length > 0;
 
-    // 若后台正在预加载或推理另一个模型，及时告知将自动排队切换，避免用户误以为无反应
+    // 方案 A（纯手动守门）：推理前强制检查模型已手动加载到 GPU 显存，绝不做隐式加载或自动卸载
+    const meta = appState.modelsMeta[modelId];
+    if (meta && !meta.in_vram && !meta.resident) {
+      const localOk = meta.local_disk_ready !== undefined ? meta.local_disk_ready : meta.disk_ready;
+      if (meta.in_ram) {
+        toast(`${spec.shortName} 当前在系统内存中，请先点击右上角「加载显存」后再执行`, "err");
+      } else if (!localOk) {
+        toast(`${spec.shortName} 尚未拉取到本地磁盘，请先依次操作：① 拉取到磁盘 → ② 入驻内存 → ③ 加载显存`, "err");
+      } else {
+        toast(`${spec.shortName} 尚未入驻内存与显存，请先点击「入驻内存」，再点击「加载显存」`, "err");
+      }
+      return;
+    }
+
     const curOp = appState.resourceOp;
     const curHealth = appState.health || {};
-    if (curOp && curOp.status === "running" && curOp.model && curOp.model !== modelId) {
-      const busyName = MODELS[curOp.model] ? MODELS[curOp.model].shortName : curOp.model;
-      toast(`提示：后台正在处理 ${busyName}，本任务已入队并将等待其完成后自动切换执行`);
-    } else if (curHealth.busy && curHealth.active_model && curHealth.active_model !== modelId) {
+    if (curOp && curOp.status === "running") {
+      toast(`提示：后台正在执行资源调度，本任务已入队排队等待（可在队列或下方随时停止）`);
+    } else if (curHealth.busy && curHealth.active_model) {
       const busyName = MODELS[curHealth.active_model] ? MODELS[curHealth.active_model].shortName : curHealth.active_model;
-      toast(`提示：当前 GPU 正在执行 ${busyName}，本任务将自动排队等待`);
+      toast(`提示：当前 GPU 正在执行 ${busyName}，本任务已入队等待（随时可点击停止）`);
     }
 
     setOutputTab("result");
@@ -2522,37 +2841,86 @@
     }
   }
 
-  function computeLiveStageText(modelId, runObj, task) {
+  function computeLiveStageInfo(modelId, runObj, task) {
     const h = appState.health || {};
     const op = appState.resourceOp;
-    if (h.busy && h.active_model === modelId && h.busy_detail) {
-      return h.busy_detail;
+    if (h.busy && h.active_model === modelId) {
+      return {
+        text: h.busy_detail || "GPU 推理执行中...",
+        pct: h.busy_progress_pct != null ? Number(h.busy_progress_pct) : null,
+      };
     }
     if (op && op.status === "running" && op.message) {
-      return op.model === modelId
-        ? `等待模型加载完成：${op.message}`
-        : `排队等待前序操作释放 GPU：${op.message}`;
+      return {
+        text: `排队等待资源调度完成：${op.message}`,
+        pct: op.progress_pct != null ? Number(op.progress_pct) : null,
+      };
     }
     if (h.busy && h.active_model && h.active_model !== modelId) {
       const otherName = MODELS[h.active_model] ? MODELS[h.active_model].shortName : h.active_model;
-      return `排队等待 ${otherName} 释放 GPU${h.busy_detail ? `（${h.busy_detail}）` : ""}`;
+      return {
+        text: `排队等待 ${otherName} 执行完成${h.busy_detail ? `（${h.busy_detail}）` : ""}`,
+        pct: null,
+      };
     }
     if (task && Array.isArray(task.timeline) && task.timeline.length) {
       const last = task.timeline[task.timeline.length - 1];
-      return `[${last.stage}] ${last.message}`;
+      return {
+        text: `[${last.stage}] ${last.message}`,
+        pct: null,
+      };
     }
-    return runObj.stageText || "正在云端 GPU 调度中，首次冷启动将自动缓存至本地 SSD 加速...";
+    return {
+      text: runObj.stageText || "正在云端 GPU 队列中调度执行...",
+      pct: null,
+    };
+  }
+
+  function renderLiveRunProgressHtml(stageText, pct) {
+    const hasPct = pct !== null && pct !== undefined && Number.isFinite(Number(pct));
+    const clamped = hasPct ? Math.min(100, Math.max(0, Number(pct))) : 45;
+    return `
+      <div class="stage-progress-box" style="width:100%;max-width:440px">
+        <div class="stage-progress-head">
+          <span class="stage-progress-label" data-live-stage>${esc(stageText)}</span>
+          <span class="stage-progress-meta" data-live-pct>${hasPct ? `${Math.round(clamped)}%` : "执行中"}</span>
+        </div>
+        <div class="stage-progress-track">
+          <div class="stage-progress-fill${hasPct ? "" : " indeterminate"}" data-live-fill style="width:${clamped}%"></div>
+        </div>
+      </div>
+    `;
+  }
+
+  function applyLiveStageToDom(root, info) {
+    if (!root) return;
+    const stageEl = root.querySelector("[data-live-stage]");
+    if (stageEl) stageEl.textContent = info.text;
+    const pctEl = root.querySelector("[data-live-pct]");
+    const fillEl = root.querySelector("[data-live-fill]");
+    if (info.pct !== null && info.pct !== undefined && Number.isFinite(Number(info.pct))) {
+      const clamped = Math.min(100, Math.max(0, Number(info.pct)));
+      if (pctEl) pctEl.textContent = `${Math.round(clamped)}%`;
+      if (fillEl) {
+        fillEl.classList.remove("indeterminate");
+        fillEl.style.width = `${clamped}%`;
+      }
+    } else {
+      if (pctEl) pctEl.textContent = "执行中";
+      if (fillEl) {
+        fillEl.classList.add("indeterminate");
+        fillEl.style.width = "45%";
+      }
+    }
   }
 
   function syncActiveRunStageText(modelId) {
     const runObj = appState.runs[modelId];
     if (!runObj || !["submitting", "queued", "running"].includes(runObj.status)) return;
-    const text = computeLiveStageText(modelId, runObj, null);
-    runObj.stageText = text;
-    const root = $("wsResultRoot");
-    if (!root) return;
-    const stageEl = root.querySelector("[data-live-stage]");
-    if (stageEl) stageEl.textContent = text;
+    const info = computeLiveStageInfo(modelId, runObj, null);
+    runObj.stageText = info.text;
+    runObj.progressPct = info.pct;
+    applyLiveStageToDom($("wsResultRoot"), info);
   }
 
   function startTaskPolling(modelId, taskId) {
@@ -2564,7 +2932,9 @@
         if (!r.ok) return;
         const task = await r.json();
         runObj.status = task.status;
-        runObj.stageText = computeLiveStageText(modelId, runObj, task);
+        const info = computeLiveStageInfo(modelId, runObj, task);
+        runObj.stageText = info.text;
+        runObj.progressPct = info.pct;
 
         if (task.status === "succeeded") {
           clearRunTimers(modelId);
@@ -2573,6 +2943,12 @@
           if (appState.route === modelId) renderResultPanel(modelId);
           refreshAllStatus();
           toast(`${MODELS[modelId].shortName} 执行完成`, "ok");
+        } else if (task.status === "cancelled") {
+          clearRunTimers(modelId);
+          syncRunButtonState(modelId);
+          if (appState.route === modelId) renderResultPanel(modelId);
+          refreshAllStatus();
+          toast(`${MODELS[modelId].shortName} 任务已停止`);
         } else if (task.status === "failed") {
           clearRunTimers(modelId);
           runObj.error = task.error
@@ -2585,8 +2961,7 @@
           const stMeta = statusMeta(task.status);
           const stBadge = $("wsResultRoot").querySelector("[data-live-status]");
           if (stBadge) stBadge.textContent = stMeta.label;
-          const stageEl = $("wsResultRoot").querySelector("[data-live-stage]");
-          if (stageEl) stageEl.textContent = runObj.stageText;
+          applyLiveStageToDom($("wsResultRoot"), info);
         }
       } catch {}
     }, 2000);
@@ -2611,18 +2986,37 @@
 
       if (run.status === "submitting" || run.status === "queued" || run.status === "running") {
         const stLabel = run.status === "submitting" ? "提交中" : statusMeta(run.status).label;
-        const stageText = computeLiveStageText(modelId, run, null);
+        const info = computeLiveStageInfo(modelId, run, null);
         metaHead.innerHTML = `<span class="field-label">译文</span><span class="badge warn" data-live-status>${esc(stLabel)}</span>`;
         body.innerHTML = `
           <div class="translate-output-empty">
-            <div class="gemini-loader-bar"></div>
             <div class="timer-mono">${fmtDuration((Date.now() - run.startedAt) / 1000)}</div>
-            <div class="empty-desc" data-live-stage>${esc(stageText)}</div>
-            ${run.taskId ? `<button type="button" class="btn sm tonal" id="btnOpenLiveTaskDetail">查看过程详情 (${esc(run.taskId)})</button>` : ""}
+            ${renderLiveRunProgressHtml(info.text, info.pct)}
+            <div class="row-inline">
+              ${run.taskId ? `<button type="button" class="btn sm danger-soft" id="btnCancelLiveTask">停止任务</button>` : ""}
+              ${run.taskId ? `<button type="button" class="btn sm tonal" id="btnOpenLiveTaskDetail">查看过程详情 (${esc(run.taskId)})</button>` : ""}
+            </div>
           </div>
         `;
         if ($("btnOpenLiveTaskDetail") && run.taskId) {
           $("btnOpenLiveTaskDetail").addEventListener("click", () => openTaskDetailModal(run.taskId));
+        }
+        if ($("btnCancelLiveTask") && run.taskId) {
+          $("btnCancelLiveTask").addEventListener("click", () => cancelTask(run.taskId));
+        }
+        return;
+      }
+
+      if (run.status === "cancelled") {
+        metaHead.innerHTML = `<span class="field-label">译文</span><span class="badge cancelled">已取消</span>`;
+        body.innerHTML = `
+          <div class="translate-output-empty">
+            <div style="font-size:14px;color:var(--text-secondary)">本次翻译任务已手动停止</div>
+            ${run.taskId ? `<button type="button" class="btn sm tonal" id="btnOpenCancelledTaskDetail">查看任务记录 (${esc(run.taskId)})</button>` : ""}
+          </div>
+        `;
+        if ($("btnOpenCancelledTaskDetail") && run.taskId) {
+          $("btnOpenCancelledTaskDetail").addEventListener("click", () => openTaskDetailModal(run.taskId));
         }
         return;
       }
@@ -2701,23 +3095,42 @@
 
     if (run.status === "submitting" || run.status === "queued" || run.status === "running") {
       const stLabel = run.status === "submitting" ? "提交中" : statusMeta(run.status).label;
-      const stageText = computeLiveStageText(modelId, run, null);
+      const info = computeLiveStageInfo(modelId, run, null);
       root.innerHTML = `
         <div class="empty-stage" style="min-height:240px">
           <div class="empty-logo-ring">
             <img class="vendor-logo xl" src="${esc(spec.logo)}" alt="" />
           </div>
-          <div class="gemini-loader-bar"></div>
           <div class="timer-mono">${fmtDuration((Date.now() - run.startedAt) / 1000)}</div>
+          ${renderLiveRunProgressHtml(info.text, info.pct)}
           <div class="row-inline">
             <span class="badge warn" data-live-status>${esc(stLabel)}</span>
+            ${run.taskId ? `<button type="button" class="btn sm danger-soft" id="btnCancelLiveTask">停止任务</button>` : ""}
             ${run.taskId ? `<button type="button" class="btn sm tonal" id="btnOpenLiveTaskDetail">查看过程详情 (${esc(run.taskId)})</button>` : ""}
           </div>
-          <div class="empty-desc" data-live-stage>${esc(stageText)}</div>
         </div>
       `;
       if ($("btnOpenLiveTaskDetail") && run.taskId) {
         $("btnOpenLiveTaskDetail").addEventListener("click", () => openTaskDetailModal(run.taskId));
+      }
+      if ($("btnCancelLiveTask") && run.taskId) {
+        $("btnCancelLiveTask").addEventListener("click", () => cancelTask(run.taskId));
+      }
+      return;
+    }
+
+    if (run.status === "cancelled") {
+      root.innerHTML = `
+        <div class="result-surface">
+          <div class="result-bar">
+            <span class="badge cancelled">任务已取消</span>
+            ${run.taskId ? `<button type="button" class="btn sm tonal" id="btnOpenCancelledTaskDetail">查看任务记录 (${esc(run.taskId)})</button>` : ""}
+          </div>
+          <div class="empty-desc" style="padding:12px 4px">该任务已由你手动停止，模型显存与内存保持不变，可随时重新发起。</div>
+        </div>
+      `;
+      if ($("btnOpenCancelledTaskDetail") && run.taskId) {
+        $("btnOpenCancelledTaskDetail").addEventListener("click", () => openTaskDetailModal(run.taskId));
       }
       return;
     }
@@ -2926,6 +3339,37 @@
     }
   }
 
+  async function cancelTask(taskId) {
+    if (!taskId) return;
+    try {
+      const r = await fetch(`${appState.origin}/api/v1/tasks/${encodeURIComponent(taskId)}/cancel`, {
+        method: "POST",
+        headers: authHeaders(),
+      });
+      if (!r.ok) throw new Error(await parseErrorResponse(r));
+      const updated = await r.json();
+      const idx = appState.tasksList.findIndex((x) => x.task_id === taskId);
+      if (idx >= 0) appState.tasksList[idx] = updated;
+      if (appState.modalTaskId === taskId) {
+        appState.modalTaskData = updated;
+        renderTaskDetailModal(updated);
+      }
+      Object.entries(appState.runs).forEach(([mid, runObj]) => {
+        if (runObj && runObj.taskId === taskId && updated.status === "cancelled") {
+          clearRunTimers(mid);
+          runObj.status = "cancelled";
+          syncRunButtonState(mid);
+          if (appState.route === mid) renderResultPanel(mid);
+        }
+      });
+      toast(updated.status === "cancelled" ? "任务已停止" : "已发送停止信号，正在安全中断当前步骤...", "ok");
+      if (appState.route === "tasks") refreshTasks();
+      refreshAllStatus(false, false);
+    } catch (err) {
+      toast(`停止任务失败：${err.message}`, "err");
+    }
+  }
+
   function renderTasksTable() {
     const tbody = $("tasksTableBody");
     if (!appState.tasksList.length) {
@@ -2943,7 +3387,8 @@
         ? `<div class="row-inline"><img class="vendor-logo" style="width:18px;height:18px" src="${esc(spec.logo)}" alt="" /><span>${esc(spec.shortName)}</span>${modeTag}</div>`
         : `<div class="row-inline"><span>${esc(t.model)}</span>${modeTag}</div>`;
       const summary = Object.entries(t.params_summary || {}).slice(0, 3).map(([k, v]) => `${k}=${v}`).join(" · ");
-      const canDel = t.status === "succeeded" || t.status === "failed";
+      const canCancel = t.status === "queued" || t.status === "running";
+      const canDel = t.status === "succeeded" || t.status === "failed" || t.status === "cancelled";
       return `
         <tr>
           <td><button type="button" class="task-id-link" data-open-detail="${esc(t.task_id)}" title="点击查看任务详情">${esc(t.task_id)}</button></td>
@@ -2955,6 +3400,7 @@
           <td>
             <div class="row-inline">
               <button type="button" class="btn sm tonal" data-open-detail="${esc(t.task_id)}">详情</button>
+              ${canCancel ? `<button type="button" class="btn sm danger-soft" data-cancel-task="${esc(t.task_id)}">停止</button>` : ""}
               ${canDel ? `<button type="button" class="btn sm danger-ghost" data-del-task="${esc(t.task_id)}">删除</button>` : ""}
             </div>
           </td>
@@ -2964,6 +3410,10 @@
 
     tbody.querySelectorAll("[data-open-detail]").forEach((btn) => {
       btn.addEventListener("click", () => openTaskDetailModal(btn.dataset.openDetail));
+    });
+
+    tbody.querySelectorAll("[data-cancel-task]").forEach((btn) => {
+      btn.addEventListener("click", () => cancelTask(btn.dataset.cancelTask));
     });
 
     tbody.querySelectorAll("[data-del-task]").forEach((btn) => {
@@ -3081,9 +3531,15 @@
   function buildTaskMediaPreviewHtml(task) {
     const st = task.status;
     if (st === "queued" || st === "running") {
-      const runningText = st === "queued"
-        ? "任务正在单卡推理队列中等待调度，获得执行权后将自动推进并实时更新下方时间线。"
-        : "模型正在云端 GPU 推理执行中，完成后将自动在此直接呈现生成视频/图像与全部输出记录。";
+      const h = appState.health || {};
+      const liveDetail = st === "running" && h.busy && h.active_model === task.model && h.busy_detail
+        ? h.busy_detail
+        : (st === "queued"
+          ? "任务正在排队等待前序 GPU 任务完成，随时可点击下方按钮立即取消。"
+          : "模型正在云端 GPU 推理执行中，完成后将自动在此直接呈现产物。");
+      const livePct = st === "running" && h.busy && h.active_model === task.model && h.busy_progress_pct != null
+        ? Number(h.busy_progress_pct)
+        : null;
       return `
         <div class="modal-section">
           <div class="modal-section-head">
@@ -3091,9 +3547,23 @@
             <span class="badge warn">${st === "queued" ? "排队等待" : "GPU 推理中"}</span>
           </div>
           <div class="modal-running-box">
-            <div class="gemini-loader-bar"></div>
             <div class="timer-mono">${task.elapsed_sec != null ? `${task.elapsed_sec}s` : "--"}</div>
-            <div style="font-size:13px;color:var(--text-muted);max-width:520px">${runningText}</div>
+            ${renderLiveRunProgressHtml(liveDetail, livePct)}
+            <button type="button" class="btn sm danger-soft" data-modal-cancel-task="${esc(task.task_id)}">停止该任务</button>
+          </div>
+        </div>
+      `;
+    }
+
+    if (st === "cancelled") {
+      return `
+        <div class="modal-section">
+          <div class="modal-section-head">
+            <span class="modal-section-title">任务执行状态</span>
+            <span class="badge cancelled">已手动停止</span>
+          </div>
+          <div class="modal-running-box" style="padding:18px 20px">
+            <div style="font-size:13.5px;color:var(--text-secondary)">该任务已由用户手动取消，完整排队与中断过程记录见下方时间线。</div>
           </div>
         </div>
       `;
@@ -3413,6 +3883,9 @@
     if ($("btnCopyModalTaskId")) {
       $("btnCopyModalTaskId").addEventListener("click", () => copyText(task.task_id));
     }
+    bodyEl.querySelectorAll("[data-modal-cancel-task]").forEach((btn) => {
+      btn.addEventListener("click", () => cancelTask(btn.dataset.modalCancelTask));
+    });
     bodyEl.querySelectorAll("[data-modal-pipe-h3]").forEach((btn) => {
       btn.addEventListener("click", () => {
         appState.forms.minimax_h3.first_frame = {
@@ -3446,6 +3919,7 @@
 
     // 底部操作栏
     const pollUrl = task.poll_url || `${appState.origin}/api/v1/tasks/${task.task_id}`;
+    const canCancel = task.status === "queued" || task.status === "running";
     const canOpenWs = Boolean(MODELS[task.model] && (task.status === "succeeded" || task.status === "failed"));
     $("taskModalFoot").innerHTML = `
       <div class="row-inline" style="min-width:0">
@@ -3453,12 +3927,16 @@
         <button type="button" class="btn sm ghost" id="btnCopyModalPollUrl">复制查询链接</button>
       </div>
       <div class="row-inline">
+        ${canCancel ? `<button type="button" class="btn sm danger-soft" id="btnModalCancelTask">停止任务</button>` : ""}
         ${canOpenWs ? `<button type="button" class="btn sm tonal" id="btnModalOpenWorkspace">载入工作台</button>` : ""}
         <button type="button" class="btn sm primary" id="btnModalFootClose">关闭</button>
       </div>
     `;
     if ($("btnCopyModalPollUrl")) {
       $("btnCopyModalPollUrl").addEventListener("click", () => copyText(pollUrl));
+    }
+    if ($("btnModalCancelTask")) {
+      $("btnModalCancelTask").addEventListener("click", () => cancelTask(task.task_id));
     }
     if ($("btnModalFootClose")) {
       $("btnModalFootClose").addEventListener("click", closeTaskDetailModal);

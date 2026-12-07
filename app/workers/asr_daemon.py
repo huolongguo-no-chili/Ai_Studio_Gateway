@@ -180,9 +180,7 @@ class DaemonState:
         target_device: Optional[str] = None,
     ) -> Any:
         desired_dev = target_device or ("cuda:0" if torch.cuda.is_available() else "cpu")
-        # 仅加载进 GPU 显存时才清掉在 GPU 上的独立 Aligner（保留已在 CPU RAM 中的 Aligner）
-        if desired_dev.startswith("cuda") and self.aligner_device != "cpu":
-            self.unload_aligner()
+        # 多模型共存：绝不自动卸载同守护进程中的 Aligner 模型
 
         desired = {
             "asr_dir": asr_dir,
@@ -236,8 +234,7 @@ class DaemonState:
         self, aligner_dir: str, target_device: Optional[str] = None
     ) -> Any:
         desired_dev = target_device or ("cuda:0" if torch.cuda.is_available() else "cpu")
-        if desired_dev.startswith("cuda") and self.asr_device != "cpu":
-            self.unload_asr()
+        # 多模型共存：绝不自动卸载同守护进程中的 ASR 模型
         if self.aligner_model is not None and self.aligner_dir == aligner_dir:
             if self.aligner_device == desired_dev:
                 return self.aligner_model

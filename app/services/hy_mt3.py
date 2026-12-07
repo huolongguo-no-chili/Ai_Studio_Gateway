@@ -7,8 +7,8 @@ import time
 from typing import Any, Dict, List, Optional
 
 from app.config import settings
-from app.core.model_cache import ensure_local_model_dir
-from app.core.task_manager import task_manager
+from app.core.model_cache import disk_sync_manager
+from app.core.task_manager import TaskCancelledError, task_manager
 from app.core.vram_manager import free_cuda_memory, free_ram_memory, vram_manager
 from app.errors import GatewayError
 from app.schemas.hy_mt3 import HyMT3Request
@@ -96,90 +96,47 @@ class HyMT3Service:
         return {"in_vram": False, "in_ram": True, "device_detail": "cpu:ram"}
 
     def load(self) -> None:
+        """从系统内存将 Hy-MT3-7B 秒迁至 GPU 显存（严禁跳过内存直接读盘）。"""
         import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer
 
-        target_dev = "cuda:0" if torch.cuda.is_available() else "cpu"
-        if self._model is not None and self._tokenizer is not None:
-            if self._device != target_dev and target_dev.startswith("cuda"):
-                self._model.to(target_dev)
-                self._device = target_dev
-                logger.info("Tencent Hy-MT3-7B 已从系统内存秒迁至 GPU 显存")
-            return
-
-        disk = settings.check_model_disk_status("hy_mt3")
-        if not disk["disk_ready"]:
+        if self._model is None or self._tokenizer is None:
             raise GatewayError(
-                code="model_not_ready",
-                message="Tencent Hy-MT3-7B 模型权重未就绪",
-                status_code=503,
-                details=disk,
+                code="ram_required",
+                message="Tencent Hy-MT3-7B 尚未入驻系统内存，请先点击「入驻内存」",
+                status_code=409,
             )
-
-        local_dir = ensure_local_model_dir(
-            "hy_mt3",
-            settings.hy_mt3_dir,
-            progress_cb=vram_manager.set_stage,
-        )
-        mt_dir = str(local_dir)
-        vram_manager.set_stage("[1/2] 加载分词器")
-        tokenizer = AutoTokenizer.from_pretrained(mt_dir)
-        tokenizer.padding_side = "left"
-        if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
-            tokenizer.pad_token = tokenizer.eos_token
-
-        vram_manager.set_stage("[2/2] 加载 7B 权重至显存")
-        dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
-        try:
-            model = AutoModelForCausalLM.from_pretrained(
-                mt_dir, dtype=dtype, low_cpu_mem_usage=True, device_map=target_dev
-            )
-        except TypeError:
-            model = AutoModelForCausalLM.from_pretrained(
-                mt_dir, torch_dtype=dtype, low_cpu_mem_usage=True, device_map=target_dev
-            )
-        model.eval()
-
-        self._tokenizer = tokenizer
-        self._model = model
-        self._device = target_dev
-        logger.info("Tencent Hy-MT3-7B 加载完成 (%s)", target_dev)
+        target_dev = "cuda:0" if torch.cuda.is_available() else "cpu"
+        if self._device != target_dev and target_dev.startswith("cuda"):
+            vram_manager.set_stage("从系统内存迁入 GPU 显存", progress_pct=45.0)
+            self._model.to(target_dev)
+            self._device = target_dev
+            vram_manager.set_stage("Hy-MT3-7B 显存就绪", progress_pct=96.0)
+            logger.info("Tencent Hy-MT3-7B 已从系统内存秒迁至 GPU 显存")
 
     def load_to_ram(self) -> None:
-        """将 Hy-MT3-7B 加载（或从 GPU 显存撤回）至系统内存 CPU RAM，0 显存占用。"""
+        """将 Hy-MT3-7B 从本地高速磁盘读入（或从 GPU 显存退回）系统内存 CPU RAM。"""
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         if self._model is not None and self._tokenizer is not None:
             if self._device != "cpu":
+                vram_manager.set_stage("将 Hy-MT3-7B 从显存退回内存", progress_pct=45.0)
                 self._model.to("cpu")
                 self._device = "cpu"
                 free_cuda_memory()
+                vram_manager.set_stage("Hy-MT3-7B 已退回内存", progress_pct=95.0)
                 logger.info("Tencent Hy-MT3-7B 已从 GPU 显存撤回至系统内存 (RAM)")
             return
 
-        disk = settings.check_model_disk_status("hy_mt3")
-        if not disk["disk_ready"]:
-            raise GatewayError(
-                code="model_not_ready",
-                message="Tencent Hy-MT3-7B 模型权重未就绪",
-                status_code=503,
-                details=disk,
-            )
-
-        local_dir = ensure_local_model_dir(
-            "hy_mt3",
-            settings.hy_mt3_dir,
-            progress_cb=vram_manager.set_stage,
-        )
+        local_dir = disk_sync_manager.resolve_local_model_dir("hy_mt3")
         mt_dir = str(local_dir)
-        vram_manager.set_stage("[1/2] 加载分词器")
+        vram_manager.set_stage("[1/2] 从本地磁盘加载分词器", progress_pct=15.0)
         tokenizer = AutoTokenizer.from_pretrained(mt_dir)
         tokenizer.padding_side = "left"
         if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
             tokenizer.pad_token = tokenizer.eos_token
 
-        vram_manager.set_stage("[2/2] 加载 7B 权重至系统内存")
+        vram_manager.set_stage("[2/2] 从本地磁盘加载 7B 权重至系统内存", progress_pct=35.0)
         dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
         try:
             model = AutoModelForCausalLM.from_pretrained(
@@ -194,7 +151,8 @@ class HyMT3Service:
         self._tokenizer = tokenizer
         self._model = model
         self._device = "cpu"
-        logger.info("Tencent Hy-MT3-7B 已常驻系统内存 (RAM)")
+        vram_manager.set_stage("Hy-MT3-7B 内存就绪", progress_pct=96.0)
+        logger.info("Tencent Hy-MT3-7B 已从本地 SSD 常驻系统内存 (RAM)")
 
     def unload(self) -> None:
         self._model = None
@@ -321,11 +279,24 @@ class HyMT3Service:
         translated_non_empty: List[str] = []
         batch_size = 8
 
-        with vram_manager.acquire("hy_mt3", auto_load=True, task_id=task_id):
+        with vram_manager.acquire("hy_mt3", auto_load=False, task_id=task_id):
+            task_manager.check_cancelled(task_id)
             task_manager.add_event(task_id, "模型推理", f"Hy-MT3-7B 已就绪（设备 {self._device or 'cuda'}），开始翻译 {len(prompts)} 条非空文本")
-            vram_manager.set_stage(f"翻译推理中 ({len(prompts)} 条)")
             tok = self._tokenizer
             mdl = self._model
+
+            # token 级真中断：收到取消信号后在下一个解码步立即中止
+            stopping_criteria = None
+            try:
+                from transformers import StoppingCriteria, StoppingCriteriaList
+
+                class _CancelStopping(StoppingCriteria):
+                    def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> bool:
+                        return task_manager.is_cancelled(task_id)
+
+                stopping_criteria = StoppingCriteriaList([_CancelStopping()])
+            except Exception:
+                stopping_criteria = None
 
             do_sample = req.temperature > 0.0
             gen_kwargs: Dict[str, Any] = {
@@ -336,14 +307,23 @@ class HyMT3Service:
                 if tok.pad_token_id is not None
                 else tok.eos_token_id,
             }
+            if stopping_criteria is not None:
+                gen_kwargs["stopping_criteria"] = stopping_criteria
             if do_sample:
                 gen_kwargs["temperature"] = req.temperature
                 gen_kwargs["top_p"] = req.top_p
                 if req.top_k > 0:
                     gen_kwargs["top_k"] = req.top_k
 
+            total_p = max(1, len(prompts))
             for start in range(0, len(prompts), batch_size):
+                task_manager.check_cancelled(task_id)
                 chunk = prompts[start : start + batch_size]
+                done_before = start
+                vram_manager.set_stage(
+                    f"翻译推理中 ({done_before}/{len(prompts)} 条)",
+                    progress_pct=round((done_before / total_p) * 100.0, 1),
+                )
                 if len(chunk) == 1:
                     enc = tok.apply_chat_template(
                         [{"role": "user", "content": chunk[0]}],
@@ -361,6 +341,7 @@ class HyMT3Service:
 
                     with torch.inference_mode():
                         out_ids = mdl.generate(**model_inputs, **gen_kwargs)
+                    task_manager.check_cancelled(task_id)
                     decoded = tok.decode(
                         out_ids[0, input_ids.shape[-1] :], skip_special_tokens=True
                     ).strip()
@@ -383,9 +364,14 @@ class HyMT3Service:
                     input_len = enc["input_ids"].shape[-1]
                     with torch.inference_mode():
                         out_ids = mdl.generate(**enc, **gen_kwargs)
+                    task_manager.check_cancelled(task_id)
                     for row in out_ids:
                         decoded = tok.decode(row[input_len:], skip_special_tokens=True).strip()
                         translated_non_empty.append(decoded)
+                vram_manager.set_stage(
+                    f"翻译推理中 ({min(len(prompts), start + len(chunk))}/{len(prompts)} 条)",
+                    progress_pct=round((min(len(prompts), start + len(chunk)) / total_p) * 100.0, 1),
+                )
 
         for pos, result_text in zip(non_empty_indices, translated_non_empty):
             translations[pos] = result_text

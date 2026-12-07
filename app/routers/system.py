@@ -13,10 +13,13 @@ from fastapi.responses import FileResponse
 
 from app.auth import build_base_url, verify_api_key
 from app.config import settings
+from app.core.model_cache import disk_sync_manager
 from app.core.task_manager import task_manager
 from app.core.vram_manager import vram_manager
 from app.errors import GatewayError
 from app.schemas.common import (
+    DiskClearRequest,
+    DiskSyncRequest,
     ModelsListResponse,
     ModelStatusItem,
     RamPreloadRequest,
@@ -61,11 +64,14 @@ async def system_health(
         "disk_utilization_pct": snap.get("disk_utilization_pct", 0.0),
         "resident_model": snap["resident_model"],
         "resident_since": snap["resident_since"],
+        "vram_models": snap.get("vram_models", []),
         "ram_models": snap["ram_models"],
         "busy": snap["busy"],
         "active_model": snap["active_model"],
         "busy_detail": snap.get("busy_detail"),
+        "busy_progress_pct": snap.get("busy_progress_pct"),
         "resource_op": snap["resource_op"],
+        "disk_ops": snap.get("disk_ops", {}),
         "subservices": snap.get("subservices", {}),
         "queue_length": q["queued"],
         "running_tasks": q["running"],
@@ -74,16 +80,20 @@ async def system_health(
 
 
 def _collect_models_list(force_disk_refresh: bool) -> Dict[str, Any]:
-    real_states = vram_manager.reconcile_all_states()
+    real_states = vram_manager.reconcile_all_states(force=force_disk_refresh)
     resident = vram_manager.resident_model
+    vram_models = vram_manager.vram_models
     ram_models = vram_manager.ram_models
     items: List[ModelStatusItem] = []
     for model_id, spec in settings.model_specs.items():
         disk = settings.check_model_disk_status(model_id, force=force_disk_refresh)
+        local_st = disk_sync_manager.check_local_disk_status(model_id, force=force_disk_refresh)
         st = real_states.get(model_id, {})
-        in_vram = bool(st.get("in_vram", resident == model_id))
+        in_vram = bool(st.get("in_vram", model_id in vram_models))
         in_ram = bool(st.get("in_ram", model_id in ram_models)) and not in_vram
-        device_detail = str(st.get("device_detail") or ("vram" if in_vram else ("ram" if in_ram else "unloaded")))
+        device_detail = str(
+            st.get("device_detail") or ("vram" if in_vram else ("ram" if in_ram else "unloaded"))
+        )
         items.append(
             ModelStatusItem(
                 id=spec.id,
@@ -96,6 +106,12 @@ def _collect_models_list(force_disk_refresh: bool) -> Dict[str, Any]:
                 ram_hint_gb=spec.ram_hint_gb,
                 isolated_venv=spec.isolated_venv,
                 disk_ready=bool(disk["disk_ready"]),
+                drive_ready=bool(local_st["drive_ready"]),
+                local_disk_ready=bool(local_st["local_disk_ready"]),
+                needs_disk_sync=bool(local_st["needs_sync"]),
+                local_cached_gb=float(local_st["local_cached_gb"]),
+                total_size_gb=float(local_st["total_size_gb"]),
+                disk_sync=local_st["sync"],
                 resident=in_vram,
                 in_vram=in_vram,
                 in_ram=in_ram,
@@ -104,7 +120,12 @@ def _collect_models_list(force_disk_refresh: bool) -> Dict[str, Any]:
                 missing_files=list(disk["missing_files"]),
             )
         )
-    return {"resident_model": resident, "ram_models": ram_models, "models": items}
+    return {
+        "resident_model": resident,
+        "vram_models": vram_models,
+        "ram_models": ram_models,
+        "models": items,
+    }
 
 
 @router.get("/system/models", response_model=ModelsListResponse)
@@ -113,6 +134,45 @@ async def list_models(
 ) -> Dict[str, Any]:
     """返回全部 6 个模型的元数据、磁盘落盘状态与显存/内存驻留状态（不阻塞主事件循环）。"""
     return await run_in_threadpool(_collect_models_list, refresh)
+
+
+@router.post("/system/disk/sync", dependencies=[Depends(verify_api_key)])
+async def sync_model_to_disk(req: DiskSyncRequest, response: Response) -> Dict[str, Any]:
+    """手动触发将指定模型从 Google Drive 云盘高速并发拉取到本地 SSD 磁盘（202 异步 + 进度轮询）。"""
+    response.status_code = status.HTTP_202_ACCEPTED
+    return await run_in_threadpool(disk_sync_manager.start_sync, req.model)
+
+
+@router.post("/system/disk/cancel", dependencies=[Depends(verify_api_key)])
+async def cancel_model_disk_sync(req: DiskSyncRequest) -> Dict[str, Any]:
+    """取消正在进行的模型云盘到本地磁盘拉取（保留已落盘文件，支持续传）。"""
+    return await run_in_threadpool(disk_sync_manager.cancel_sync, req.model)
+
+
+@router.post("/system/disk/clear", dependencies=[Depends(verify_api_key)])
+async def clear_model_disk_cache(req: Optional[DiskClearRequest] = None) -> Dict[str, Any]:
+    """手动清理指定模型或全部模型的本地高速 SSD 磁盘缓存（绝不删除云盘源文件）。"""
+    target = req.model if req is not None else None
+    loaded = set(vram_manager.vram_models) | set(vram_manager.ram_models)
+    if target is not None:
+        if target in loaded:
+            spec_name = settings.model_specs[target].name
+            raise GatewayError(
+                code="model_currently_loaded",
+                message=f"{spec_name} 当前仍常驻内存或显存，请先点击「卸载内存」后再清理本地磁盘缓存",
+                status_code=409,
+            )
+    elif loaded:
+        names = "、".join(
+            settings.model_specs[m].name if m in settings.model_specs else m
+            for m in sorted(loaded)
+        )
+        raise GatewayError(
+            code="models_currently_loaded",
+            message=f"以下模型仍常驻内存或显存（{names}），请先手动卸载后再清空全部本地磁盘缓存",
+            status_code=409,
+        )
+    return await run_in_threadpool(disk_sync_manager.clear_local_cache, target)
 
 
 @router.post("/system/vram/unload", dependencies=[Depends(verify_api_key)])
@@ -184,6 +244,17 @@ async def get_task(task_id: str, request: Request) -> Dict[str, Any]:
     """查询单个异步任务的实时状态与执行结果。"""
     base_url = build_base_url(request)
     return task_manager.get(task_id, base_url=base_url)
+
+
+@router.post(
+    "/tasks/{task_id}/cancel",
+    response_model=TaskInfoResponse,
+    dependencies=[Depends(verify_api_key)],
+)
+async def cancel_task(task_id: str, request: Request) -> Dict[str, Any]:
+    """手动停止排队中或运行中的任务。"""
+    base_url = build_base_url(request)
+    return task_manager.cancel(task_id, base_url=base_url)
 
 
 @router.delete("/tasks/{task_id}", dependencies=[Depends(verify_api_key)])
