@@ -7,6 +7,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from app.config import settings
+from app.core.model_cache import ensure_local_model_dir
 from app.core.task_manager import task_manager
 from app.core.vram_manager import free_cuda_memory, free_ram_memory, vram_manager
 from app.errors import GatewayError
@@ -115,20 +116,27 @@ class HyMT3Service:
                 details=disk,
             )
 
-        mt_dir = str(settings.hy_mt3_dir)
+        local_dir = ensure_local_model_dir(
+            "hy_mt3",
+            settings.hy_mt3_dir,
+            progress_cb=vram_manager.set_stage,
+        )
+        mt_dir = str(local_dir)
+        vram_manager.set_stage("[1/2] 加载分词器")
         tokenizer = AutoTokenizer.from_pretrained(mt_dir)
         tokenizer.padding_side = "left"
         if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
             tokenizer.pad_token = tokenizer.eos_token
 
+        vram_manager.set_stage("[2/2] 加载 7B 权重至显存")
         dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
         try:
             model = AutoModelForCausalLM.from_pretrained(
-                mt_dir, dtype=dtype, device_map=target_dev
+                mt_dir, dtype=dtype, low_cpu_mem_usage=True, device_map=target_dev
             )
         except TypeError:
             model = AutoModelForCausalLM.from_pretrained(
-                mt_dir, torch_dtype=dtype, device_map=target_dev
+                mt_dir, torch_dtype=dtype, low_cpu_mem_usage=True, device_map=target_dev
             )
         model.eval()
 
@@ -159,20 +167,27 @@ class HyMT3Service:
                 details=disk,
             )
 
-        mt_dir = str(settings.hy_mt3_dir)
+        local_dir = ensure_local_model_dir(
+            "hy_mt3",
+            settings.hy_mt3_dir,
+            progress_cb=vram_manager.set_stage,
+        )
+        mt_dir = str(local_dir)
+        vram_manager.set_stage("[1/2] 加载分词器")
         tokenizer = AutoTokenizer.from_pretrained(mt_dir)
         tokenizer.padding_side = "left"
         if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
             tokenizer.pad_token = tokenizer.eos_token
 
+        vram_manager.set_stage("[2/2] 加载 7B 权重至系统内存")
         dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
         try:
             model = AutoModelForCausalLM.from_pretrained(
-                mt_dir, dtype=dtype, device_map="cpu"
+                mt_dir, dtype=dtype, low_cpu_mem_usage=True, device_map="cpu"
             )
         except TypeError:
             model = AutoModelForCausalLM.from_pretrained(
-                mt_dir, torch_dtype=dtype, device_map="cpu"
+                mt_dir, torch_dtype=dtype, low_cpu_mem_usage=True, device_map="cpu"
             )
         model.eval()
 
@@ -306,8 +321,9 @@ class HyMT3Service:
         translated_non_empty: List[str] = []
         batch_size = 8
 
-        with vram_manager.acquire("hy_mt3", auto_load=True):
+        with vram_manager.acquire("hy_mt3", auto_load=True, task_id=task_id):
             task_manager.add_event(task_id, "模型推理", f"Hy-MT3-7B 已就绪（设备 {self._device or 'cuda'}），开始翻译 {len(prompts)} 条非空文本")
+            vram_manager.set_stage(f"翻译推理中 ({len(prompts)} 条)")
             tok = self._tokenizer
             mdl = self._model
 

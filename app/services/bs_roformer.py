@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from app.auth import build_file_url
 from app.config import settings
 from app.core.media import cleanup_temp_files, resolve_media_source
+from app.core.model_cache import ensure_local_model_dir
 from app.core.task_manager import task_manager
 from app.core.vram_manager import free_cuda_memory, free_ram_memory, vram_manager
 from app.errors import GatewayError
@@ -89,10 +90,17 @@ class BSRoFormerService:
         self.unload()
         free_cuda_memory()
         has_cuda = bool(torch.cuda.is_available() and not force_cpu)
+        local_sep_dir = ensure_local_model_dir(
+            "bs_roformer",
+            settings.separation_dir,
+            required_rel_paths=[settings.bs_roformer_ckpt, settings.bs_roformer_yaml],
+            progress_cb=vram_manager.set_stage,
+        )
+        vram_manager.set_stage("加载 BS-RoFormer 权重")
 
         if req is None:
             raw_kwargs: Dict[str, Any] = {
-                "model_file_dir": str(settings.separation_dir),
+                "model_file_dir": str(local_sep_dir),
                 "output_dir": work_dir,
                 "output_format": "WAV",
                 "sample_rate": 44100,
@@ -113,7 +121,7 @@ class BSRoFormerService:
         else:
             bitrate = req.bitrate if req.output_format in ("mp3", "m4a") else None
             raw_kwargs = {
-                "model_file_dir": str(settings.separation_dir),
+                "model_file_dir": str(local_sep_dir),
                 "output_dir": work_dir,
                 "output_format": req.output_format.upper(),
                 "output_bitrate": bitrate,
@@ -227,13 +235,14 @@ class BSRoFormerService:
                 req.mdxc_params.pitch_shift,
             )
 
-            with vram_manager.acquire("bs_roformer", auto_load=False):
+            with vram_manager.acquire("bs_roformer", auto_load=False, task_id=task_id):
                 task_manager.add_event(
                     task_id,
                     "模型分离",
                     f"加载/复用 BS-RoFormer（格式={req.output_format.upper()} · {req.sample_rate}Hz · overlap={req.mdxc_params.overlap}）",
                 )
                 sep = self._build_separator(sig, str(work_dir), req)
+                vram_manager.set_stage("音轨分离推理中")
                 raw_outputs = sep.separate(audio_path)
 
             stems_out: List[Dict[str, Any]] = []

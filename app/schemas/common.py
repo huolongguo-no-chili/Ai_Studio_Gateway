@@ -100,6 +100,7 @@ class SystemHealthResponse(BaseModel):
     ram_models: List[str] = Field(default_factory=list)
     busy: bool = False
     active_model: Optional[str] = None
+    busy_detail: Optional[str] = None
     resource_op: Optional[ResourceOpStatus] = None
     subservices: Dict[str, str] = Field(default_factory=dict)
     queue_length: int

@@ -17,6 +17,7 @@ VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".flv", ".ts"}
 
 from app.config import settings
 from app.core.media import cleanup_temp_files, resolve_media_source
+from app.core.model_cache import ensure_local_model_dir
 from app.core.subtitles import group_timestamps_to_segments, render_srt, render_vtt
 from app.core.task_manager import task_manager
 from app.core.vram_manager import vram_manager
@@ -308,6 +309,26 @@ class Qwen3IsolatedClient:
                 pass
         self.stop_daemon()
 
+    @staticmethod
+    def _resolve_asr_dir() -> str:
+        return str(
+            ensure_local_model_dir(
+                "qwen3_asr",
+                settings.qwen3_asr_dir,
+                progress_cb=vram_manager.set_stage,
+            )
+        )
+
+    @staticmethod
+    def _resolve_aligner_dir() -> str:
+        return str(
+            ensure_local_model_dir(
+                "qwen3_aligner",
+                settings.qwen3_aligner_dir,
+                progress_cb=vram_manager.set_stage,
+            )
+        )
+
     def preload_asr(self) -> None:
         disk = settings.check_model_disk_status("qwen3_asr")
         if not disk["disk_ready"]:
@@ -317,10 +338,12 @@ class Qwen3IsolatedClient:
                 status_code=503,
                 details=disk,
             )
+        asr_dir = self._resolve_asr_dir()
+        vram_manager.set_stage("加载 Qwen3-ASR 至显存")
         data = self._rpc(
             {
                 "cmd": "preload_asr",
-                "asr_dir": str(settings.qwen3_asr_dir),
+                "asr_dir": asr_dir,
                 "aligner_dir": str(settings.qwen3_aligner_dir),
                 "with_timestamps": False,
             }
@@ -339,10 +362,12 @@ class Qwen3IsolatedClient:
                 status_code=503,
                 details=disk,
             )
+        asr_dir = self._resolve_asr_dir()
+        vram_manager.set_stage("加载 Qwen3-ASR 至系统内存")
         self._rpc(
             {
                 "cmd": "preload_asr_ram",
-                "asr_dir": str(settings.qwen3_asr_dir),
+                "asr_dir": asr_dir,
                 "aligner_dir": str(settings.qwen3_aligner_dir),
                 "with_timestamps": False,
             }
@@ -358,10 +383,12 @@ class Qwen3IsolatedClient:
                 status_code=503,
                 details=disk,
             )
+        aligner_dir = self._resolve_aligner_dir()
+        vram_manager.set_stage("加载 ForcedAligner 至显存")
         data = self._rpc(
             {
                 "cmd": "preload_aligner",
-                "aligner_dir": str(settings.qwen3_aligner_dir),
+                "aligner_dir": aligner_dir,
             }
         )
         dev = str(data.get("device") or "")
@@ -378,10 +405,12 @@ class Qwen3IsolatedClient:
                 status_code=503,
                 details=disk,
             )
+        aligner_dir = self._resolve_aligner_dir()
+        vram_manager.set_stage("加载 ForcedAligner 至系统内存")
         self._rpc(
             {
                 "cmd": "preload_aligner_ram",
-                "aligner_dir": str(settings.qwen3_aligner_dir),
+                "aligner_dir": aligner_dir,
             }
         )
         self._aligner_dev = "cpu"
@@ -421,7 +450,7 @@ class Qwen3IsolatedClient:
                         details=aligner_disk,
                     )
 
-            with vram_manager.acquire("qwen3_asr", auto_load=False):
+            with vram_manager.acquire("qwen3_asr", auto_load=False, task_id=task_id):
                 disk = settings.check_model_disk_status("qwen3_asr")
                 if not disk["disk_ready"]:
                     raise GatewayError(
@@ -430,6 +459,9 @@ class Qwen3IsolatedClient:
                         status_code=503,
                         details=disk,
                     )
+                asr_dir = self._resolve_asr_dir()
+                aligner_dir = self._resolve_aligner_dir() if need_timestamps else str(settings.qwen3_aligner_dir)
+                vram_manager.set_stage("语音识别推理中")
                 task_manager.add_event(
                     task_id,
                     "隔离推理",
@@ -439,8 +471,8 @@ class Qwen3IsolatedClient:
                     {
                         "cmd": "transcribe",
                         "audio_path": audio_path,
-                        "asr_dir": str(settings.qwen3_asr_dir),
-                        "aligner_dir": str(settings.qwen3_aligner_dir),
+                        "asr_dir": asr_dir,
+                        "aligner_dir": aligner_dir,
                         "language": req.language,
                         "context": req.context or "",
                         "with_timestamps": need_timestamps,
@@ -504,7 +536,7 @@ class Qwen3IsolatedClient:
                 temp_files.append(audio_path)
             audio_path = self._ensure_audio_wav(audio_path, temp_files)
 
-            with vram_manager.acquire("qwen3_aligner", auto_load=False):
+            with vram_manager.acquire("qwen3_aligner", auto_load=False, task_id=task_id):
                 disk = settings.check_model_disk_status("qwen3_aligner")
                 if not disk["disk_ready"]:
                     raise GatewayError(
@@ -513,6 +545,8 @@ class Qwen3IsolatedClient:
                         status_code=503,
                         details=disk,
                     )
+                aligner_dir = self._resolve_aligner_dir()
+                vram_manager.set_stage("强制对齐推理中")
                 task_manager.add_event(
                     task_id,
                     "隔离对齐",
@@ -522,7 +556,7 @@ class Qwen3IsolatedClient:
                     {
                         "cmd": "align",
                         "audio_path": audio_path,
-                        "aligner_dir": str(settings.qwen3_aligner_dir),
+                        "aligner_dir": aligner_dir,
                         "text": req.text,
                         "language": req.language,
                         "granularity": req.granularity,

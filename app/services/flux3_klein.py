@@ -12,6 +12,7 @@ from PIL import Image
 from app.auth import build_file_url
 from app.config import settings
 from app.core.media import cleanup_temp_files, resolve_media_source
+from app.core.model_cache import ensure_local_model_dir
 from app.core.task_manager import task_manager
 from app.core.vram_manager import free_cuda_memory, free_ram_memory, vram_manager
 from app.errors import GatewayError
@@ -193,9 +194,15 @@ class Flux3KleinService:
         from diffusers.modular_pipelines import Flux3DistilledAutoBlocks
 
         try:
-            flux_dir = str(settings.flux3_klein_dir)
+            local_dir = ensure_local_model_dir(
+                "flux3_klein",
+                settings.flux3_klein_dir,
+                progress_cb=vram_manager.set_stage,
+            )
+            flux_dir = str(local_dir)
 
             # 1. 先加载轻量 VAE（~335MB），内置官方 BFL->Diffusers 键映射，避免等待 18GB DiT 后才报错
+            vram_manager.set_stage("[1/3] 加载 VAE 权重")
             vae = AutoencoderKLFlux2.from_config(f"{flux_dir}/vae/config.json")
             vae_raw_sd = safetensors.torch.load_file(f"{flux_dir}/ae.safetensors")
             vae_sd = convert_flux2_vae_state_dict(vae_raw_sd, vae.config)
@@ -206,6 +213,7 @@ class Flux3KleinService:
             del vae_raw_sd, vae_sd
 
             # 2. 再加载根目录单文件 BF16 蒸馏版 DiT
+            vram_manager.set_stage("[2/3] 加载 DiT 主权重")
             transformer = Flux3Transformer2DModel.from_single_file(
                 f"{flux_dir}/model.safetensors",
                 config=flux_dir,
@@ -223,6 +231,7 @@ class Flux3KleinService:
             if use_offload:
                 mgr.enable_auto_cpu_offload(device="cuda")
 
+            vram_manager.set_stage("[3/3] 加载文本编码器与管线")
             pipe = blocks.init_pipeline(flux_dir, components_manager=mgr)
             pipe.load_components(
                 names=["text_encoder", "tokenizer"], dtype={"default": torch.bfloat16}
@@ -230,6 +239,7 @@ class Flux3KleinService:
             pipe.update_components(transformer=transformer, vae=vae)
 
             if use_cuda and not use_offload:
+                vram_manager.set_stage("迁入 GPU 显存")
                 for attr in ("transformer", "vae", "text_encoder"):
                     comp = getattr(pipe, attr, None)
                     if comp is not None and hasattr(comp, "to"):
@@ -375,8 +385,9 @@ class Flux3KleinService:
                 f"{width}×{height} · {req.num_inference_steps} 步 · {req.num_images} 张 · 参考图 {len(ref_pil_images)} 张 · 起始 seed={base_seed}",
             )
 
-            with vram_manager.acquire("flux3_klein", auto_load=True):
+            with vram_manager.acquire("flux3_klein", auto_load=True, task_id=task_id):
                 task_manager.add_event(task_id, "模型就绪", "FLUX.3 Image Klein Pipeline 已在 GPU 显存调度就绪，开始生成")
+                vram_manager.set_stage(f"生图推理中 ({req.num_inference_steps} 步)")
                 pipe = self._pipe
                 for idx in range(req.num_images):
                     cur_seed = (base_seed + idx) % (2**31)

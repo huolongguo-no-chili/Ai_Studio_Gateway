@@ -64,6 +64,7 @@ async def system_health(
         "ram_models": snap["ram_models"],
         "busy": snap["busy"],
         "active_model": snap["active_model"],
+        "busy_detail": snap.get("busy_detail"),
         "resource_op": snap["resource_op"],
         "subservices": snap.get("subservices", {}),
         "queue_length": q["queued"],

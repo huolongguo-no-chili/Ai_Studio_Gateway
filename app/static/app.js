@@ -544,11 +544,14 @@
         appState.modelsMeta = map;
       }
 
-      handleResourceOpTransition(appState.resourceOp);
+      handleResourceOpTransition(appState.resourceOp, Boolean(health.busy));
       updateHeaderTelemetry(health);
       renderSidebarModels();
       renderOverview(health, latency);
-      if (MODELS[appState.route]) updateWorkspaceStatusBadge(appState.route);
+      if (MODELS[appState.route]) {
+        updateWorkspaceStatusBadge(appState.route);
+        syncActiveRunStageText(appState.route);
+      }
       if (showToast) toast("节点状态已刷新", "ok");
     } catch (err) {
       $("healthDot").className = "dot err";
@@ -559,13 +562,14 @@
     }
   }
 
-  function handleResourceOpTransition(op) {
-    if (!op || !op.op_id) return;
-    if (op.status === "running") {
+  function handleResourceOpTransition(op, isBusy = false) {
+    const opRunning = Boolean(op && op.op_id && op.status === "running");
+    if (opRunning || isBusy) {
       ensureResourceOpPolling();
-      return;
+    } else {
+      stopResourceOpPolling();
     }
-    stopResourceOpPolling();
+    if (!op || !op.op_id || opRunning) return;
     if (appState.lastNotifiedOpId !== op.op_id && (op.status === "succeeded" || op.status === "failed")) {
       appState.lastNotifiedOpId = op.op_id;
       if (op.status === "succeeded") {
@@ -607,6 +611,10 @@
     if (opRunning) {
       const sec = Math.floor(Number(op.elapsed_sec || 0));
       $("topStatusLabel").innerHTML = `<span class="status-resident-tag">${esc(op.message || "处理中")} (${sec}s)</span>`;
+    } else if (h.busy && h.active_model) {
+      const actName = MODELS[h.active_model] ? MODELS[h.active_model].railName : h.active_model;
+      const detail = h.busy_detail ? ` · ${h.busy_detail}` : " · 推理/调度中";
+      $("topStatusLabel").innerHTML = `<span class="status-resident-tag">${esc(actName)}${esc(detail)}</span>`;
     } else {
       const ramChunk = rTotal > 0
         ? ` <span class="status-sep">·</span> 内存 <span class="tabular">${rUsed.toFixed(1)}/${rTotal.toFixed(0)}G</span>`
@@ -626,7 +634,7 @@
     badge.classList.toggle("show", activeCount > 0);
   }
 
-  /* 通用：生成单模型的「显存」与「内存」分开独立控制按钮组（实时反映后台操作秒表，绝不被轮询冲掉） */
+  /* 通用：生成单模型的「显存」与「内存」分开独立控制按钮组（实时反映后台装卸与推理占用，杜绝误点 409） */
   function buildModelResourceControlsHtml(id, meta) {
     const inVram = Boolean(meta && (meta.in_vram || meta.resident));
     const inRam = Boolean(meta && meta.in_ram);
@@ -634,35 +642,51 @@
     const op = appState.resourceOp;
     const opRunning = Boolean(op && op.status === "running");
     const opSec = opRunning ? Math.floor(Number(op.elapsed_sec || 0)) : 0;
+    const h = appState.health || {};
+    const gpuBusy = Boolean(h.busy);
+    const activeModel = h.active_model || null;
+    const locked = opRunning || gpuBusy;
+    const busyTip = opRunning
+      ? `后台正在执行：${op.message || "资源调度"}`
+      : (gpuBusy && activeModel
+        ? `当前正在执行 ${MODELS[activeModel] ? MODELS[activeModel].shortName : activeModel}${h.busy_detail ? `（${h.busy_detail}）` : ""}，完成后可操作`
+        : "");
 
     const isThisVramLoad = opRunning && op.action === "preload_vram" && op.model === id;
     const isThisVramUnload = opRunning && op.action === "unload_vram" && (op.model === id || op.model === null);
     const isThisRamLoad = opRunning && op.action === "preload_ram" && op.model === id;
     const isThisRamUnload = opRunning && op.action === "unload_ram" && (op.model === id || op.model === null);
+    const isThisTaskBusy = !opRunning && gpuBusy && activeModel === id;
 
     let vramBtn = "";
     if (isThisVramLoad) {
-      vramBtn = `<button type="button" class="res-btn busy-op" disabled>加载显存 ${opSec}s...</button>`;
+      vramBtn = `<button type="button" class="res-btn busy-op" disabled title="${esc(op.message || "")}">加载显存 ${opSec}s...</button>`;
     } else if (isThisVramUnload) {
-      vramBtn = `<button type="button" class="res-btn busy-op" disabled>卸载显存 ${opSec}s...</button>`;
+      vramBtn = `<button type="button" class="res-btn busy-op" disabled title="${esc(op.message || "")}">卸载显存 ${opSec}s...</button>`;
+    } else if (isThisTaskBusy) {
+      vramBtn = `<button type="button" class="res-btn busy-op" disabled title="${esc(busyTip)}">调度执行中...</button>`;
     } else if (inVram) {
-      vramBtn = `<button type="button" class="res-btn active-vram" data-unload-vram="${id}" ${opRunning ? "disabled" : ""} title="从 GPU 显存卸载释放">卸载显存</button>`;
+      vramBtn = `<button type="button" class="res-btn active-vram" data-unload-vram="${id}" ${locked ? "disabled" : ""} title="${esc(busyTip || "从 GPU 显存卸载释放")}">卸载显存</button>`;
     } else {
       const cls = diskReady ? "res-btn" : "res-btn unready";
-      vramBtn = `<button type="button" class="${cls}" data-preload-vram="${id}" ${opRunning ? "disabled" : ""} title="${diskReady ? "后台加载到 GPU 显存热待命（自动卸载旧显存模型）" : "当前环境未检测到该模型权重，点击查看缺失详情"}">加载显存</button>`;
+      const defaultTip = diskReady ? "后台加载到 GPU 显存热待命（自动卸载旧显存模型）" : "当前环境未检测到该模型权重，点击查看缺失详情";
+      vramBtn = `<button type="button" class="${cls}" data-preload-vram="${id}" ${locked ? "disabled" : ""} title="${esc(busyTip || defaultTip)}">加载显存</button>`;
     }
 
     let ramBtn = "";
     if (isThisRamLoad) {
-      ramBtn = `<button type="button" class="res-btn busy-op" disabled>转入内存 ${opSec}s...</button>`;
+      ramBtn = `<button type="button" class="res-btn busy-op" disabled title="${esc(op.message || "")}">转入内存 ${opSec}s...</button>`;
     } else if (isThisRamUnload) {
-      ramBtn = `<button type="button" class="res-btn busy-op" disabled>卸载内存 ${opSec}s...</button>`;
+      ramBtn = `<button type="button" class="res-btn busy-op" disabled title="${esc(op.message || "")}">卸载内存 ${opSec}s...</button>`;
     } else if (inRam) {
-      ramBtn = `<button type="button" class="res-btn active-ram" data-unload-ram="${id}" ${opRunning ? "disabled" : ""} title="从系统内存彻底卸载并归还操作系统">卸载内存</button>`;
+      ramBtn = `<button type="button" class="res-btn active-ram" data-unload-ram="${id}" ${locked ? "disabled" : ""} title="${esc(busyTip || "从系统内存彻底卸载并归还操作系统")}">卸载内存</button>`;
     } else {
       const cls = diskReady ? "res-btn" : "res-btn unready";
       const label = inVram ? "转入内存" : "入驻内存";
-      ramBtn = `<button type="button" class="${cls}" data-preload-ram="${id}" ${opRunning ? "disabled" : ""} title="${diskReady ? (inVram ? "从 GPU 显存撤回至系统内存 RAM 保留，立刻腾空显存" : "后台加载到系统内存 RAM 常驻，0 显存占用") : "当前环境未检测到该模型权重，点击查看缺失详情"}">${label}</button>`;
+      const defaultTip = diskReady
+        ? (inVram ? "从 GPU 显存撤回至系统内存 RAM 保留，立刻腾空显存" : "后台加载到系统内存 RAM 常驻，0 显存占用")
+        : "当前环境未检测到该模型权重，点击查看缺失详情";
+      ramBtn = `<button type="button" class="${cls}" data-preload-ram="${id}" ${locked ? "disabled" : ""} title="${esc(busyTip || defaultTip)}">${label}</button>`;
     }
 
     return `${vramBtn}${ramBtn}`;
@@ -741,16 +765,17 @@
       activeSub.length ? activeSub.join(" / ") : "",
     ].filter(Boolean).join(" · ");
 
+    const actName = h.active_model && MODELS[h.active_model] ? MODELS[h.active_model].shortName : (h.active_model || "");
     $("ovBusy").textContent = opRunning
       ? `后台执行中：${op.message || ""} (${Math.floor(Number(op.elapsed_sec || 0))}s)`
       : h.busy
-      ? `推理中: ${h.active_model || ""}`
+      ? `执行中：${actName}${h.busy_detail ? ` · ${h.busy_detail}` : ""}`
       : envMeta;
     $("ovQueue").textContent = String((h.queue_length || 0) + (h.running_tasks || 0));
     $("ovRunning").textContent = `排队 ${h.queue_length || 0} · 运行 ${h.running_tasks || 0}`;
 
-    $("btnUnloadOverview").disabled = opRunning;
-    $("btnUnloadRamOverview").disabled = opRunning;
+    $("btnUnloadOverview").disabled = opRunning || Boolean(h.busy);
+    $("btnUnloadRamOverview").disabled = opRunning || Boolean(h.busy);
 
     const grid = $("overviewModelsGrid");
     grid.innerHTML = MODEL_ORDER.map((id) => {
@@ -2410,6 +2435,17 @@
     const realFiles = files.filter((f) => !f.placeholder && f.file);
     const useMultipart = realFiles.length > 0;
 
+    // 若后台正在预加载或推理另一个模型，及时告知将自动排队切换，避免用户误以为无反应
+    const curOp = appState.resourceOp;
+    const curHealth = appState.health || {};
+    if (curOp && curOp.status === "running" && curOp.model && curOp.model !== modelId) {
+      const busyName = MODELS[curOp.model] ? MODELS[curOp.model].shortName : curOp.model;
+      toast(`提示：后台正在处理 ${busyName}，本任务已入队并将等待其完成后自动切换执行`);
+    } else if (curHealth.busy && curHealth.active_model && curHealth.active_model !== modelId) {
+      const busyName = MODELS[curHealth.active_model] ? MODELS[curHealth.active_model].shortName : curHealth.active_model;
+      toast(`提示：当前 GPU 正在执行 ${busyName}，本任务将自动排队等待`);
+    }
+
     setOutputTab("result");
     clearRunTimers(modelId);
 
@@ -2417,6 +2453,7 @@
       status: "submitting",
       startedAt: Date.now(),
       taskId: null,
+      stageText: "正在提交任务至云端队列...",
       data: null,
       rawText: null,
       rawFormat: null,
@@ -2485,6 +2522,39 @@
     }
   }
 
+  function computeLiveStageText(modelId, runObj, task) {
+    const h = appState.health || {};
+    const op = appState.resourceOp;
+    if (h.busy && h.active_model === modelId && h.busy_detail) {
+      return h.busy_detail;
+    }
+    if (op && op.status === "running" && op.message) {
+      return op.model === modelId
+        ? `等待模型加载完成：${op.message}`
+        : `排队等待前序操作释放 GPU：${op.message}`;
+    }
+    if (h.busy && h.active_model && h.active_model !== modelId) {
+      const otherName = MODELS[h.active_model] ? MODELS[h.active_model].shortName : h.active_model;
+      return `排队等待 ${otherName} 释放 GPU${h.busy_detail ? `（${h.busy_detail}）` : ""}`;
+    }
+    if (task && Array.isArray(task.timeline) && task.timeline.length) {
+      const last = task.timeline[task.timeline.length - 1];
+      return `[${last.stage}] ${last.message}`;
+    }
+    return runObj.stageText || "正在云端 GPU 调度中，首次冷启动将自动缓存至本地 SSD 加速...";
+  }
+
+  function syncActiveRunStageText(modelId) {
+    const runObj = appState.runs[modelId];
+    if (!runObj || !["submitting", "queued", "running"].includes(runObj.status)) return;
+    const text = computeLiveStageText(modelId, runObj, null);
+    runObj.stageText = text;
+    const root = $("wsResultRoot");
+    if (!root) return;
+    const stageEl = root.querySelector("[data-live-stage]");
+    if (stageEl) stageEl.textContent = text;
+  }
+
   function startTaskPolling(modelId, taskId) {
     const runObj = appState.runs[modelId];
     if (!runObj) return;
@@ -2494,6 +2564,7 @@
         if (!r.ok) return;
         const task = await r.json();
         runObj.status = task.status;
+        runObj.stageText = computeLiveStageText(modelId, runObj, task);
 
         if (task.status === "succeeded") {
           clearRunTimers(modelId);
@@ -2511,8 +2582,11 @@
           if (appState.route === modelId) renderResultPanel(modelId);
           refreshAllStatus();
         } else if (appState.route === modelId) {
+          const stMeta = statusMeta(task.status);
           const stBadge = $("wsResultRoot").querySelector("[data-live-status]");
-          if (stBadge) stBadge.textContent = task.status;
+          if (stBadge) stBadge.textContent = stMeta.label;
+          const stageEl = $("wsResultRoot").querySelector("[data-live-stage]");
+          if (stageEl) stageEl.textContent = runObj.stageText;
         }
       } catch {}
     }, 2000);
@@ -2536,14 +2610,20 @@
       }
 
       if (run.status === "submitting" || run.status === "queued" || run.status === "running") {
-        metaHead.innerHTML = `<span class="field-label">译文</span><span class="badge warn" data-live-status>${esc(run.status)}</span>`;
+        const stLabel = run.status === "submitting" ? "提交中" : statusMeta(run.status).label;
+        const stageText = computeLiveStageText(modelId, run, null);
+        metaHead.innerHTML = `<span class="field-label">译文</span><span class="badge warn" data-live-status>${esc(stLabel)}</span>`;
         body.innerHTML = `
           <div class="translate-output-empty">
             <div class="gemini-loader-bar"></div>
             <div class="timer-mono">${fmtDuration((Date.now() - run.startedAt) / 1000)}</div>
-            <div>正在云端翻译中...</div>
+            <div class="empty-desc" data-live-stage>${esc(stageText)}</div>
+            ${run.taskId ? `<button type="button" class="btn sm tonal" id="btnOpenLiveTaskDetail">查看过程详情 (${esc(run.taskId)})</button>` : ""}
           </div>
         `;
+        if ($("btnOpenLiveTaskDetail") && run.taskId) {
+          $("btnOpenLiveTaskDetail").addEventListener("click", () => openTaskDetailModal(run.taskId));
+        }
         return;
       }
 
@@ -2620,6 +2700,8 @@
     }
 
     if (run.status === "submitting" || run.status === "queued" || run.status === "running") {
+      const stLabel = run.status === "submitting" ? "提交中" : statusMeta(run.status).label;
+      const stageText = computeLiveStageText(modelId, run, null);
       root.innerHTML = `
         <div class="empty-stage" style="min-height:240px">
           <div class="empty-logo-ring">
@@ -2628,10 +2710,10 @@
           <div class="gemini-loader-bar"></div>
           <div class="timer-mono">${fmtDuration((Date.now() - run.startedAt) / 1000)}</div>
           <div class="row-inline">
-            <span class="badge warn" data-live-status>${esc(run.status)}</span>
+            <span class="badge warn" data-live-status>${esc(stLabel)}</span>
             ${run.taskId ? `<button type="button" class="btn sm tonal" id="btnOpenLiveTaskDetail">查看过程详情 (${esc(run.taskId)})</button>` : ""}
           </div>
-          <div class="empty-desc">正在云端 GPU 推理中，首次冷启动加载模型耗时略长，热驻留后秒级响应。</div>
+          <div class="empty-desc" data-live-stage>${esc(stageText)}</div>
         </div>
       `;
       if ($("btnOpenLiveTaskDetail") && run.taskId) {
