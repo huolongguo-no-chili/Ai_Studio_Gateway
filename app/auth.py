@@ -25,42 +25,7 @@ def _header_key(request):
     return token
 
 
-def issue_session(request, response):
-    _header_key(request)
-    expires = int(time.time()) + 8 * 3600
-    value = str(expires) + "." + _signature("session", "console", expires)
-    local = request.url.hostname in ("localhost", "127.0.0.1", "::1")
-    response.set_cookie(
-        "gateway_session",
-        value,
-        max_age=8 * 3600,
-        httponly=True,
-        secure=not local,
-        samesite="strict",
-        path="/api/v1",
-    )
-
-
 def verify_api_key(request: Request):
-    if request.headers.get("x-api-key") or request.headers.get("authorization"):
-        return _header_key(request)
-    expires, _, signature = request.cookies.get("gateway_session", "").partition(".")
-    if (
-        settings.api_key
-        and expires.isascii()
-        and expires.isdecimal()
-        and len(expires) <= 12
-        and int(time.time()) <= int(expires) <= int(time.time()) + 8 * 3600
-    ):
-        origin = request.headers.get("origin")
-        if (
-            request.method not in ("GET", "HEAD")
-            and origin
-            and urlsplit(origin).netloc != request.headers.get("host")
-        ):
-            raise GatewayError("unauthorized", "请求来源与控制台不符", status_code=403)
-        if hmac.compare_digest(signature.encode(), _signature("session", "console", expires).encode()):
-            return "session"
     return _header_key(request)
 
 
@@ -104,8 +69,10 @@ def build_base_url(request: Request):
     return ""
 
 
-def _signature(kind, name, expires):
-    data = f"read/v1/{kind}/{expires}/{name}".encode()
+def _signature(kind, name, expires, *, legacy=False):
+    data = (
+        f"{name}:{expires}" if kind == "files" and not legacy else f"read/v1/{kind}/{expires}/{name}"
+    ).encode()
     return hmac.new(settings.api_key.encode(), data, hashlib.sha256).hexdigest()
 
 
@@ -124,8 +91,6 @@ def scoped_url(base_url, kind, name, expires=None):
 def verify_read(request: Request):
     if request.headers.get("x-api-key") or request.headers.get("authorization"):
         return verify_api_key(request)
-    if not request.query_params.get("sig") and request.cookies.get("gateway_session"):
-        return verify_api_key(request)
     params = request.path_params
     kind, name = ("files", params["filename"]) if "filename" in params else ("tasks", params["task_id"])
     expires = request.query_params.get("exp", request.query_params.get("expires", ""))
@@ -137,7 +102,13 @@ def verify_read(request: Request):
         and expires.isdecimal()
         and len(expires) <= 12
         and int(time.time()) <= int(expires) <= int(time.time()) + _READ_TTL[kind]
-        and hmac.compare_digest(sig.encode(), _signature(kind, name, expires).encode())
+        and (
+            hmac.compare_digest(sig.encode(), _signature(kind, name, expires).encode())
+            or (
+                kind == "files"
+                and hmac.compare_digest(sig.encode(), _signature(kind, name, expires, legacy=True).encode())
+            )
+        )
     ):
         raise GatewayError("unauthorized", "只读链接无效或已过期，请刷新任务详情", status_code=401)
     request.state.scope_expires = int(expires)

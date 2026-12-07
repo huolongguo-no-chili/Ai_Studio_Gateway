@@ -336,25 +336,36 @@ class VRAMManager:
             if op.get("status") == "running" and op.get("model") == model_id:
                 real["operation_id"] = op.get("op_id")
             with self._state_lock:
-                if generation != self._generations.get(model_id, 0):
+                if generation != self._generations.get(model_id, 0) or (
+                    model_id in self._transitioning and not getattr(self._owner, "transition", False)
+                ):
+                    previous = self._last_verified.get(model_id, {})
                     return dict(
-                        in_ram=False, in_vram=False, device_detail="transition", evidence_status="unknown"
-                    )
-                if model_id in self._transitioning and not getattr(self._owner, "transition", False):
-                    return dict(
-                        in_ram=False, in_vram=False, device_detail="transition", evidence_status="unknown"
+                        in_ram=False,
+                        in_vram=False,
+                        inference_ready=False,
+                        device_detail="transition",
+                        evidence_status="unknown",
+                        last_verified_at=previous.get("observed_at"),
+                        last_verified_state=dict(previous),
                     )
                 if real["evidence_status"] != "verified":
                     self._unknown[model_id] = real
                 else:
                     self._unknown.pop(model_id, None)
-                    self._last_verified[model_id] = real["observed_at"]
-                real["last_verified_at"] = self._last_verified.get(model_id)
-                for registry, key in ((self._ram_models, "in_ram"), (self._vram_models, "in_vram")):
-                    if real[key]:
-                        registry.setdefault(model_id, time.time())
-                    else:
-                        registry.pop(model_id, None)
+                    self._last_verified[model_id] = {
+                        k: real[k]
+                        for k in ("observed_at", "generation", "device_detail", "in_vram", "in_ram")
+                    }
+                    for registry, key in ((self._ram_models, "in_ram"), (self._vram_models, "in_vram")):
+                        if real[key]:
+                            registry.setdefault(model_id, real["observed_at"])
+                        else:
+                            registry.pop(model_id, None)
+                previous = self._last_verified.get(model_id, {})
+                real["last_verified_at"] = previous.get("observed_at")
+                if real["evidence_status"] != "verified":
+                    real["last_verified_state"] = dict(previous)
             return real
 
     def reconcile_all_states(self, force: bool = False) -> Dict[str, Dict[str, Any]]:
@@ -456,9 +467,26 @@ class VRAMManager:
                     if k.endswith((".safetensors", ".bin", ".ckpt", ".pt"))
                 ]
                 hint = max(hint, sum(weights) / 1024**3)
+        if extra is None:
+            if tier == "vram" and 0 < total < 36:
+                if mid == "minimax_h3" and "managed_activation_bytes" in state:
+                    extra = state["managed_activation_bytes"] / 1024**3
+                elif mid == "flux3_klein" and state.get("components"):
+                    extra = max(devices.get("cpu", 0) for devices in state["components"].values()) / 1024**3
+            elif tier == "ram" and state.get("device_detail") in (
+                "cuda:auto_offload",
+                "comfyui:managed_vram",
+            ):
+                extra = source / 1024**3
         required = (extra if extra is not None else source / 1024**3 if source else hint) + (
             1 if tier == "vram" else 2
         )
+        if (
+            tier == "ram"
+            and state.get("device_detail") in ("cuda:auto_offload", "comfyui:managed_vram")
+            and not source
+        ):
+            required = 0  # Only disarm the engine. Every physical weight is already on the CPU.
         if total and free < required:
             raise GatewayError(
                 tier + "_insufficient",
@@ -578,7 +606,10 @@ class VRAMManager:
             before = self.probe_model_state(mid)
             if self._matches(before, target):
                 return before
-            if target == "ram" and before.get("evidence_status") == "unknown":
+            can_disarm = before.get("components") and (
+                before.get("offload_hooks") or before.get("last_verified_state", {}).get("in_vram")
+            )
+            if target == "ram" and before.get("evidence_status") == "unknown" and not can_disarm:
                 raise GatewayError(
                     "residency_unknown",
                     "暂时无法确认模型位置，请重试探针或手动卸载",
@@ -613,7 +644,7 @@ class VRAMManager:
                         else "ram_preload_verify_failed"
                         if target == "ram"
                         else "unload_verify_failed",
-                        "动态卸载模式未形成全 GPU 驻留，请使用具有足够显存的配置"
+                        "受管组件或 CUDA 迁移钩子未通过核验，请查看组件位置"
                         if observed.get("offload_hooks")
                         else "组件未全部到达目标设备",
                         status_code=409 if observed.get("offload_hooks") else 500,
@@ -624,15 +655,12 @@ class VRAMManager:
                 rollback_error = None
                 self._owner.allow_cold_ram = False
                 try:
-                    actual = self.probe_model_state(mid)
-                    if target == "vram" and (not actual["in_ram"] or actual.get("offload_hooks")):
+                    if target == "vram":
                         self._ram_loaders[mid]()
-                    elif target == "ram" and before["in_vram"] and not actual["in_vram"]:
-                        self._loaders[mid]()
                     elif (
                         target == "ram"
                         and self._matches(before, "unloaded")
-                        and not self._matches(actual, "unloaded")
+                        and not self._matches(self.probe_model_state(mid), "unloaded")
                     ):
                         self._ram_unloaders[mid]()
                 except Exception as rollback:
@@ -760,28 +788,6 @@ class VRAMManager:
         if model_id is not None:
             self._validate_model_id(model_id)
 
-        # 优先快速拦截并发繁忙态，避免无谓触发磁盘与探针 I/O
-        with self._op_lock:
-            if self._resource_op.get("status") == "running":
-                cur_msg = self._resource_op.get("message") or "资源调度操作"
-                raise GatewayError(
-                    code="resource_op_busy",
-                    message=f"后台正在执行「{cur_msg}」，请等待完成后再操作",
-                    status_code=409,
-                    details=dict(self._resource_op),
-                )
-            if self._busy:
-                active = (
-                    settings.model_specs[self._active_model].name
-                    if self._active_model in settings.model_specs
-                    else (self._active_model or "模型")
-                )
-                raise GatewayError(
-                    code="gpu_busy",
-                    message=f"当前正在执行 {active} 推理或调度，请稍候或先停止任务后再操作",
-                    status_code=409,
-                )
-
         # 快速同步前置门槛校验（让前端立即收到清晰 409 提示而不是等后台线程失败）
         if action == "preload_ram":
             assert model_id is not None
@@ -821,18 +827,6 @@ class VRAMManager:
                     status_code=409,
                     details=dict(self._resource_op),
                 )
-            if self._busy:
-                active = (
-                    settings.model_specs[self._active_model].name
-                    if self._active_model in settings.model_specs
-                    else (self._active_model or "模型")
-                )
-                raise GatewayError(
-                    code="gpu_busy",
-                    message=f"当前正在执行 {active} 推理或调度，请稍候或先停止任务后再操作",
-                    status_code=409,
-                )
-
             op_id = f"op_{uuid.uuid4().hex[:10]}"
             base_msg = f"{model_name} · {label}"
             self._op_base_message = base_msg
@@ -1046,8 +1040,9 @@ class VRAMManager:
             "resident_model": self.resident_model,
             "resident_since": self.resident_since,
             "model_states": states,
-            "vram_models": [m for m, v in states.items() if v["in_vram"]],
-            "ram_models": [m for m, v in states.items() if v["in_ram"]],
+            "vram_models": self.vram_models,
+            "ram_models": self.ram_models,
+            "uncertain_models": [m for m, v in states.items() if v["evidence_status"] != "verified"],
             "busy": self._busy,
             "active_model": self._active_model,
             "busy_detail": self._active_stage,

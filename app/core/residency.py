@@ -146,3 +146,19 @@ def inspect_components(components):
         process=process_evidence(),
         evidence_status="verified" if cpu or gpu else "mixed" if complete else "unknown",
     )
+
+
+def managed_state(state, device_detail, armed):
+    """Express manual engine readiness separately from the measured tensor locations."""
+    state["physical_device_detail"] = state["device_detail"]
+    complete = bool(state["components"]) and all(
+        devices and set(devices) <= {"cpu", "cuda:0"} for devices in state["components"].values()
+    )
+    ready = bool(armed and complete and not state.get("file_mapped_bytes"))
+    state.update(
+        in_vram=ready,
+        in_ram=False,
+        evidence_status="verified" if ready else "unknown",
+        device_detail=device_detail if ready else "managed:unverified",
+    )
+    return state

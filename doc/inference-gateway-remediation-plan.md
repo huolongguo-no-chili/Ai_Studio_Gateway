@@ -2,7 +2,9 @@
 
 评审日期为 2026-12-07。代码基线为 `main@ecd6e95`，覆盖重构 `2cc86ff` 与自查修复 `ecd6e95`。适用环境为 Colab 单 GPU、主环境与独立 Python 3.12 ASR 环境、本地 NVMe、Google Drive 和 Cloudflare Tunnel。基线行号链接固定到被评审的提交。实施表链接指向当前工作树。[项目架构约束](../AGENTS.md) · [重构差异](https://github.com/huolongguo-no-chili/Ai_Studio_Gateway/commit/2cc86ff06ebac20624666ebd4d9a958105f000df) · [验收基线永久快照](https://github.com/huolongguo-no-chili/Ai_Studio_Gateway/tree/ecd6e955e0fb7866111316a4d0bd659666040e52)
 
-## 实施与验证记录（2026-12-07）
+## 4.0 历史实施与验证记录（2026-12-07）
+
+5.0 对 L4 受管显存、FUSE 续传、浏览器鉴权与音频分窗的实施依据见[务实优化与验收方案](./inference-gateway-optimization-plan.md)。
 
 网关版本为 4.0.0。No.A-1 至 No.A-6、No.B-1 至 No.B-3 已有本地实现与回归。生产验收仍待第 7 节的 Colab 实机数据。本次验证使用临时 SSD 目录、CPU 张量、独立进程、真实 ASGI 请求和本地 Chromium。表中“实机待验”标出本地夹具无法回答的问题。
 

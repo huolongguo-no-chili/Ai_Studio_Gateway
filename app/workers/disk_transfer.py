@@ -1,24 +1,21 @@
-"""Resumable, unpublished SSD snapshot builder. Only the parent can publish it."""
+"""Checkpoint mounted Drive files on the SSD. Only the parent publishes the model manifest."""
 
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import os
-import shutil
-import random
-import subprocess
 import sys
 import threading
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
-from app.workers.owned_process import owned_command
 
-CHUNK = 32 * 1024**2
-MANIFEST = ".gateway-manifest.json"
+CHUNK = 16 * 1024**2
+MANIFEST = ".manifest.json"
+LEGACY_MANIFEST = ".gateway-manifest.json"
 
 
 def safe_relative(name):
@@ -30,7 +27,12 @@ def safe_relative(name):
         or "\\" in name
         or ":" in name
         or p.as_posix() != name
-        or p.parts[0].startswith(".gateway-")
+        or any(
+            part.startswith(".gateway-")
+            or part in (MANIFEST, MANIFEST + ".tmp")
+            or part.endswith((".part", ".part.meta", ".part.meta.tmp"))
+            for part in p.parts
+        )
     ):
         raise ValueError(f"非法模型相对路径 {name!r}")
     return p
@@ -46,8 +48,9 @@ def sync_dir(path):
 
 
 def atomic_json(path, value):
-    tmp = path.with_suffix(".tmp")
-    with tmp.open("w", encoding="utf8") as out:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    with tmp.open("x", encoding="utf8") as out:
         json.dump(value, out, ensure_ascii=False, separators=(",", ":"))
         out.flush()
         os.fsync(out.fileno())
@@ -60,14 +63,14 @@ def fingerprint(path):
     return [s.st_size, s.st_mtime_ns, s.st_dev, s.st_ino, s.st_ctime_ns]
 
 
-def digest(path, algorithm="sha256", notify=None):
-    h = hashlib.new(algorithm)
-    with path.open("rb") as stream:
-        for buf in iter(lambda: stream.read(1024**2), b""):
-            h.update(buf)
-            if notify:
-                notify(len(buf))
-    return h.hexdigest()
+def read_json(path):
+    if path.is_symlink():
+        return {}
+    try:
+        value = json.loads(path.read_bytes())
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def walk_files(root):
@@ -88,402 +91,256 @@ def walk_files(root):
             yield path.relative_to(root).as_posix(), path
 
 
-class FuseSource:
-    def __init__(self, root, trusted=None):
-        self.root = root
-        self.trusted = trusted
-        self.activity = lambda *args: None
-
-    def inventory(self, selected):
-        pairs = ((p, self.root / p) for p in selected) if selected else walk_files(self.root)
-        items = {}
-        for rel, path in pairs:
-            if path.resolve() != self.root.resolve() / safe_relative(rel) or not path.is_file():
-                raise ValueError(f"缺少权重或链接越界 {rel}")
-            stamp = fingerprint(path)
-            if self.trusted is None:
-                checksum = digest(path, notify=lambda size: self.activity("扫描并复核源摘要", rel, size))
-            else:
-                record = self.trusted.get(rel, {})
-                checksum = record.get("sha256", "")
-                if (
-                    record.get("size") != stamp[0]
-                    or len(checksum) != 64
-                    or any(c not in "0123456789abcdef" for c in checksum)
-                ):
-                    raise ValueError(f"受信发布清单与源文件不符 {rel}")
-            if fingerprint(path) != stamp:
-                raise IOError(f"扫描期间源文件变化 {rel}")
-            items[rel] = dict(size=stamp[0], version=stamp, checksum=checksum, algorithm="sha256")
-        if self.trusted is not None and items.keys() != self.trusted.keys():
-            raise ValueError("受信发布清单与实际文件集合不符")
-        return items
-
-    def read(self, rel, item, offset, size):
-        self.verify(rel, item)
-        with (self.root / rel).open("rb") as inp:
-            inp.seek(offset)
-            return inp.read(size)
-
-    def verify(self, rel, item):
-        if fingerprint(self.root / rel) != item["version"]:
-            raise IOError(f"源文件已更换 {rel}")
+def inventory(root, selected=None, observe=None):
+    pairs = ((name, root / name) for name in selected) if selected else walk_files(root)
+    files = {}
+    for name, path in pairs:
+        if path.resolve() != root / safe_relative(name) or not path.is_file():
+            raise ValueError(f"模型文件缺失或链接越界 {name}")
+        if observe:
+            observe(name, len(files))
+        st = path.stat()
+        files[name] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    return files
 
 
-class DriveSource:
-    url = "https://www.googleapis.com/drive/v3/files"
+def checkpoint_offset(part, record, source):
+    if record.get("source") != source or not part.is_file():
+        return 0
+    st = part.stat()
+    offset = record.get("offset")
+    if (
+        record.get("file_id") != [st.st_dev, st.st_ino]
+        or type(offset) is not int
+        or not 0 <= offset <= min(st.st_size, source["size"])
+    ):
+        return 0
+    if offset:
+        count = record.get("last_block_size", 0)
+        if type(count) is not int or not 0 < count <= min(CHUNK, offset):
+            return 0
+        with part.open("rb") as stream:
+            stream.seek(offset - count)
+            if zlib.crc32(stream.read(count)) != record.get("last_block_crc"):
+                return 0
+    return offset
 
-    def __init__(self, folder):
-        import google.auth
-        from google.auth.transport.requests import AuthorizedSession
 
-        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/drive.readonly"])
-        self.session = AuthorizedSession(creds)
-        self.folder = folder
-        self.activity = lambda *args: None
+def transfer(cfg, origin, emit, reserve, window=None):
+    if window is None:
+        window = contextlib.nullcontext
+    stage, target = Path(cfg["stage"]), Path(cfg["local"])
+    target.mkdir(exist_ok=True, parents=True)
 
-    def get(self, url, **kwargs):
-        import requests
-
-        for attempt in range(5):
-            try:
-                r = self.session.get(url, timeout=(10, 45), **kwargs)
-            except (requests.ConnectionError, requests.Timeout):
-                if attempt == 4:
-                    raise
-                time.sleep(2**attempt + random.random())
-                continue
-            if r.ok:
-                return r
-            retry = r.status_code in (429, 500, 502, 503, 504) or (
-                r.status_code == 403
-                and any(
-                    reason in r.text
-                    for reason in ("rateLimitExceeded", "userRateLimitExceeded", "sharingRateLimitExceeded")
+    def scan(phase):
+        def observe(name, count):
+            emit(
+                dict(
+                    phase=phase,
+                    current_file=name,
+                    scanned_files=count,
+                    speed_mb_s=0,
+                    eta_sec=None,
+                    message=f"{phase} · {name}",
                 )
             )
-            if not retry or attempt == 4:
-                r.raise_for_status()
-            delay = r.headers.get("Retry-After", "")
-            self.activity("等待 Drive 重试", "HTTP " + str(r.status_code), 0)
-            r.close()
-            time.sleep(min(60, int(delay) if delay.isdigit() else 2**attempt + random.random()))
-        raise IOError("Drive 重试耗尽")
 
-    def inventory(self, selected):
-        items = {}
+        with window(1):
+            return inventory(origin, cfg["selected"], observe)
 
-        def visit(folder, prefix):
-            token = None
-            while True:
-                data = self.get(
-                    self.url,
-                    params={
-                        "q": f"'{folder}' in parents and trashed=false",
-                        "fields": "nextPageToken,files(id,name,mimeType,size,version,md5Checksum,sha256Checksum)",
-                        "supportsAllDrives": "true",
-                        "includeItemsFromAllDrives": "true",
-                        "pageSize": 1000,
-                        "pageToken": token,
-                    },
-                ).json()
-                for obj in data["files"]:
-                    if "/" in obj["name"]:
-                        raise ValueError("Drive 文件名不能包含斜杠")
-                    rel = str(safe_relative(prefix + obj["name"]))
-                    if obj["mimeType"] == "application/vnd.google-apps.folder":
-                        if not selected or any(x.startswith(rel + "/") for x in selected):
-                            visit(obj["id"], rel + "/")
-                    elif not selected or rel in selected:
-                        if rel in items:
-                            raise ValueError(f"Drive 路径重名 {rel}")
-                        alg = "sha256" if obj.get("sha256Checksum") else "md5"
-                        items[rel] = dict(
-                            size=int(obj["size"]),
-                            version=obj["version"],
-                            id=obj["id"],
-                            checksum=obj[alg + "Checksum"],
-                            algorithm=alg,
-                        )
-                token = data.get("nextPageToken")
-                if not token:
-                    break
-
-        visit(self.folder, "")
-        return items
-
-    def read(self, rel, item, offset, size):
-        end = offset + size - 1
-        with self.get(
-            self.url + "/" + item["id"],
-            params={"alt": "media", "supportsAllDrives": "true"},
-            headers={"Range": f"bytes={offset}-{end}", "Accept-Encoding": "identity"},
-            stream=True,
-        ) as r:
-            if (
-                r.status_code != 206
-                or r.headers.get("Content-Range") != f"bytes {offset}-{end}/{item['size']}"
-            ):
-                raise IOError("Drive 未返回要求的 Range")
-            from urllib3.exceptions import HTTPError
-
-            try:
-                return r.raw.read(size + 1)
-            except HTTPError as exc:
-                raise IOError(f"Drive 分块读取中断 {rel}") from exc
-
-    def verify(self, rel, item):
-        meta = self.get(
-            self.url + "/" + item["id"], params={"fields": "version,size", "supportsAllDrives": "true"}
-        ).json()
-        if meta["version"] != item["version"] or int(meta["size"]) != item["size"]:
-            raise IOError(f"Drive 版本变化 {rel}")
-
-
-class RcloneSource:
-    def __init__(self, remote):
-        self.remote = remote.rstrip("/")
-
-    def inventory(self, selected):
-        rows = json.loads(
-            subprocess.check_output(
-                owned_command(["rclone", "lsjson", self.remote, "--recursive", "--files-only", "--hash"]),
-                timeout=300,
-            )
-        )
-        items = {}
-        for row in rows:
-            rel = str(safe_relative(row["Path"]))
-            if selected and rel not in selected:
-                continue
-            if rel in items:
-                raise ValueError(f"源文件重名 {rel}")
-            sums = {k.lower(): v for k, v in row["Hashes"].items() if v}
-            alg = next(k for k in ("sha256", "md5", "sha1") if k in sums)
-            items[rel] = dict(
-                size=row["Size"], version=[row.get("ID"), row["ModTime"]], checksum=sums[alg], algorithm=alg
-            )
-        return items
-
-    def read(self, rel, item, offset, size):
-        return subprocess.check_output(
-            owned_command(
-                [
-                    "rclone",
-                    "cat",
-                    self.remote + "/" + rel,
-                    "--offset",
-                    str(offset),
-                    "--count",
-                    str(size),
-                    "--retries",
-                    "3",
-                    "--timeout",
-                    "45s",
-                ]
-            ),
-            timeout=180,
-        )
-
-    def verify(self, rel, item):
-        row = json.loads(
-            subprocess.check_output(
-                owned_command(["rclone", "lsjson", self.remote + "/" + rel, "--stat", "--hash"]), timeout=90
-            )
-        )
-        hashes = {k.lower(): v for k, v in row.get("Hashes", {}).items()}
-        if [row.get("ID"), row["ModTime"]] != item["version"] or hashes.get(item["algorithm"]) != item[
-            "checksum"
-        ]:
-            raise IOError(f"rclone 源版本已变化 {rel}")
-
-
-def transfer(cfg, source, emit, reserve, window=None):
-    if window is None:
-        window = lambda limit: contextlib.nullcontext(limit)
-    activity_time = 0
-    activity_bytes = 0
-
-    def activity(phase, rel, size):
-        nonlocal activity_time, activity_bytes
-        activity_bytes += size
-        now = time.monotonic()
-        if now - activity_time >= 0.75 or size == 0:
-            emit(
-                dict(phase=phase, current_file=rel, message=f"{phase} · {rel}", scanned_bytes=activity_bytes)
-            )
-            activity_time = now
-
-    source.activity = activity
-    stage = Path(cfg["stage"])
-    payload, chunks = stage / "payload", stage / "chunks"
-    for folder in (payload, chunks):
-        folder.mkdir(exist_ok=True)
-    with window(1):
-        files = source.inventory(cfg["selected"])
+    files = scan("扫描云盘")
     if not files or not set(cfg["required"]).issubset(files):
         raise ValueError("源端缺少必需文件")
     if cfg["model"] in ("hy_mt3", "qwen3_asr", "qwen3_aligner") and not any(
         p.endswith((".safetensors", ".bin", ".pt")) for p in files
     ):
         raise ValueError("源端缺少模型权重分片")
-    total = sum(v["size"] for v in files.values())
-    for rel, path in list(walk_files(payload)):
-        if rel not in files:
-            path.unlink()
-    existing = Path(cfg["local"])
-    lock = threading.Lock()
-    done_bytes = new_bytes = written_bytes = done_files = verified_files = 0
-    remaining = {}
-    started = time.monotonic()
-    manifest, jobs = {}, []
-    samples = [(started, 0)]
 
-    def report(phase, rel):
+    for name, entry in files.items():
+        if (name in cfg["required"] or name.endswith((".safetensors", ".bin", ".pt", ".ckpt"))) and not entry[
+            "size"
+        ]:
+            raise ValueError(f"必需的权重或配置为空 {name}")
+
+    # The pending manifest also covers an interruption just before the parent's commit.
+    previous = read_json(target / MANIFEST).get("files", {})
+    pending = read_json(stage / MANIFEST).get("files", {})
+    manifest, jobs = {}, []
+    total = sum(item["size"] for item in files.values())
+    done = received = 0
+    lock = threading.Lock()
+    failed = threading.Event()
+    samples = []
+
+    def report(phase, name):
         now = time.monotonic()
-        while len(samples) > 1 and now - samples[1][0] > 6:
+        if not samples or now - samples[-1][0] >= 0.2:
+            samples.append((now, received))
+        while len(samples) > 1 and now - samples[1][0] >= 5:
             samples.pop(0)
-        rate = (new_bytes - samples[0][1]) / max(0.001, now - samples[0][0]) if phase == "传输" else 0
-        samples.append((now, new_bytes))
+        rate = (received - samples[0][1]) / max(0.001, now - samples[0][0])
         emit(
             dict(
                 phase=phase,
-                current_file=rel,
+                current_file=name,
                 total_files=len(files),
-                done_files=done_files,
-                total_gb=total / 1024**3,
-                copied_gb=done_bytes / 1024**3,
-                committed_bytes=done_bytes,
-                received_bytes=new_bytes,
-                written_bytes=written_bytes,
+                done_files=len(manifest),
+                verified_files=len(manifest),
+                committed_bytes=done,
+                received_bytes=received,
+                written_bytes=received,
                 total_bytes=total,
-                verified_files=verified_files,
+                total_gb=total / 1024**3,
+                copied_gb=done / 1024**3,
+                progress_pct=min(99.9, done * 100 / max(total, 1)),
                 speed_mb_s=rate / 1e6,
-                eta_sec=(total - done_bytes) / rate if rate else None,
-                progress_pct=min(99.9, 100 * done_bytes / max(1, total)),
-                message=f"{phase} · {rel}",
+                eta_sec=(total - done) / rate if rate else None,
+                message=f"{phase} · {name}",
             )
         )
 
-    for rel, item in sorted(files.items(), key=lambda pair: -pair[1]["size"]):
-        safe_relative(rel)
-        dest = payload / rel
+    for name, source in sorted(files.items(), key=lambda pair: -pair[1]["size"]):
+        dest = target / name
         dest.parent.mkdir(parents=True, exist_ok=True)
-        old = existing / rel
-        verified_old = None
-        if not dest.exists() and old.is_file() and old.resolve() == existing.resolve() / rel:
-            if (
-                old.stat().st_size == item["size"]
-                and digest(old, item["algorithm"], lambda size: activity("复核已有 SSD", rel, size))
-                == item["checksum"]
-            ):
-                verified_old = old
+        part = dest.with_name(dest.name + ".part")
+        meta = dest.with_name(dest.name + ".part.meta")
+        record = read_json(meta)
+        # Only the previous publication or this transfer's atomic completion can vouch for a file.
+        stamp = fingerprint(dest) if dest.is_file() else None
         if (
-            dest.is_file()
-            and dest.stat().st_size == item["size"]
-            and digest(dest, item["algorithm"], lambda size: activity("校验断点", rel, size))
-            == item["checksum"]
+            stamp
+            and not part.exists()
+            and record.get("offset") == source["size"]
+            and record.get("file_id") == stamp[2:4]
         ):
-            done_bytes += item["size"]
-            done_files += 1
-            continue
-        journal = chunks / hashlib.sha256(rel.encode()).hexdigest()
-        journal.mkdir(exist_ok=True)
-        identity = hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
-        if dest.is_file() and dest.stat().st_nlink > 1:
-            dest.unlink()
-        dest.touch(exist_ok=True)
-        pending_blocks = 0
-        for offset in range(0, item["size"], CHUNK):
-            size = min(CHUNK, item["size"] - offset)
-            mark = journal / f"{identity}.{offset}.json"
-            if mark.is_file():
-                with dest.open("rb") as inp:
-                    inp.seek(offset)
-                    buf = inp.read(size)
-                activity("校验断点", rel, len(buf))
-                try:
-                    recorded = json.loads(mark.read_text())
-                except (OSError, ValueError):
-                    recorded = None
-                if len(buf) == size and hashlib.sha256(buf).hexdigest() == recorded:
-                    done_bytes += size
-                    continue
-            pending_blocks += 1
-            jobs.append((rel, item, dest, offset, size, mark, verified_old))
-        remaining[rel] = pending_blocks
-        if not pending_blocks:
-            done_files += 1
-        if dest.stat().st_size > item["size"]:
-            with dest.open("r+b") as out:
-                out.truncate(item["size"])
-    reserve(sum(job[4] for job in jobs))
+            # Interrupted between the atomic rename and writing the completion receipt.
+            if source["size"] and checkpoint_offset(dest, record, source) == source["size"]:
+                record["complete"] = {**source, "fingerprint": stamp}
+        for old in (record.get("complete", {}), pending.get(name, {}), previous.get(name, {})):
+            if stamp and all(old.get(k) == v for k, v in source.items()) and old.get("fingerprint") == stamp:
+                manifest[name] = old
+                done += source["size"]
+                break
+        else:
+            if part.exists() and (not part.is_file() or part.stat().st_nlink != 1):
+                raise ValueError(f"非法断点文件 {name}")
+            offset = checkpoint_offset(part, record, source)
+            if part.exists() and part.stat().st_size != offset:
+                with part.open("r+b") as out:
+                    out.truncate(offset)
+            done += offset
+            jobs.append((name, dest, part, meta, source, offset))
+
+    reserve(total - done)
     report("传输", "")
 
-    def copy(job):
-        nonlocal done_bytes, new_bytes, written_bytes, done_files
-        rel, item, dest, offset, size, mark, verified_old = job
-        for attempt in range(3):
-            try:
-                if verified_old is not None:
-                    with verified_old.open("rb") as inp:
-                        inp.seek(offset)
-                        buf = inp.read(size)
-                else:
-                    buf = source.read(rel, item, offset, size)
-                if len(buf) != size:
-                    raise IOError(f"源文件短读 {rel}")
-                break
-            except (OSError, TimeoutError, subprocess.SubprocessError):
-                if attempt == 2:
-                    raise
-                time.sleep(2**attempt)
-        with dest.open("r+b", buffering=0) as out:
+    def copy_file(job):
+        nonlocal done, received
+        name, dest, part, meta, source, offset = job
+        src = origin / name
+        size = source["size"]
+        # Reopen and seek only on a transient FUSE error. Consecutive blocks use one open file.
+        with part.open("r+b" if part.exists() else "w+b") as out:
+            out.truncate(offset)
             out.seek(offset)
-            if out.write(buf) != size:
-                raise IOError("SSD 写入不足")
+            for attempt in range(3):
+                try:
+                    with src.open("rb") as inp:
+                        stat = os.fstat(inp.fileno())
+                        if (stat.st_size, stat.st_mtime_ns) != (size, source["mtime_ns"]):
+                            raise ValueError(f"传输期间源文件已更新 {name}")
+                        inp.seek(offset)
+                        while offset < size:
+                            if failed.is_set():
+                                return
+                            count = min(CHUNK, size - offset)
+                            buf = inp.read(count)
+                            if len(buf) != count:
+                                raise IOError(f"云盘短读 {name}")
+                            out.seek(offset)
+                            if out.write(buf) != count:
+                                raise IOError(f"SSD 写入不足 {name}")
+                            out.flush()
+                            os.fsync(out.fileno())
+                            next_offset = offset + count
+                            st = os.fstat(out.fileno())
+                            atomic_json(
+                                meta,
+                                dict(
+                                    source=source,
+                                    offset=next_offset,
+                                    file_id=[st.st_dev, st.st_ino],
+                                    last_block_size=count,
+                                    last_block_crc=zlib.crc32(buf),
+                                ),
+                            )
+                            offset = next_offset
+                            with lock:
+                                done += count
+                                received += count
+                                report("传输", name)
+                    break
+                except OSError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(2**attempt)
+            out.flush()
             os.fsync(out.fileno())
-        atomic_json(mark, hashlib.sha256(buf).hexdigest())
+        if part.stat().st_size != size:
+            raise IOError(f"SSD 文件大小不符 {name}")
+        os.replace(part, dest)
+        entry = dict(**source, fingerprint=fingerprint(dest))
+        atomic_json(meta, dict(complete=entry))
         with lock:
-            done_bytes += size
-            written_bytes += size
-            remaining[rel] -= 1
-            if not remaining[rel]:
-                done_files += 1
-            if verified_old is None:
-                new_bytes += size
-            report("传输", rel)
+            manifest[name] = entry
+            report("核验", name)
 
-    with ThreadPoolExecutor(max_workers=cfg["streams"]) as pool:
-        index = 0
-        while index < len(jobs):
-            with window(min(cfg["streams"], len(jobs) - index)) as count:
-                for _ in pool.map(copy, jobs[index : index + count]):
-                    pass
-                index += count
-    for rel, item in files.items():
-        report("校验", rel)
-        path = payload / rel
+    def copy(job):
+        if not failed.is_set():
+            try:
+                copy_file(job)
+            except Exception:
+                failed.set()
+                raise
+
+    if jobs:
+        with window(min(cfg["streams"], len(jobs))) as streams, ThreadPoolExecutor(streams) as pool:
+            for _ in pool.map(copy, jobs):
+                pass
+    if scan("复核云盘") != files:
+        raise ValueError("传输期间云盘文件集合或版本已变化，请重试")
+
+    # The manifest owns published files. Completion receipts also own files finished by an interrupted sync.
+    local = dict(walk_files(target))
+    sidecars = {name for name in local if name.endswith((".part", ".part.meta", ".part.meta.tmp"))}
+    obsolete = set(local) - files.keys() - sidecars - {MANIFEST}
+    for name in obsolete:
+        receipt = read_json(target / (name + ".part.meta")).get("complete", {})
         if (
-            path.stat().st_size != item["size"]
-            or digest(path, item["algorithm"], lambda size: activity("校验 SSD", rel, size))
-            != item["checksum"]
+            name not in previous
+            and name not in pending
+            and receipt.get("fingerprint") != fingerprint(local[name])
         ):
-            path.unlink(missing_ok=True)
-            journal = chunks / hashlib.sha256(rel.encode()).hexdigest()
-            if journal.exists():
-                shutil.rmtree(journal)
-            raise IOError(f"完整性校验失败 {rel}")
-        source.verify(rel, item)
-        manifest[rel] = {**item, "fingerprint": fingerprint(path)}
-        verified_files += 1
-        if rel.endswith(".index.json"):
-            for shard in set(json.loads(path.read_text(encoding="utf8")).get("weight_map", {}).values()):
-                if str(PurePosixPath(rel).parent / safe_relative(shard)) not in files:
+            raise ValueError(f"本地含未登记文件，请手动清理缓存 {name}")
+    for name in obsolete:
+        local[name].unlink()
+    for name, item in manifest.items():
+        dest = target / name
+        if fingerprint(dest) != item["fingerprint"]:
+            raise ValueError(f"已完成文件在发布前变化 {name}")
+        if name.endswith(".index.json"):
+            mapping = json.loads(dest.read_text(encoding="utf8")).get("weight_map")
+            if not isinstance(mapping, dict) or not mapping:
+                raise ValueError(f"分片索引缺少权重映射 {name}")
+            for shard in set(mapping.values()):
+                if str(PurePosixPath(name).parent / safe_relative(shard)) not in files:
                     raise ValueError(f"索引缺少权重分片 {shard}")
     atomic_json(
-        payload / MANIFEST, dict(format=1, model=cfg["model"], files=manifest, verified_at=time.time())
+        stage / MANIFEST,
+        dict(format=2, model=cfg["model"], op_id=cfg.get("op_id"), files=manifest, verified_at=time.time()),
     )
+    for name in sidecars:
+        local[name].unlink()
     report("待发布", "")
 
 
@@ -499,26 +356,10 @@ def main():
             raise IOError("本地 SSD 空间预留不足")
 
     try:
-        if cfg.get("drive_id"):
-            source = DriveSource(cfg["drive_id"])
-        elif cfg.get("remote"):
-            source = RcloneSource(cfg["remote"])
-        else:
-            root = Path(cfg["stage"]).parent.resolve()
-            origin = Path(cfg["source"]).resolve()
-            if origin.is_relative_to(root) or root.is_relative_to(origin):
-                raise ValueError("缓存与源目录重叠")
-            trusted = None
-            if cfg.get("trusted_manifest"):
-                publication = json.loads(Path(cfg["trusted_manifest"]).read_text(encoding="utf8"))
-                if (
-                    publication.get("format") != 1
-                    or publication.get("model") != cfg["model"]
-                    or not isinstance(publication.get("files"), dict)
-                ):
-                    raise ValueError("受信发布清单与模型或版本不符")
-                trusted = publication["files"]
-            source = FuseSource(origin, trusted)
+        root = Path(cfg["stage"]).parent.resolve()
+        origin = Path(cfg["source"]).resolve()
+        if origin.is_relative_to(root) or root.is_relative_to(origin):
+            raise ValueError("缓存与源目录重叠")
 
         @contextlib.contextmanager
         def window(limit):
@@ -529,7 +370,7 @@ def main():
             finally:
                 emit({"release_streams": count})
 
-        transfer(cfg, source, emit, reserve, window)
+        transfer(cfg, origin, emit, reserve, window)
     except Exception as exc:
         emit({"error": str(exc)})
         return 1

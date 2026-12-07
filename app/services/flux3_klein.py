@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 from PIL import Image
 
 from app.auth import build_file_url
-from app.core.residency import inspect_components, materialize_cpu_weights
+from app.core.residency import inspect_components, managed_state, materialize_cpu_weights
 from app.config import settings
 from app.core.media import cleanup_temp_files, resolve_media_source
 from app.core.model_cache import disk_sync_manager
@@ -159,7 +159,7 @@ class Flux3KleinService:
         gpu = vram_manager.get_gpu_stats(force=False)
         if not gpu.get("cuda_available"):
             return False
-        return float(gpu.get("vram_total_gb") or 0.0) < 36.0
+        return 0 < float(gpu.get("vram_total_gb") or 0.0) < 36.0
 
     def probe_state(self) -> Dict[str, Any]:
         parts = (
@@ -168,26 +168,19 @@ class Flux3KleinService:
             else {}
         )
         state = inspect_components(parts)
-        state["hook_counts"] = {
-            k: sum(
-                1 for m in v.modules() if getattr(m, "_hf_hook", None) or getattr(m, "_diffusers_hook", None)
-            )
-            for k, v in parts.items()
-            if v is not None
-        }
         state["offload_hooks"] = self._offload_mode
         if self._offload_mode:
-            if not all(state["hook_counts"].get(k, 0) for k in ("transformer", "vae", "text_encoder")):
-                state.update(
-                    in_vram=False,
-                    in_ram=False,
-                    evidence_status="unknown",
-                    device_detail="diffusers:hooks_incomplete",
-                )
-            elif state["in_vram"]:
-                state["device_detail"] = "cuda:managed_resident"
-            elif not state["in_ram"]:
-                state["device_detail"] = "diffusers:mixed"
+            # ComponentsManager installs its own Accelerate hook directly on each registered module.
+            hooks = getattr(self._manager, "model_hooks", None) or ()
+            attached = {
+                id(h.model)
+                for h in hooks
+                if h.hook is getattr(h.model, "_hf_hook", None) and str(h.hook.execution_device) == "cuda:0"
+            }
+            armed = self._should_use_cpu_offload() and all(
+                id(module) in attached for module in parts.values()
+            )
+            return managed_state(state, "cuda:auto_offload", armed)
         return state
 
     def _build_pipeline(self) -> None:
@@ -275,16 +268,13 @@ class Flux3KleinService:
                 status_code=409,
             )
         if not self.probe_state()["in_vram"] and torch.cuda.is_available():
-            if self._should_use_cpu_offload() and self._manager is not None and not self._offload_mode:
-                vram_manager.set_stage("绑定 L4 组件钩子")
+            if self._should_use_cpu_offload():
+                if self._manager is None:
+                    raise RuntimeError("FLUX 组件管理器缺失")
+                vram_manager.set_stage("绑定 L4 按需迁移钩子")
                 self._offload_mode = True
-
-                def require_manual_move(**kwargs):
-                    raise GatewayError(
-                        "residency_changed", "FLUX 组件已回迁，请手动重新加载显存", status_code=409
-                    )
-
-                self._manager.enable_auto_cpu_offload(device="cuda", offload_strategy=require_manual_move)
+                self._manager.enable_auto_cpu_offload(device="cuda:0")
+                return
             comps = ("transformer", "vae", "text_encoder")
             for idx, name in enumerate(comps):
                 vram_manager.set_stage(f"迁入显存 [{idx + 1}/{len(comps)}] {name}", 100.0 * idx / len(comps))
@@ -298,6 +288,13 @@ class Flux3KleinService:
             vram_manager.set_stage("将 FLUX.3 从显存退回系统内存")
             if self._offload_mode:
                 self._manager.disable_auto_cpu_offload()
+                # If enable() failed before publishing model_hooks, detach partially installed hooks too.
+                for name in ("transformer", "vae", "text_encoder"):
+                    module = getattr(self._pipe, name)
+                    if getattr(module, "_hf_hook", None) is not None:
+                        from accelerate.hooks import remove_hook_from_module
+
+                        remove_hook_from_module(module)
             for name in ("transformer", "vae", "text_encoder"):
                 getattr(self._pipe, name).to("cpu")
 

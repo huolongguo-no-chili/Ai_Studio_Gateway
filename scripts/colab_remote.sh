@@ -262,18 +262,12 @@ PY
 }
 
 cmd_deploy() {
-  local key
-  local -a storage_env=()
-  for key in AI_STUDIO_DRIVE_FOLDER_IDS AI_STUDIO_RCLONE_REMOTES AI_STUDIO_SOURCE_MANIFESTS; do
-    if [[ -n "${!key:-}" ]]; then storage_env+=(--env "${key}=${!key}"); fi
-  done
   local do_pull="${1:-1}"
   "${COLAB}" exec -s "${COLAB_SESSION}" --timeout 0 \
     --env "REPO_URL=${EFFECTIVE_REPO_URL}" \
     --env "REMOTE_DIR=${REMOTE_DIR}" \
     --env "REMOTE_PORT=${REMOTE_PORT}" \
     --env "API_KEY=${API_KEY}" \
-    "${storage_env[@]}" \
     --env "DO_PULL=${do_pull}" <<'PY'
 import os
 import subprocess

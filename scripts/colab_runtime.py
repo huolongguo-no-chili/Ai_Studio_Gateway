@@ -126,10 +126,10 @@ def wait_ready(proc, record, base, seconds):
         if proc.poll() is not None:
             raise RuntimeError(f"进程提前退出 {proc.returncode}")
         try:
-            r = requests.get(base + "/api/v1/system/ready", timeout=(2, 3), allow_redirects=False)
+            r = requests.get(base + "/api/v1/system/health/ping", timeout=(2, 3), allow_redirects=False)
             r.raise_for_status()
             obj = r.json()
-            if (obj.get("boot_id"), obj.get("commit")) == (record["boot"], record["commit"]):
+            if obj.get("status") == "ok" and obj.get("boot_id") == record["boot"]:
                 return
             last = "就绪实例身份不符"
         except (requests.RequestException, ValueError) as exc:

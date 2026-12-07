@@ -23,8 +23,9 @@ from app.config import settings
 from app.errors import GatewayError
 from app.schemas.common import DiskSyncStatus
 from app.workers.disk_transfer import (
-    DriveSource,
-    RcloneSource,
+    LEGACY_MANIFEST,
+    inventory,
+    read_json,
     MANIFEST,
     atomic_json,
     fingerprint,
@@ -134,6 +135,7 @@ class ModelDiskSyncManager:
         self._reserved = {}
         self._sources = {}
         self._refreshing = set()
+        self._source_checks = {}
 
     @contextlib.contextmanager
     def exclusive_runtime(self):
@@ -173,7 +175,45 @@ class ModelDiskSyncManager:
                 os.replace(backup, target)
                 sync_dir(root)
             stage = _child(root, ".gateway-transfer-" + mid)
+            legacy = target / LEGACY_MANIFEST
+            if legacy.is_file() and not legacy.is_symlink():
+                # Upgrade a published v1 snapshot using SSD evidence alone, including after a remount.
+                if not (target / MANIFEST).exists():
+                    old = self._validated_manifest(mid, target, LEGACY_MANIFEST, 1)
+                    if old:
+                        for item in old["files"].values():
+                            version = item.get("version")
+                            item["mtime_ns"] = (
+                                version[1] if isinstance(version, list) and len(version) == 5 else None
+                            )
+                        atomic_json(target / MANIFEST, {**old, "format": 2})
+                if (target / MANIFEST).is_file():
+                    legacy.unlink()
             if stage.is_dir():
+                claimed = read_json(stage / "operation.json").get("op_id")
+                published = self._validated_manifest(mid, target, MANIFEST, 2) if claimed else None
+                if published and published.get("op_id") == claimed:
+                    # The manifest rename committed before the supervisor died. Finish on SSD alone.
+                    _remove(root, stage.name)
+                    sync_dir(root)
+                    size = sum(item["size"] for item in published["files"].values())
+                    count = len(published["files"])
+                    self._sync_states[mid] = dict(
+                        _IDLE_SYNC_STATE,
+                        op_id=claimed,
+                        status="succeeded",
+                        phase="complete",
+                        progress_pct=100,
+                        committed_bytes=size,
+                        total_bytes=size,
+                        copied_gb=size / 1024**3,
+                        total_gb=size / 1024**3,
+                        verified_files=count,
+                        done_files=count,
+                        total_files=count,
+                        message="已恢复完整 SSD 快照",
+                    )
+                    continue
                 resume = stage / "progress.json"
                 try:
                     raw = json.loads(resume.read_bytes()) if not resume.is_symlink() else {}
@@ -196,13 +236,19 @@ class ModelDiskSyncManager:
         with self._lock:
             if model_id:
                 self._sources.pop(model_id, None)
+                self._source_checks.pop(model_id, None)
             else:
                 self._sources.clear()
+                self._source_checks.clear()
 
     def source_status(self, mid, refresh=False):
         with self._lock:
             old = self._sources.get(mid, {})
-            if refresh and mid not in self._refreshing:
+            if (
+                refresh
+                and mid not in self._refreshing
+                and time.monotonic() - self._source_checks.get(mid, -float("inf")) >= 60
+            ):
                 self._refreshing.add(mid)
                 threading.Thread(target=self._refresh_source, args=(mid,), daemon=True).start()
             return dict(old)
@@ -211,39 +257,16 @@ class ModelDiskSyncManager:
         try:
             snapshot = self._manifest(mid)
             spec = settings.model_specs[mid]
-            drive_id = json.loads(os.getenv("AI_STUDIO_DRIVE_FOLDER_IDS", "{}")).get(mid)
-            remote = json.loads(os.getenv("AI_STUDIO_RCLONE_REMOTES", "{}")).get(mid)
-            if drive_id or remote:
-                source = DriveSource(drive_id) if drive_id else RcloneSource(remote)
-                listing = source.inventory(
-                    spec.required_files if mid in ("minimax_h3", "bs_roformer") else None
+            data = dict(settings.check_model_disk_status(mid, force=True))
+            if snapshot and data["disk_ready"]:
+                listing = inventory(
+                    spec.directory, spec.required_files if mid in ("minimax_h3", "bs_roformer") else None
                 )
-                missing = sorted(set(spec.required_files) - listing.keys())
-                data = dict(disk_ready=bool(listing) and not missing, missing_files=missing)
-                if snapshot:
-                    previous = snapshot["files"]
-                    data["update_available"] = listing.keys() != previous.keys() or any(
-                        any(old.get(k) != listing[name].get(k) for k in ("id", "size", "version", "checksum"))
-                        for name, old in previous.items()
-                    )
-            else:
-                data = dict(settings.check_model_disk_status(mid, force=True))
-            if snapshot and data["disk_ready"] and not (drive_id or remote):
-                source = settings.model_specs[mid].directory
-                expected = snapshot["files"]
-                selected = mid in ("minimax_h3", "bs_roformer")
-                actual = (
-                    {k: source / k for k in settings.model_specs[mid].required_files}
-                    if selected
-                    else dict(walk_files(source))
+                previous = snapshot["files"]
+                data["update_available"] = listing.keys() != previous.keys() or any(
+                    any(previous[name].get(k) != v for k, v in source.items())
+                    for name, source in listing.items()
                 )
-                known = all(
-                    isinstance(v["version"], list) and len(v["version"]) == 5 for v in expected.values()
-                )
-                if known:
-                    data["update_available"] = set(actual) != set(expected) or any(
-                        fingerprint(actual[k]) != v["version"] for k, v in expected.items()
-                    )
             with self._lock:
                 self._sources[mid] = data
         except Exception as exc:
@@ -252,6 +275,7 @@ class ModelDiskSyncManager:
         finally:
             with self._lock:
                 self._refreshing.discard(mid)
+                self._source_checks[mid] = time.monotonic()
 
     @contextlib.contextmanager
     def hold(self, *models):
@@ -307,23 +331,28 @@ class ModelDiskSyncManager:
         return {mid: self.get_sync_state(mid) for mid in keys}
 
     def _manifest(self, mid):
-        target = _child(get_cache_root(), mid)
-        manifest = target / MANIFEST
+        root = get_cache_root()
+        if _child(root, ".gateway-transfer-" + mid).exists():
+            return None
+        return self._validated_manifest(mid, _child(root, mid), MANIFEST, 2)
+
+    def _validated_manifest(self, mid, target, filename, version):
+        manifest = target / filename
         try:
             if manifest.is_symlink():
                 return None
             data = json.loads(manifest.read_bytes())
-            if data.get("model") != mid or data.get("format") != 1:
+            if data.get("model") != mid or data.get("format") != version:
                 return None
             files = data["files"]
             if not files or not set(settings.model_specs[mid].required_files).issubset(files):
                 return None
-            actual = {name for name, _ in walk_files(target) if name != MANIFEST}
+            actual = {name for name, _ in walk_files(target) if name != filename}
             if actual != files.keys():
                 return None
             for rel, item in files.items():
                 path = target / safe_relative(rel)
-                if fingerprint(path) != item["fingerprint"]:
+                if fingerprint(path) != item["fingerprint"] or item["size"] != item["fingerprint"][0]:
                     return None
             return data
         except (ValueError, KeyError, OSError, TypeError):
@@ -402,6 +431,7 @@ class ModelDiskSyncManager:
             stage = _child(root, ".gateway-transfer-" + mid)
             stage.mkdir(exist_ok=True)
             list(walk_files(stage))
+            atomic_json(stage / "operation.json", {"op_id": op})
             if target.exists():
                 list(walk_files(target))
             spec = settings.model_specs[mid]
@@ -410,15 +440,13 @@ class ModelDiskSyncManager:
                 raise ValueError("源目录与本地缓存重叠")
             cfg = dict(
                 model=mid,
+                op_id=op,
                 source=str(source),
                 local=str(target),
                 stage=str(stage),
                 required=spec.required_files,
                 selected=spec.required_files if mid in ("minimax_h3", "bs_roformer") else None,
                 streams=4,
-                trusted_manifest=json.loads(os.getenv("AI_STUDIO_SOURCE_MANIFESTS", "{}")).get(mid),
-                drive_id=json.loads(os.getenv("AI_STUDIO_DRIVE_FOLDER_IDS", "{}")).get(mid),
-                remote=json.loads(os.getenv("AI_STUDIO_RCLONE_REMOTES", "{}")).get(mid),
             )
             publish_state(phase="scanning", message="核对源文件与可恢复分块")
             proc = subprocess.Popen(
@@ -484,8 +512,9 @@ class ModelDiskSyncManager:
                 elif "reserve" in info:
                     with self._lock:
                         free = shutil.disk_usage(root).free - sum(self._reserved.values())
-                        if free < info["reserve"] + _MIN_FREE_RESERVE_BYTES:
-                            raise IOError("SSD 空间不足，已保留断点")
+                        if info["reserve"] and free < info["reserve"] + _MIN_FREE_RESERVE_BYTES:
+                            hint = "；旧版断点可通过手动清理缓存回收" if (stage / "payload").is_dir() else ""
+                            raise IOError("SSD 空间不足，已保留断点" + hint)
                         self._reserved[mid] = info["reserve"]
                     proc.stdin.write("ok\n")
                     proc.stdin.flush()
@@ -500,20 +529,17 @@ class ModelDiskSyncManager:
                 if event.is_set():
                     raise InterruptedError()
                 self._sync_states[mid].update(phase="publishing", message="正在提交完整快照")
-            _remove(root, backup.name)
-            if target.exists():
-                os.replace(target, backup)
-            try:
-                os.replace(stage / "payload", target)
-            except OSError:
-                if backup.exists():
-                    os.replace(backup, target)
-                raise
-            sync_dir(root)
+            os.replace(stage / MANIFEST, target / MANIFEST)
+            sync_dir(target)
             _remove(root, backup.name)
             _remove(root, stage.name)
             publish_state(
-                status="succeeded", phase="complete", progress_pct=100, eta_sec=0, message="本地 SSD 已验证"
+                status="succeeded",
+                phase="complete",
+                progress_pct=100,
+                eta_sec=0,
+                speed_mb_s=0,
+                message="本地 SSD 已验证",
             )
             with self._lock:
                 self._sources[mid] = {"disk_ready": True, "missing_files": []}

@@ -19,12 +19,13 @@ before(async () => { browser = await chromium.launch(); });
 after(async () => { await browser?.close(); });
 
 async function openConsole(t, handleApi, health = {}, models = {}, activeTasks = () => []) {
-  const page = await browser.newPage();
+  const context = await browser.newContext();
+  const page = await context.newPage();
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
-  t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
+  t.after(async () => { await context.close(); assert.deepEqual(errors, []); });
   page.setDefaultTimeout(5000);
-  await page.route("**/*", route => {
+  await page.context().route("**/*", route => {
     const url = new URL(route.request().url());
     if (url.hostname !== "gateway.test") return route.abort();
     if (url.pathname === "/api/v1/system/health") {
@@ -225,4 +226,38 @@ test("reload restores both active tasks for one model and cancels only the selec
   await page.waitForFunction(()=>document.querySelector("#workspaceTaskChoice").hidden);
   assert.deepEqual(stops,["queued-two"]);
   assert.ok(await page.locator("#btnCancelLiveTask").isVisible());
+});
+
+test("an origin-scoped key survives reload and follows edits in another tab", async t => {
+  const page = await openConsole(t, route => route.fulfill({json:{tasks:[]}}), {}, {
+    flux3_klein:{device_detail:"cuda:auto_offload"},
+    minimax_h3:{device_detail:"comfyui:managed_vram"},
+  });
+  const key = "local-fixture-secret";
+  const box = page.locator("#apiKeyInput");
+  await box.fill(key);
+  await page.reload();
+  assert.equal(await box.inputValue(), key);
+  await page.getByText("受管显存（按需迁移）", {exact:true}).first().waitFor();
+  assert.equal(await page.getByText("受管显存（按需迁移）", {exact:true}).count(), 2);
+  const other = await page.context().newPage();
+  try {
+    const requests = [];
+    other.on("request", r => { if (r.url().includes("/api/")) requests.push(r); });
+    await other.goto("http://gateway.test/");
+    assert.equal(await other.locator("#apiKeyInput").inputValue(), key);
+    const active = requests.find(r => r.url().endsWith("/api/v1/tasks?active=true"));
+    assert.equal(active.headers()["x-api-key"], key);
+    assert.ok(requests.every(r => !r.url().includes(key) && !r.url().includes("/system/session")));
+    await page.route(/\/api\/v1\/system\/(health|models)(\?|$)/, r =>
+      r.fulfill({status:401, json:{error:{message:"unauthorized"}}})
+    );
+    await other.locator("#apiKeyInput").fill("");
+    await page.waitForFunction(() => document.getElementById("apiKeyInput").value === "");
+    await page.waitForFunction(() => !document.getElementById("overviewModelsGrid").textContent.includes("受管显存"));
+    await page.reload();
+    assert.equal(await box.inputValue(), "");
+  } finally {
+    await other.close();
+  }
 });

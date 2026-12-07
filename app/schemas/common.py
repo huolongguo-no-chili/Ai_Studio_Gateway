@@ -78,6 +78,7 @@ class DiskClearRequest(BaseModel):
 
 class DiskSyncStatus(BaseModel):
     seq: int = 0
+    scanned_files: int = 0
     scanned_bytes: int = 0
     phase: Optional[str] = None
     total_bytes: int = 0
@@ -143,6 +144,7 @@ class SystemHealthResponse(BaseModel):
     resident_since: Optional[float] = None
     vram_models: List[str] = Field(default_factory=list)
     ram_models: List[str] = Field(default_factory=list)
+    uncertain_models: List[str] = Field(default_factory=list)
     busy: bool = False
     active_model: Optional[str] = None
     busy_detail: Optional[str] = None
@@ -187,6 +189,7 @@ class ModelsListResponse(BaseModel):
     resident_model: Optional[str] = None
     vram_models: List[str] = Field(default_factory=list)
     ram_models: List[str] = Field(default_factory=list)
+    uncertain_models: List[str] = Field(default_factory=list)
     models: List[ModelStatusItem]
 
 

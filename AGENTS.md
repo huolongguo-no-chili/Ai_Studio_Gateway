@@ -23,7 +23,7 @@
   - `系统内存 RAM` → 手动「加载显存」（`POST /api/v1/system/vram/preload`）；**严禁绕过内存直接加载显存**（未在 RAM 抛 `409 ram_required`）；显存卸下（`POST /api/v1/system/vram/unload`）默认 `keep_in_ram=True` 安全退回系统内存保留。
 - **彻底禁止自动卸载与多模型共存**：系统内存（RAM）与 GPU 显存（VRAM）均支持**多模型同时驻留且不限制数量**，绝不自动卸载任何已加载模型；余量不足时抛 `409` 并明确列出当前占用模型，由用户手动「退回内存」或「卸载内存」；发起推理时目标模型必须已在 GPU 显存中，未就绪直接拦截抛 `409`（不做隐式加载或切换）。
 - **物理探针防假状态**：6 模型均须注册 `state_probe`；`health`/`models` 先执行 `vram_manager.reconcile_all_states()` 并透出 `vram_models`、`ram_models`、`device_detail` 与 `disk_ops`；`preload`/`preload_ram` 加载后须经探针验收，未生效直接抛 `500`；单模型「未加载 / 内存常驻 / 显存驻留」严格三态互斥。
-- **ComfyUI 显存自适应**：总显存 `≥ 36 GB`（A100/G4）自动加 `--highvram` 锁显存；22.5 GB L4 禁开 `--highvram` 防 `VAEDecode` 峰值 OOM，若 UNET 被移回 RAM（`torch_vram < 3.0 GB`）须如实报 `in_ram=True`（`comfyui:ram_cache`）。
+- **按卡型核验显存就绪**。总显存达到 36 GiB 时核验全量 CUDA 驻留，ComfyUI 使用 `--highvram`。低于 36 GiB 时，手动激活的 FLUX.3 与 MiniMax-H3 可使用受管显存。FLUX 核验三个组件的 CUDA 迁移钩子，H3 核验本进程已激活的权重句柄。探针同时返回物理设备字节分布。显式退回 RAM 后，下一次推理必须重新手动激活。
 - **零阻塞、防隧道超时与任务可中断**：Drive FUSE 检查带 60s 缓存并走 `run_in_threadpool`；资源装卸走 `async_mode: true`（202 + 2s 轮询，实时回报 `progress_pct`）；Web 控制台 6 模型默认 `sync: false` 避开 Cloudflare 100s 超时（不改后端 REST 默认值）；支持 `POST /api/v1/tasks/{task_id}/cancel` 停止排队中或运行中任务（ComfyUI `/interrupt`、FLUX.3 步间回调、Hy-MT3 `StoppingCriteria`、音频检查点）；动态解析 `X-Forwarded-Proto`/`Host` 拼装带鉴权的产物与轮询链接。
 - **全链路任务留痕**：同步（`record_sync`）与异步请求统一写入 `task_manager`，记录 `endpoint`、`mode`、脱敏后 `request_details`（Base64 转体积摘要）、`timeline`、`vram_snapshot` 与 `result`/`error`，终态涵盖 `succeeded` / `failed` / `cancelled`。
 
