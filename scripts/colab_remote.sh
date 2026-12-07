@@ -5,6 +5,21 @@
 
 set -euo pipefail
 
+is_windows() {
+  case "$(uname -s 2>/dev/null || true)" in
+    MINGW*|MSYS*|CYGWIN*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+if is_windows; then
+  # 防止 Windows Git Bash (MSYS2) 自动将 /content/... 等远端 Linux 路径改写为本地 Windows 路径
+  export MSYS_NO_PATHCONV=1
+  export MSYS2_ARG_CONV_EXCL="*"
+  export PYTHONUTF8=1
+  export PYTHONIOENCODING=utf-8
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
@@ -22,16 +37,54 @@ fi
 
 find_colab() {
   local cand=""
+  local uv_bin_dir=""
+  if command -v uv >/dev/null 2>&1; then
+    uv_bin_dir="$(uv tool dir --bin 2>/dev/null || true)"
+  fi
   for cand in \
     "${COLAB_BIN:-}" \
     "$(command -v colab 2>/dev/null || true)" \
-    "${HOME}/.local/bin/colab"; do
+    "${HOME}/.local/bin/colab" \
+    "${HOME}/.local/bin/colab.exe" \
+    "${UV_TOOL_BIN_DIR:-}/colab" \
+    "${UV_TOOL_BIN_DIR:-}/colab.exe" \
+    "${uv_bin_dir}/colab" \
+    "${uv_bin_dir}/colab.exe" \
+    "${HOME}/scoop/persist/uv/tools/shims/colab.exe" \
+    "${HOME}/scoop/shims/colab.exe"; do
     if [[ -n "${cand}" && -x "${cand}" ]]; then
       echo "${cand}"
       return 0
     fi
   done
   echo "错误：未找到 colab CLI，请先执行：uv tool install google-colab-cli" >&2
+  return 1
+}
+
+find_colab_python() {
+  local cand=""
+  local uv_tool_dir=""
+  if command -v uv >/dev/null 2>&1; then
+    uv_tool_dir="$(uv tool dir 2>/dev/null || true)"
+  fi
+  local real_dir=""
+  real_dir="$(dirname "$(realpath "${COLAB}" 2>/dev/null || echo "${COLAB}")")"
+  for cand in \
+    "${real_dir}/python" \
+    "${real_dir}/python.exe" \
+    "${uv_tool_dir}/google-colab-cli/bin/python" \
+    "${uv_tool_dir}/google-colab-cli/Scripts/python.exe" \
+    "${UV_TOOL_DIR:-}/google-colab-cli/bin/python" \
+    "${UV_TOOL_DIR:-}/google-colab-cli/Scripts/python.exe" \
+    "${HOME}/.local/share/uv/tools/google-colab-cli/bin/python" \
+    "${HOME}/scoop/persist/uv/tools/versions/google-colab-cli/Scripts/python.exe" \
+    "${APPDATA:-}/uv/tools/google-colab-cli/Scripts/python.exe" \
+    "${LOCALAPPDATA:-}/uv/tools/google-colab-cli/Scripts/python.exe"; do
+    if [[ -n "${cand}" && -x "${cand}" ]]; then
+      echo "${cand}"
+      return 0
+    fi
+  done
   return 1
 }
 
@@ -123,12 +176,8 @@ cmd_attach() {
   local target_session="${1:-${COLAB_SESSION}}"
   local target_endpoint="${2:-}"
   local colab_py=""
-  colab_py="$(dirname "$(realpath "${COLAB}" 2>/dev/null || echo "${COLAB}")")/python"
-  if [[ ! -x "${colab_py}" ]]; then
-    colab_py="${HOME}/.local/share/uv/tools/google-colab-cli/bin/python"
-  fi
-  if [[ ! -x "${colab_py}" ]]; then
-    echo "错误：未找到 google-colab-cli 内部 Python 环境: ${colab_py}" >&2
+  if ! colab_py="$(find_colab_python)"; then
+    echo "错误：未找到 google-colab-cli 内部 Python 环境，请确认已通过 uv tool install google-colab-cli 安装。" >&2
     return 1
   fi
 
@@ -162,16 +211,22 @@ else:
         print(f"  - endpoint={a.endpoint}  accelerator={a.accelerator}  variant={a.variant}", file=sys.stderr)
     raise SystemExit(1)
 
+def _enum_str(val, default=""):
+    if val is None:
+        return default
+    return str(getattr(val, "value", val))
+
 info = chosen.runtime_proxy_info
+raw_shape = getattr(chosen, "machine_shape", getattr(chosen, "shape", "STANDARD"))
 sess = SessionState(
     name=session_name,
     token=info.token,
     url=info.url,
     endpoint=chosen.endpoint,
     token_expires_at=info.expires_at(),
-    variant=str(chosen.variant),
-    accelerator=str(chosen.accelerator),
-    machine_shape=str(getattr(chosen, "shape", "STANDARD")),
+    variant=_enum_str(chosen.variant, "DEFAULT"),
+    accelerator=_enum_str(chosen.accelerator, "NONE"),
+    machine_shape=_enum_str(raw_shape, "STANDARD"),
 )
 state.store.add(sess)
 print(f"[OK] 已接管云端运行时并绑定为会话 '{session_name}'")
@@ -387,15 +442,22 @@ cmd_tunnel() {
   fi
   echo "正在建立本地端口转发：http://127.0.0.1:${local_port}/ -> Colab(${COLAB_SESSION}):${REMOTE_PORT}"
   echo "按 Ctrl+C 结束转发。"
+  local known_hosts="/dev/null"
+  if is_windows; then
+    known_hosts="NUL"
+  fi
   exec ssh -N \
     -L "127.0.0.1:${local_port}:127.0.0.1:${REMOTE_PORT}" \
     -o "StrictHostKeyChecking=no" \
-    -o "UserKnownHostsFile=/dev/null" \
-    -o "ProxyCommand=${COLAB} ssh --proxy-mode -s ${COLAB_SESSION}" \
+    -o "UserKnownHostsFile=${known_hosts}" \
+    -o "ProxyCommand=\"${COLAB}\" ssh --proxy-mode -s ${COLAB_SESSION}" \
     root@colab
 }
 
 case "${1:-help}" in
+  version)
+    "${COLAB}" version
+    ;;
   whoami)
     "${COLAB}" whoami
     ;;
