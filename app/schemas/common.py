@@ -176,12 +176,18 @@ class TaskTimelineEvent(BaseModel):
     message: str
 
 
+class TaskProgress(BaseModel):
+    stage: str
+    progress_pct: Optional[float] = Field(default=None, ge=0, le=100)
+
+
 class TaskInfoResponse(BaseModel):
     task_id: str
     model: str
     mode: Literal["async", "sync"] = "async"
     endpoint: Optional[str] = None
     status: Literal["queued", "running", "succeeded", "failed", "cancelled"]
+    progress: Optional[TaskProgress] = None
     created_at: float
     started_at: Optional[float] = None
     finished_at: Optional[float] = None

@@ -191,6 +191,7 @@ class VRAMManager:
         self._ram_models: Dict[str, float] = {}
         self._busy: bool = False
         self._active_model: Optional[str] = None
+        self._active_task_id: Optional[str] = None
         self._active_stage: Optional[str] = None
         self._active_progress_pct: Optional[float] = None
         self._loaders: Dict[str, Callable[[], None]] = {}
@@ -257,17 +258,22 @@ class VRAMManager:
 
     def set_stage(self, stage: Optional[str], progress_pct: Optional[float] = None) -> None:
         """实时更新当前正在执行的加载/迁移/推理阶段文案与 0-100 进度百分比（未传百分比时清零旧值防假死）。"""
-        self._active_stage = stage
-        if progress_pct is not None:
-            self._active_progress_pct = round(max(0.0, min(100.0, float(progress_pct))), 1)
-        else:
-            self._active_progress_pct = None
+        pct = None if progress_pct is None else round(max(0.0, min(100.0, float(progress_pct))), 1)
+        with self._state_lock:
+            self._active_stage = stage
+            self._active_progress_pct = pct
         with self._op_lock:
             if self._resource_op.get("status") == "running" and self._op_base_message:
                 self._resource_op["message"] = (
                     f"{self._op_base_message} · {stage}" if stage else self._op_base_message
                 )
-                self._resource_op["progress_pct"] = self._active_progress_pct
+                self._resource_op["progress_pct"] = pct
+
+    def get_task_progress(self, task_id: str) -> Optional[Dict[str, Any]]:
+        with self._state_lock:
+            if task_id != self._active_task_id or self._active_stage is None:
+                return None
+            return {"stage": self._active_stage, "progress_pct": self._active_progress_pct}
 
     def probe_model_state(self, model_id: str) -> Dict[str, Any]:
         """向具体模型服务探测真实物理驻留状态（支持多模型同时在 VRAM 或 RAM 共存）。"""
@@ -490,8 +496,10 @@ class VRAMManager:
         try:
             self._busy = True
             self._active_model = model_id
-            self._active_stage = None
-            self._active_progress_pct = None
+            with self._state_lock:
+                self._active_task_id = task_id
+                self._active_stage = None
+                self._active_progress_pct = None
             try:
                 # 推理前实时探针校验：必须已手动加载至显存，绝不隐式加载或卸载其他模型
                 probe_res = self.probe_model_state(model_id)
@@ -525,8 +533,10 @@ class VRAMManager:
             finally:
                 self._busy = False
                 self._active_model = None
-                self._active_stage = None
-                self._active_progress_pct = None
+                with self._state_lock:
+                    self._active_task_id = None
+                    self._active_stage = None
+                    self._active_progress_pct = None
         finally:
             self._lock.release()
 

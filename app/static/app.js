@@ -563,7 +563,6 @@
       renderOverview(health, latency);
       if (MODELS[appState.route]) {
         updateWorkspaceStatusBadge(appState.route);
-        syncActiveRunStageText(appState.route);
       }
       if (showToast) toast("节点状态已刷新", "ok");
     } catch (err) {
@@ -783,18 +782,7 @@
     const cachedGb = Number((meta && meta.local_cached_gb) || 0);
     const sync = (appState.diskOps && appState.diskOps[id]) || (meta && meta.disk_sync) || null;
     const isSyncing = Boolean(sync && sync.status === "running");
-
-    if (sync && sync.status === "failed") {
-      const reason = sync.error || sync.message || "未知错误，请检查后端日志";
-      return `
-        <div class="stage-progress-box error" title="${esc(reason)}">
-          <div class="stage-progress-head">
-            <span class="stage-progress-label">拉取磁盘失败：${esc(reason)}</span>
-            <span class="stage-progress-meta">可重试</span>
-          </div>
-        </div>
-      `;
-    }
+    const syncFailed = sync?.status === "failed";
 
     const op = appState.resourceOp;
     const opRunning = Boolean(op && op.status === "running");
@@ -822,20 +810,23 @@
       if (isSyncing) {
         const pct = Math.round(Number(sync.progress_pct || 0));
         diskBtn = `<button type="button" class="res-btn disk-syncing" data-cancel-disk-sync="${id}" title="点击取消拉取（已落盘文件保留，下次可续传）">取消拉取 ${pct}%</button>`;
-      } else if (localDiskReady) {
+      } else if (!localDiskReady || syncFailed) {
+        if (driveReady) {
+          const label = syncFailed ? "重试拉取" : (cachedGb > 0 ? "继续拉取" : "拉取到磁盘");
+          const blocked = inRam || inVram || (opRunning && op.model === id);
+          const tip = blocked ? "请先完成资源操作并卸载该模型" : "从 Google Drive 拉取至本地 SSD，复用已完成的文件";
+          diskBtn = `<button type="button" class="res-btn" data-sync-disk="${id}" ${blocked ? "disabled" : ""} title="${esc(tip)}">${label}</button>`;
+        } else {
+          diskBtn = `<button type="button" class="res-btn unready" data-sync-disk="${id}" title="未检测到 Google 云盘权重文件，点击查看缺失详情">云盘缺失</button>`;
+        }
+      }
+      if (!isSyncing && (localDiskReady || syncFailed || cachedGb > 0)) {
         const cantClear = inRam || inVram || opLocked;
         const tip = inRam || inVram
           ? "请先点击「卸载内存」后再清理本地磁盘缓存"
-          : (busyTip || "已落盘到本地高速 SSD，点击可清理本地缓存腾出磁盘空间（不删云盘原文件）");
-        diskBtn = `<button type="button" class="res-btn disk-ready" data-clear-disk="${id}" ${cantClear ? "disabled" : ""} title="${esc(tip)}">已落盘</button>`;
-      } else if (driveReady) {
-        const label = cachedGb > 0 ? "继续拉取" : "拉取到磁盘";
-        const tip = cachedGb > 0
-          ? `本地已缓存 ${cachedGb.toFixed(2)} GB，点击断点续传拉取剩余权重到本地 SSD`
-          : "从 Google Drive 多并发高速拉取到本地 SSD 磁盘（落盘后方可入驻内存）";
-        diskBtn = `<button type="button" class="res-btn" data-sync-disk="${id}" title="${esc(tip)}">${label}</button>`;
-      } else {
-        diskBtn = `<button type="button" class="res-btn unready" data-sync-disk="${id}" title="未检测到 Google 云盘权重文件，点击查看缺失详情">云盘缺失</button>`;
+          : (busyTip || "清理该模型的本地 SSD 缓存，保留云盘原文件");
+        const label = localDiskReady && !syncFailed ? "已落盘" : "清理缓存";
+        diskBtn += `<button type="button" class="res-btn${localDiskReady ? " disk-ready" : ""}" data-clear-disk="${id}" ${cantClear ? "disabled" : ""} title="${esc(tip)}">${label}</button>`;
       }
     }
 
@@ -1118,7 +1109,9 @@
         body: JSON.stringify({ model: modelId }),
       });
       if (!resp.ok) throw new Error(await parseErrorResponse(resp));
-      toast(`正在取消 ${name} 的本地磁盘拉取...`);
+      const data = await resp.json();
+      if (data.sync) appState.diskOps[modelId] = data.sync;
+      toast(data.cancelled ? `正在取消 ${name} 的本地磁盘拉取...` : `${name} 当前没有正在拉取的任务`);
       await refreshAllStatus(false, false);
     } catch (err) {
       toast(err.message, "err");
@@ -2188,9 +2181,9 @@
     const det = $("wsSettingsRoot").querySelector("details.adv-group");
     if (det && prevOpen) det.open = true;
 
+    renderResultPanel(modelId);
     bindWorkspaceEvents(modelId);
     renderApiDocs(modelId);
-    renderResultPanel(modelId);
     syncRunButtonState(modelId);
   }
 
@@ -2719,16 +2712,17 @@
   }
 
   /* ================= 运行与异步轮询 ================= */
-  function syncRunButtonState(modelId) {
-    const btn = $("btnRunModel");
-    if (!btn) return;
-    const run = appState.runs[modelId];
-    const running = run && (run.status === "submitting" || run.status === "queued" || run.status === "running");
-    btn.disabled = Boolean(running);
+  function isRunActive(run) {
+    return ["submitting", "queued", "running"].includes(run?.status);
   }
 
-  function clearRunTimers(modelId) {
-    const run = appState.runs[modelId];
+  function syncRunButtonState(modelId) {
+    if (appState.route !== modelId) return;
+    const btn = $("btnRunModel");
+    if (btn) btn.disabled = isRunActive(appState.runs[modelId]);
+  }
+
+  function clearRunTimers(run) {
     if (!run) return;
     if (run.timerId) clearInterval(run.timerId);
     if (run.pollId) clearInterval(run.pollId);
@@ -2736,9 +2730,7 @@
     run.pollId = null;
   }
 
-  async function runCurrentModel() {
-    const modelId = appState.route;
-    if (!MODELS[modelId]) return;
+  function prepareRunRequest(modelId) {
     const spec = MODELS[modelId];
     const { payload, files } = buildRequestBundle(modelId, false);
 
@@ -2779,9 +2771,6 @@
       }
     }
 
-    const realFiles = files.filter((f) => !f.placeholder && f.file);
-    const useMultipart = realFiles.length > 0;
-
     // 方案 A（纯手动守门）：推理前强制检查模型已手动加载到 GPU 显存，绝不做隐式加载或自动卸载
     const meta = appState.modelsMeta[modelId];
     if (meta && !meta.in_vram && !meta.resident) {
@@ -2796,23 +2785,18 @@
       return;
     }
 
-    const curOp = appState.resourceOp;
-    const curHealth = appState.health || {};
-    if (curOp && curOp.status === "running") {
-      toast(`提示：后台正在执行资源调度，本任务已入队排队等待（可在队列或下方随时停止）`);
-    } else if (curHealth.busy && curHealth.active_model) {
-      const busyName = MODELS[curHealth.active_model] ? MODELS[curHealth.active_model].shortName : curHealth.active_model;
-      toast(`提示：当前 GPU 正在执行 ${busyName}，本任务已入队等待（随时可点击停止）`);
-    }
+    return { payload, files: files.filter((f) => !f.placeholder && f.file) };
+  }
 
-    setOutputTab("result");
-    clearRunTimers(modelId);
-
+  async function runCurrentModel() {
+    const modelId = appState.route;
+    const spec = MODELS[modelId];
+    if (!spec || isRunActive(appState.runs[modelId])) return;
     const runObj = {
       status: "submitting",
       startedAt: Date.now(),
       taskId: null,
-      stageText: "正在提交任务至云端队列...",
+      stageInfo: computeLiveStageInfo(null),
       data: null,
       rawText: null,
       rawFormat: null,
@@ -2820,22 +2804,24 @@
       timerId: null,
       pollId: null,
     };
-    appState.runs[modelId] = runObj;
-    syncRunButtonState(modelId);
-    renderResultPanel(modelId);
-
-    runObj.timerId = setInterval(() => {
-      if (appState.route === modelId) {
+    try {
+      const request = prepareRunRequest(modelId);
+      if (!request) return;
+      const { payload, files } = request;
+      appState.runs[modelId] = runObj;
+      setOutputTab("result");
+      syncRunButtonState(modelId);
+      renderResultPanel(modelId);
+      runObj.timerId = setInterval(() => {
+        if (appState.route !== modelId) return;
         const el = $("wsResultRoot").querySelector(".timer-mono");
         if (el) el.textContent = fmtDuration((Date.now() - runObj.startedAt) / 1000);
-      }
-    }, 500);
+      }, 500);
 
-    try {
       let fetchOpts;
-      if (useMultipart) {
+      if (files.length) {
         const fd = new FormData();
-        realFiles.forEach((f) => fd.append(f.field, f.file, f.filename));
+        files.forEach((f) => fd.append(f.field, f.file, f.filename));
         Object.entries(payload).forEach(([k, v]) => {
           if (v === undefined || v === null || v === "") return;
           fd.append(k, typeof v === "object" ? JSON.stringify(v) : String(v));
@@ -2855,67 +2841,40 @@
       const ctype = (resp.headers.get("content-type") || "").toLowerCase();
       if (resp.status === 202) {
         const task = await resp.json();
-        runObj.status = task.status || "queued";
-        runObj.taskId = task.task_id;
-        if (appState.route === modelId) renderResultPanel(modelId);
-        startTaskPolling(modelId, task.task_id);
-        refreshAllStatus();
+        if (!task.task_id) throw new Error("服务端返回的任务缺少任务 ID");
+        updateRunFromTask(modelId, runObj, task);
         return;
       }
 
-      clearRunTimers(modelId);
-      runObj.status = "succeeded";
       if (ctype.includes("application/json")) runObj.data = await resp.json();
       else { runObj.rawText = await resp.text(); runObj.rawFormat = payload.response_format || "text"; }
+      clearRunTimers(runObj);
+      runObj.status = "succeeded";
       syncRunButtonState(modelId);
       if (appState.route === modelId) renderResultPanel(modelId);
       refreshAllStatus();
       toast(`${spec.shortName} 执行完成`, "ok");
     } catch (err) {
-      clearRunTimers(modelId);
+      if (runObj.taskId) {
+        toast(`任务 ${runObj.taskId} 已受理，显示失败：${err.message}`, "err");
+        return;
+      }
+      clearRunTimers(runObj);
       runObj.status = "failed";
       runObj.error = err.message;
+      appState.runs[modelId] = runObj;
       syncRunButtonState(modelId);
       if (appState.route === modelId) renderResultPanel(modelId);
       toast("执行失败", "err");
     }
   }
 
-  function computeLiveStageInfo(modelId, runObj, task) {
-    const h = appState.health || {};
-    if (sync && sync.status === "failed") {
-      const reason = sync.error || sync.message || "未知错误，请检查后端日志";
-      return `
-        <div class="stage-progress-box error" title="${esc(reason)}">
-          <div class="stage-progress-head">
-            <span class="stage-progress-label">拉取磁盘失败：${esc(reason)}</span>
-            <span class="stage-progress-meta">可重试</span>
-          </div>
-        </div>
-      `;
+  function computeLiveStageInfo(task) {
+    if (!task) return { text: "正在提交请求，等待服务端响应...", pct: null };
+    if (task.status === "running" && task.progress?.stage) {
+      return { text: task.progress.stage, pct: task.progress.progress_pct ?? null };
     }
-
-    const op = appState.resourceOp;
-    if (h.busy && h.active_model === modelId) {
-      return {
-        text: h.busy_detail || "GPU 推理执行中...",
-        pct: h.busy_progress_pct != null ? Number(h.busy_progress_pct) : null,
-      };
-    }
-    if (op && op.status === "running" && op.message) {
-      return {
-        text: `排队等待资源调度完成：${op.message}`,
-        pct: op.progress_pct != null ? Number(op.progress_pct) : null,
-      };
-    }
-    if (h.busy && h.active_model && h.active_model !== modelId) {
-      const otherName = MODELS[h.active_model] ? MODELS[h.active_model].shortName : h.active_model;
-      return {
-        text: `排队等待 ${otherName} 执行完成${h.busy_detail ? `（${h.busy_detail}）` : ""}`,
-        pct: null,
-      };
-    }
-    if (task && Array.isArray(task.timeline) && task.timeline.length) {
+    if (Array.isArray(task.timeline) && task.timeline.length) {
       const last = task.timeline[task.timeline.length - 1];
       return {
         text: `[${last.stage}] ${last.message}`,
@@ -2923,7 +2882,7 @@
       };
     }
     return {
-      text: runObj.stageText || "正在云端 GPU 队列中调度执行...",
+      text: task.status === "queued" ? "任务已入队，等待执行" : "任务正在执行，等待进度更新",
       pct: null,
     };
   }
@@ -2935,7 +2894,7 @@
       <div class="stage-progress-box" style="width:100%;max-width:440px">
         <div class="stage-progress-head">
           <span class="stage-progress-label" data-live-stage>${esc(stageText)}</span>
-          <span class="stage-progress-meta" data-live-pct>${hasPct ? `${Math.round(clamped)}%` : "执行中"}</span>
+          <span class="stage-progress-meta" data-live-pct>${hasPct ? `${Math.round(clamped)}%` : ""}</span>
         </div>
         <div class="stage-progress-track">
           <div class="stage-progress-fill${hasPct ? "" : " indeterminate"}" data-live-fill style="width:${clamped}%"></div>
@@ -2958,7 +2917,7 @@
         fillEl.style.width = `${clamped}%`;
       }
     } else {
-      if (pctEl) pctEl.textContent = "执行中";
+      if (pctEl) pctEl.textContent = "";
       if (fillEl) {
         fillEl.classList.add("indeterminate");
         fillEl.style.width = "45%";
@@ -2966,56 +2925,67 @@
     }
   }
 
-  function syncActiveRunStageText(modelId) {
-    const runObj = appState.runs[modelId];
-    if (!runObj || !["submitting", "queued", "running"].includes(runObj.status)) return;
-    const info = computeLiveStageInfo(modelId, runObj, null);
-    runObj.stageText = info.text;
-    runObj.progressPct = info.pct;
-    applyLiveStageToDom($("wsResultRoot"), info);
+  function updateRunFromTask(modelId, runObj, task) {
+    const firstReceipt = !runObj.taskId;
+    runObj.taskId = task.task_id;
+    runObj.status = task.status || "queued";
+    if (isRunActive(runObj)) {
+      runObj.stageInfo = computeLiveStageInfo(task);
+      if (firstReceipt) {
+        startTaskPolling(modelId, runObj);
+        refreshAllStatus();
+      }
+      if (appState.route !== modelId) return;
+      if (firstReceipt || !$("btnCancelLiveTask")) {
+        renderResultPanel(modelId);
+      } else {
+        const root = $("wsResultRoot");
+        const badge = root.querySelector("[data-live-status]");
+        if (badge) badge.textContent = statusMeta(runObj.status).label;
+        applyLiveStageToDom(root, runObj.stageInfo);
+      }
+      return;
+    }
+
+    clearRunTimers(runObj);
+    if (task.status === "succeeded") {
+      runObj.data = task.result;
+      toast(`${MODELS[modelId].shortName} 执行完成`, "ok");
+    } else if (task.status === "cancelled") {
+      toast(`${MODELS[modelId].shortName} 任务已停止`);
+    } else {
+      runObj.error = task.error
+        ? `[${task.error.code}] ${task.error.message}${task.error.details ? `\n${JSON.stringify(task.error.details, null, 2)}` : ""}`
+        : "任务失败";
+    }
+    syncRunButtonState(modelId);
+    if (appState.route === modelId) renderResultPanel(modelId);
+    refreshAllStatus();
   }
 
-  function startTaskPolling(modelId, taskId) {
-    const runObj = appState.runs[modelId];
-    if (!runObj) return;
+  function startTaskPolling(modelId, runObj) {
+    const taskId = runObj.taskId;
+    let inFlight = false;
     runObj.pollId = setInterval(async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
-        const r = await fetch(`${appState.origin}/api/v1/tasks/${taskId}`, { headers: authHeaders() });
-        if (!r.ok) return;
+        const r = await fetch(`${appState.origin}/api/v1/tasks/${encodeURIComponent(taskId)}`, {
+          headers: authHeaders(),
+          signal: globalThis.AbortSignal?.timeout?.(10000),
+        });
+        if (!r.ok) throw new Error(await parseErrorResponse(r));
         const task = await r.json();
-        runObj.status = task.status;
-        const info = computeLiveStageInfo(modelId, runObj, task);
-        runObj.stageText = info.text;
-        runObj.progressPct = info.pct;
-
-        if (task.status === "succeeded") {
-          clearRunTimers(modelId);
-          runObj.data = task.result;
-          syncRunButtonState(modelId);
-          if (appState.route === modelId) renderResultPanel(modelId);
-          refreshAllStatus();
-          toast(`${MODELS[modelId].shortName} 执行完成`, "ok");
-        } else if (task.status === "cancelled") {
-          clearRunTimers(modelId);
-          syncRunButtonState(modelId);
-          if (appState.route === modelId) renderResultPanel(modelId);
-          refreshAllStatus();
-          toast(`${MODELS[modelId].shortName} 任务已停止`);
-        } else if (task.status === "failed") {
-          clearRunTimers(modelId);
-          runObj.error = task.error
-            ? `[${task.error.code}] ${task.error.message}${task.error.details ? `\n${JSON.stringify(task.error.details, null, 2)}` : ""}`
-            : "任务失败";
-          syncRunButtonState(modelId);
-          if (appState.route === modelId) renderResultPanel(modelId);
-          refreshAllStatus();
-        } else if (appState.route === modelId) {
-          const stMeta = statusMeta(task.status);
-          const stBadge = $("wsResultRoot").querySelector("[data-live-status]");
-          if (stBadge) stBadge.textContent = stMeta.label;
-          applyLiveStageToDom($("wsResultRoot"), info);
-        }
-      } catch {}
+        if (appState.runs[modelId] !== runObj || !isRunActive(runObj)) return;
+        if (task.task_id !== taskId) throw new Error("服务端返回的任务 ID 不匹配");
+        updateRunFromTask(modelId, runObj, task);
+      } catch (err) {
+        if (appState.runs[modelId] !== runObj || !isRunActive(runObj)) return;
+        runObj.stageInfo = { text: `任务状态查询失败，正在重试：${err.message}`, pct: null };
+        if (appState.route === modelId) applyLiveStageToDom($("wsResultRoot"), runObj.stageInfo);
+      } finally {
+        inFlight = false;
+      }
     }, 2000);
   }
 
@@ -3036,9 +3006,9 @@
         return;
       }
 
-      if (run.status === "submitting" || run.status === "queued" || run.status === "running") {
+      if (isRunActive(run)) {
         const stLabel = run.status === "submitting" ? "提交中" : statusMeta(run.status).label;
-        const info = computeLiveStageInfo(modelId, run, null);
+        const info = run.stageInfo;
         metaHead.innerHTML = `<span class="field-label">译文</span><span class="badge warn" data-live-status>${esc(stLabel)}</span>`;
         body.innerHTML = `
           <div class="translate-output-empty">
@@ -3145,9 +3115,9 @@
       return;
     }
 
-    if (run.status === "submitting" || run.status === "queued" || run.status === "running") {
+    if (isRunActive(run)) {
       const stLabel = run.status === "submitting" ? "提交中" : statusMeta(run.status).label;
-      const info = computeLiveStageInfo(modelId, run, null);
+      const info = run.stageInfo;
       root.innerHTML = `
         <div class="empty-stage" style="min-height:240px">
           <div class="empty-logo-ring">
@@ -3408,7 +3378,7 @@
       }
       Object.entries(appState.runs).forEach(([mid, runObj]) => {
         if (runObj && runObj.taskId === taskId && updated.status === "cancelled") {
-          clearRunTimers(mid);
+          clearRunTimers(runObj);
           runObj.status = "cancelled";
           syncRunButtonState(mid);
           if (appState.route === mid) renderResultPanel(mid);
@@ -3583,24 +3553,16 @@
   function buildTaskMediaPreviewHtml(task) {
     const st = task.status;
     if (st === "queued" || st === "running") {
-      const h = appState.health || {};
-      const liveDetail = st === "running" && h.busy && h.active_model === task.model && h.busy_detail
-        ? h.busy_detail
-        : (st === "queued"
-          ? "任务正在排队等待前序 GPU 任务完成，随时可点击下方按钮立即取消。"
-          : "模型正在云端 GPU 推理执行中，完成后将自动在此直接呈现产物。");
-      const livePct = st === "running" && h.busy && h.active_model === task.model && h.busy_progress_pct != null
-        ? Number(h.busy_progress_pct)
-        : null;
+      const info = computeLiveStageInfo(task);
       return `
         <div class="modal-section">
           <div class="modal-section-head">
             <span class="modal-section-title">实时执行状态</span>
-            <span class="badge warn">${st === "queued" ? "排队等待" : "GPU 推理中"}</span>
+            <span class="badge warn">${esc(statusMeta(st).label)}</span>
           </div>
           <div class="modal-running-box">
             <div class="timer-mono">${task.elapsed_sec != null ? `${task.elapsed_sec}s` : "--"}</div>
-            ${renderLiveRunProgressHtml(liveDetail, livePct)}
+            ${renderLiveRunProgressHtml(info.text, info.pct)}
             <button type="button" class="btn sm danger-soft" data-modal-cancel-task="${esc(task.task_id)}">停止该任务</button>
           </div>
         </div>
@@ -4000,6 +3962,10 @@
     }
     if ($("btnModalOpenWorkspace")) {
       $("btnModalOpenWorkspace").addEventListener("click", () => {
+        if (isRunActive(appState.runs[task.model])) {
+          toast("该模型的工作台有进行中的任务，请在此查看历史结果");
+          return;
+        }
         if (task.status === "succeeded") {
           appState.runs[task.model] = {
             status: "succeeded",
