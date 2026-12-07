@@ -177,6 +177,7 @@ class VRAMManager:
         self._ram_models: Dict[str, float] = {}
         self._busy: bool = False
         self._active_model: Optional[str] = None
+        self._active_stage: Optional[str] = None
         self._loaders: Dict[str, Callable[[], None]] = {}
         self._unloaders: Dict[str, Callable[[], None]] = {}
         self._ram_loaders: Dict[str, Callable[[], None]] = {}
@@ -184,6 +185,7 @@ class VRAMManager:
         self._probes: Dict[str, Callable[[], Dict[str, Any]]] = {}
         self._subservice_probes: Dict[str, Callable[[], str]] = {}
         self._op_lock = threading.Lock()
+        self._op_base_message: Optional[str] = None
         self._resource_op: Dict[str, Any] = {
             "op_id": None,
             "status": "idle",
@@ -199,8 +201,10 @@ class VRAMManager:
         self._gpu_cache: Optional[tuple[float, Dict[str, Any]]] = None
         self._ram_cache: Optional[tuple[float, Dict[str, Any]]] = None
         self._disk_cache: Optional[tuple[float, Dict[str, Any]]] = None
+        self._reconcile_cache: Optional[tuple[float, Dict[str, Dict[str, Any]]]] = None
         self._stats_ttl: float = 1.5
         self._disk_ttl: float = 10.0
+        self._reconcile_ttl: float = 1.0
 
     def register_subservice(self, name: str, probe: Callable[[], str]) -> None:
         """注册底层守护子服务存活探针（如 comfyui、asr_daemon）。"""
@@ -278,11 +282,31 @@ class VRAMManager:
             "device_detail": str(real.get("device_detail") or ("vram" if in_vram else ("ram" if in_ram else "unloaded"))),
         }
 
-    def reconcile_all_states(self) -> Dict[str, Dict[str, Any]]:
-        """对全部注册模型执行真实状态探针并返回精确映射。"""
+    def set_stage(self, stage: Optional[str]) -> None:
+        """实时更新当前正在执行的加载/卸载/缓存细分阶段，供顶栏与轮询接口透出进度。"""
+        self._active_stage = stage
+        with self._op_lock:
+            if self._resource_op.get("status") == "running" and self._op_base_message:
+                self._resource_op["message"] = (
+                    f"{self._op_base_message} · {stage}" if stage else self._op_base_message
+                )
+
+    def reconcile_all_states(self, force: bool = False) -> Dict[str, Dict[str, Any]]:
+        """对全部注册模型执行真实状态探针并返回精确映射（带 1s 合并缓存，避免 health/models 并发双打）。"""
+        now = time.monotonic()
+        if not force:
+            with self._stats_lock:
+                if (
+                    self._reconcile_cache is not None
+                    and (now - self._reconcile_cache[0]) < self._reconcile_ttl
+                ):
+                    return {k: dict(v) for k, v in self._reconcile_cache[1].items()}
+
         states: Dict[str, Dict[str, Any]] = {}
         for mid in settings.model_specs:
             states[mid] = self.probe_model_state(mid)
+        with self._stats_lock:
+            self._reconcile_cache = (now, {k: dict(v) for k, v in states.items()})
         return states
 
     @property
@@ -364,36 +388,90 @@ class VRAMManager:
         return current
 
     @contextmanager
-    def acquire(self, model_id: str, auto_load: bool = True) -> Iterator[None]:
+    def acquire(
+        self,
+        model_id: str,
+        auto_load: bool = True,
+        task_id: Optional[str] = None,
+    ) -> Iterator[None]:
         """
         独占获取 GPU 执行权，并确保目标模型处于显存热驻留状态。
-        切换模型前自动释放旧显存模型（若其已入驻 RAM 则自动撤回 RAM，否则彻底清理）。
+        切换模型前自动释放旧显存模型（若其已入驻 RAM 则自动撤回 RAM，否则彻底清理）；
+        传入 task_id 时会将等锁、切模型、冷加载实时写入任务时间线，杜绝“静默卡死”假象。
         """
         self._validate_model_id(model_id)
+        spec_name = settings.model_specs[model_id].name
 
-        with self._lock:
+        def _emit_task(stage: str, msg: str, status: str = "info") -> None:
+            if not task_id:
+                return
+            try:
+                from app.core.task_manager import task_manager
+
+                task_manager.add_event(task_id, stage, msg, status=status)
+            except Exception:
+                pass
+
+        # 非阻塞试探锁：若前序操作正占着 GPU 锁，立刻记录等锁原因到任务时间线
+        acquired = self._lock.acquire(blocking=False)
+        if not acquired:
+            op = self.get_resource_op()
+            holder_desc = (
+                op.get("message")
+                if op.get("status") == "running" and op.get("message")
+                else (
+                    f"{settings.model_specs[self._active_model].name}"
+                    + (f"（{self._active_stage}）" if self._active_stage else "")
+                    if self._active_model in settings.model_specs
+                    else "前序 GPU 调度操作"
+                )
+            )
+            _emit_task("等待调度", f"等待前序操作释放 GPU 锁：{holder_desc}")
+            wait_t0 = time.perf_counter()
+            self._lock.acquire()
+            waited = round(time.perf_counter() - wait_t0, 1)
+            _emit_task("获取执行权", f"已获得 GPU 调度锁（等待 {waited}s）")
+
+        try:
             self._busy = True
             self._active_model = model_id
+            self._active_stage = None
             was_resident = self._resident_model == model_id
             try:
                 if not was_resident:
+                    prev_model = self._resident_model
+                    if prev_model is not None and prev_model != model_id:
+                        prev_name = settings.model_specs[prev_model].name
+                        self.set_stage(f"卸载旧模型 {prev_name}")
+                        _emit_task("切换显存", f"正在释放旧显存模型 {prev_name} 以腾出空间")
                     self._unload_current_vram_locked(target_model=model_id)
                     if auto_load:
                         loader = self._loaders.get(model_id)
                         if loader is not None:
+                            load_t0 = time.perf_counter()
+                            self.set_stage("加载模型权重")
+                            _emit_task("加载模型", f"正在加载 {spec_name} 至 GPU 显存（首次将自动缓存至本地 SSD 加速）")
                             logger.info("正在加载模型至显存: %s", model_id)
                             loader()
+                            load_sec = round(time.perf_counter() - load_t0, 1)
+                            _emit_task("加载完成", f"{spec_name} 已加载就绪（耗时 {load_sec}s）", status="ok")
                         self._resident_model = model_id
                         self._resident_since = time.time()
                         self._ram_models.pop(model_id, None)
+                        self._invalidate_stats_cache()
+                self.set_stage("模型推理中" if task_id else None)
                 yield
                 if not was_resident and not auto_load:
                     self._resident_model = model_id
                     self._resident_since = time.time()
                     self._ram_models.pop(model_id, None)
+                    self._invalidate_stats_cache()
             finally:
                 self._busy = False
                 self._active_model = None
+                self._active_stage = None
+        finally:
+            self._lock.release()
 
     def mark_resident(self, model_id: str) -> None:
         """在自定义加载路径完成后标记当前驻留显存模型。"""
@@ -402,33 +480,35 @@ class VRAMManager:
             self._resident_since = time.time()
 
     def preload(self, model_id: str) -> Dict[str, Any]:
-        """手动预热加载指定模型至 GPU 显存。"""
+        """手动预热加载指定模型至 GPU 显存（锁内原子探针验收，彻底杜绝释放锁后被竞态卸载）。"""
         self._validate_model_id(model_id)
         self._ensure_disk_ready(model_id)
 
         t0 = time.perf_counter()
-        with self.acquire(model_id, auto_load=True):
-            pass
-        # 真实物理状态验收：确保权重确实加载进了显存/设备，杜绝空壳假成功
-        probe_res = self.probe_model_state(model_id)
-        if not probe_res["in_vram"] and not probe_res["in_ram"]:
-            self._resident_model = None
-            self._resident_since = None
-            raise GatewayError(
-                code="preload_verify_failed",
-                message=f"模型 {model_id} 加载后探针校验未生效（当前状态: {probe_res['device_detail']}）",
-                status_code=500,
-            )
-        elapsed = round(time.perf_counter() - t0, 2)
-        return {
-            "loaded_model": model_id,
-            "resident_model": self._resident_model,
-            "ram_models": self.ram_models,
-            "device_detail": probe_res["device_detail"],
-            "elapsed_sec": elapsed,
-            "vram": self.get_gpu_stats(force=True),
-            "ram": self.get_ram_stats(force=True),
-        }
+        with self._lock:
+            with self.acquire(model_id, auto_load=True):
+                pass
+            # 在同一把锁内执行真实物理状态验收，杜绝锁释放瞬间被其他排队线程卸载导致的 TOCTOU 竞态
+            probe_res = self.probe_model_state(model_id)
+            if not probe_res["in_vram"] and not probe_res["in_ram"]:
+                self._resident_model = None
+                self._resident_since = None
+                raise GatewayError(
+                    code="preload_verify_failed",
+                    message=f"模型 {model_id} 加载后探针校验未生效（当前状态: {probe_res['device_detail']}）",
+                    status_code=500,
+                )
+            self._invalidate_stats_cache()
+            elapsed = round(time.perf_counter() - t0, 2)
+            return {
+                "loaded_model": model_id,
+                "resident_model": self._resident_model,
+                "ram_models": self.ram_models,
+                "device_detail": probe_res["device_detail"],
+                "elapsed_sec": elapsed,
+                "vram": self.get_gpu_stats(force=True),
+                "ram": self.get_ram_stats(force=True),
+            }
 
     def unload(
         self, model_id: Optional[str] = None, keep_in_ram: Optional[bool] = None
@@ -498,6 +578,7 @@ class VRAMManager:
         with self._lock:
             self._busy = True
             self._active_model = model_id
+            self._active_stage = "入驻系统内存"
             try:
                 ram_loader = self._ram_loaders.get(model_id)
                 if ram_loader is not None:
@@ -515,26 +596,28 @@ class VRAMManager:
             finally:
                 self._busy = False
                 self._active_model = None
+                self._active_stage = None
 
-        # 真实物理状态验收：确保权重确实已常驻系统内存（RAM）且未占显存
-        probe_res = self.probe_model_state(model_id)
-        if not probe_res["in_ram"]:
-            self._ram_models.pop(model_id, None)
-            raise GatewayError(
-                code="ram_preload_verify_failed",
-                message=f"模型 {model_id} 入驻内存后探针校验未生效（当前状态: {probe_res['device_detail']}）",
-                status_code=500,
-            )
-        elapsed = round(time.perf_counter() - t0, 2)
-        return {
-            "ram_loaded_model": model_id,
-            "resident_model": self._resident_model,
-            "ram_models": self.ram_models,
-            "device_detail": probe_res["device_detail"],
-            "elapsed_sec": elapsed,
-            "vram": self.get_gpu_stats(force=True),
-            "ram": self.get_ram_stats(force=True),
-        }
+            # 在同一把锁内执行真实物理状态验收，杜绝并发竞态
+            probe_res = self.probe_model_state(model_id)
+            if not probe_res["in_ram"]:
+                self._ram_models.pop(model_id, None)
+                raise GatewayError(
+                    code="ram_preload_verify_failed",
+                    message=f"模型 {model_id} 入驻内存后探针校验未生效（当前状态: {probe_res['device_detail']}）",
+                    status_code=500,
+                )
+            self._invalidate_stats_cache()
+            elapsed = round(time.perf_counter() - t0, 2)
+            return {
+                "ram_loaded_model": model_id,
+                "resident_model": self._resident_model,
+                "ram_models": self.ram_models,
+                "device_detail": probe_res["device_detail"],
+                "elapsed_sec": elapsed,
+                "vram": self.get_gpu_stats(force=True),
+                "ram": self.get_ram_stats(force=True),
+            }
 
     def unload_ram(self, model_id: Optional[str] = None) -> Dict[str, Any]:
         """
@@ -603,6 +686,7 @@ class VRAMManager:
             self._gpu_cache = None
             self._ram_cache = None
             self._disk_cache = None
+            self._reconcile_cache = None
 
     def get_resource_op(self) -> Dict[str, Any]:
         with self._op_lock:
@@ -651,6 +735,8 @@ class VRAMManager:
                 )
 
             op_id = f"op_{uuid.uuid4().hex[:10]}"
+            base_msg = f"{model_name} · {label}"
+            self._op_base_message = base_msg
             self._resource_op = {
                 "op_id": op_id,
                 "status": "running",
@@ -659,7 +745,7 @@ class VRAMManager:
                 "started_at": time.time(),
                 "finished_at": None,
                 "elapsed_sec": 0.0,
-                "message": f"{model_name} · {label}",
+                "message": base_msg,
                 "error": None,
             }
             snapshot = dict(self._resource_op)
@@ -683,6 +769,7 @@ class VRAMManager:
                 elapsed = round(time.perf_counter() - t0, 2)
                 self._invalidate_stats_cache()
                 with self._op_lock:
+                    self._op_base_message = None
                     self._resource_op.update(
                         {
                             "status": "succeeded",
@@ -698,6 +785,7 @@ class VRAMManager:
                 logger.exception("后台资源操作失败 (%s, %s): %s", action, model_id, err_msg)
                 self._invalidate_stats_cache()
                 with self._op_lock:
+                    self._op_base_message = None
                     self._resource_op.update(
                         {
                             "status": "failed",
@@ -828,7 +916,7 @@ class VRAMManager:
 
     def get_status_snapshot(self, force: bool = False) -> Dict[str, Any]:
         """返回用于健康检查与前端双层状态条的实时快照（自动执行六模型真实物理探针纠偏）。"""
-        self.reconcile_all_states()
+        self.reconcile_all_states(force=force)
         gpu = self.get_gpu_stats(force=force)
         ram = self.get_ram_stats(force=force)
         disk = self.get_disk_stats(force=force)
@@ -841,6 +929,7 @@ class VRAMManager:
             "ram_models": self.ram_models,
             "busy": self._busy,
             "active_model": self._active_model,
+            "busy_detail": self._active_stage,
             "resource_op": self.get_resource_op(),
             "subservices": self.get_subservices_status(),
         }

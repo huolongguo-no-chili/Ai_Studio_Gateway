@@ -17,6 +17,7 @@ from PIL import Image
 from app.auth import build_file_url
 from app.config import settings
 from app.core.media import cleanup_temp_files, resolve_media_source
+from app.core.model_cache import ensure_local_model_dir
 from app.core.task_manager import task_manager
 from app.core.vram_manager import free_ram_memory, vram_manager
 from app.errors import GatewayError
@@ -214,11 +215,20 @@ class MiniMaxH3Service:
         )
 
     def _ensure_model_symlinks(self) -> None:
-        """确保云盘 MiniMax-H3 模型权重在 ComfyUI/models 下具备软链接。"""
+        """确保 MiniMax-H3 权重在 ComfyUI/models 下具备软链接（本地 SSD 空间充足时优先指向高速本地缓存）。"""
         if not settings.comfy_dir.exists() or not settings.minimax_h3_dir.exists():
             return
+        spec_files = settings.model_specs["minimax_h3"].required_files
+        base_dir = ensure_local_model_dir(
+            "minimax_h3",
+            settings.minimax_h3_dir,
+            required_rel_paths=spec_files,
+            progress_cb=vram_manager.set_stage,
+        )
         for folder in ("diffusion_models", "text_encoders", "vae", "loras"):
-            src_dir = settings.minimax_h3_dir / folder
+            src_dir = base_dir / folder
+            if not src_dir.is_dir():
+                src_dir = settings.minimax_h3_dir / folder
             if not src_dir.is_dir():
                 continue
             dst_dir = settings.comfy_dir / "models" / folder
@@ -227,11 +237,16 @@ class MiniMaxH3Service:
                 if not item.is_file():
                     continue
                 link_path = dst_dir / item.name
-                if not link_path.exists():
-                    try:
-                        link_path.symlink_to(item)
-                    except OSError as exc:
-                        logger.warning("创建 ComfyUI 软链接失败 %s: %s", link_path, exc)
+                try:
+                    if link_path.is_symlink():
+                        if link_path.resolve() == item.resolve():
+                            continue
+                        link_path.unlink()
+                    elif link_path.exists():
+                        continue
+                    link_path.symlink_to(item)
+                except OSError as exc:
+                    logger.warning("创建 ComfyUI 软链接失败 %s: %s", link_path, exc)
 
     def _warmup_models_in_comfy(self) -> None:
         """向本地 ComfyUI 提交极小 256x256·5帧·1步 热身工作流，真正将 21GB 主权重与编码器加载进显存/内存。"""
@@ -357,12 +372,14 @@ class MiniMaxH3Service:
                 details=disk,
             )
         self._ensure_model_symlinks()
+        vram_manager.set_stage("启动无头 ComfyUI 服务")
         self.ensure_comfy_running()
 
     def preload(self) -> None:
         """预热启动 ComfyUI 并真正将 MiniMax-H3 权重加载入 GPU 显存。"""
         self.ensure_ready_only()
         if not self._models_warmed or self._location != "vram":
+            vram_manager.set_stage("预热 MiniMax-H3 权重至显存")
             self._warmup_models_in_comfy()
         self._location = "vram"
         self._invalidate_probe_cache()
@@ -568,9 +585,10 @@ class MiniMaxH3Service:
                 f"{mode_desc} · {width}×{height} · {frame_length} 帧 ({req.fps}fps) · {steps} 步 · seed={seed}",
             )
 
-            with vram_manager.acquire("minimax_h3", auto_load=False):
-                task_manager.add_event(task_id, "引擎就绪", "已获得 GPU 调度权，检查云盘软链接与本地 ComfyUI 服务")
+            with vram_manager.acquire("minimax_h3", auto_load=False, task_id=task_id):
+                task_manager.add_event(task_id, "引擎就绪", "已获得 GPU 调度权，检查模型缓存软链接与本地 ComfyUI 服务")
                 self.ensure_ready_only()
+                vram_manager.set_stage("视频生成推理中")
                 h3_node_inputs = self._get_node_inputs("MiniMaxH3ImageToVideo")
                 cv_node_inputs = self._get_node_inputs("CreateVideo")
                 sv_node_inputs = self._get_node_inputs("SaveVideo")
