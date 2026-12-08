@@ -26,7 +26,7 @@ const residentHeadline = computed(() => {
   return vram.map((id) => MODEL_SPECS[id]?.shortName || id).join(' · ')
 })
 
-function residencyBadge(id: ModelId): { label: string; cls: string } {
+function cardBadge(id: ModelId): { label: string; cls: string } {
   const st = resStore.getModelStatus(id)
   if (st?.in_vram) {
     const managed = st.device_detail.includes('managed') || st.device_detail.includes('offload')
@@ -35,28 +35,18 @@ function residencyBadge(id: ModelId): { label: string; cls: string } {
   if (st?.in_ram) {
     return { label: '内存常驻', cls: 'running' }
   }
-  if (st?.local_disk_ready) {
-    return { label: '已落盘', cls: 'ok' }
-  }
-  return { label: '未加载', cls: 'muted' }
+  return { label: MODEL_SPECS[id].tag, cls: 'muted' }
 }
 
-function sourceStateText(id: ModelId): { text: string; cls: string } {
+function sourceNote(id: ModelId): { text: string; cls: string } | null {
   const st = resStore.getModelStatus(id)
-  const sync = resStore.getDiskSync(id)
-  if (sync?.status === 'running') {
-    return { text: `正在拉取 ${Math.round(sync.progress_pct || 0)}%`, cls: 'syncing' }
+  if (st?.local_disk_ready && (st.local_cached_gb ?? 0) > 0) {
+    return { text: `${(st.local_cached_gb ?? 0).toFixed(1)} GB`, cls: 'ready' }
   }
-  if (st?.local_disk_ready) {
-    return { text: `本地 SSD 已校验 (${(st.local_cached_gb ?? 0).toFixed(1)} GB)`, cls: 'ready' }
+  if (st?.drive_checked && !st.drive_ready) {
+    return { text: '云盘未挂载', cls: 'unready' }
   }
-  if (!st?.drive_checked) {
-    return { text: '云盘权重待探测', cls: 'unready' }
-  }
-  if (st.drive_ready) {
-    return { text: '云盘源完整 · 待拉取至 SSD', cls: 'pending-disk' }
-  }
-  return { text: '云盘目录未就绪', cls: 'unready' }
+  return null
 }
 </script>
 
@@ -69,7 +59,7 @@ function sourceStateText(id: ModelId): { text: string; cls: string } {
           <div class="hero-copy">
             <h1 class="gemini-title">AI Studio 模型网关</h1>
             <p class="hero-sub">
-              云盘、本地高速磁盘、系统内存与 GPU 显存四级显式手动调度，支持多模型共存与海外 PostgreSQL 全量持久化
+              云盘 → 本地磁盘 → 系统内存 → GPU 显存，四级手动调度，支持多模型共存
             </p>
           </div>
           <div class="hero-actions">
@@ -80,7 +70,7 @@ function sourceStateText(id: ModelId): { text: string; cls: string } {
               data-testid="rescan-drive-btn"
               @click="resStore.scanDrive()"
             >
-              {{ resStore.scanningDrive ? '扫描云盘中...' : '刷新状态' }}
+              {{ resStore.scanningDrive ? '扫描中...' : '刷新状态' }}
             </button>
             <button
               type="button"
@@ -105,13 +95,13 @@ function sourceStateText(id: ModelId): { text: string; cls: string } {
 
         <!-- 未鉴权温和提示条 -->
         <div v-if="conn.authError" class="conn-alert">
-          <span>当前网关已启用 API Key 鉴权，请配置凭证后开始调度与推理。</span>
+          <span>当前网关已启用鉴权，请配置 API Key 后继续操作。</span>
           <button type="button" class="btn-pill primary" @click="conn.showAuthModal = true">
             配置 API Key
           </button>
         </div>
 
-        <!-- 老版招牌：4 格雾蓝灰 #f0f4f9 大圆角无边框统计指标卡 -->
+        <!-- 4 格雾蓝灰 #f0f4f9 大圆角无边框统计指标卡 -->
         <section class="stats-grid">
           <div class="stat-card">
             <div class="stat-label">GPU 显存 (VRAM)</div>
@@ -141,7 +131,7 @@ function sourceStateText(id: ModelId): { text: string; cls: string } {
               ></div>
             </div>
             <div class="stat-sub">
-              常驻 {{ health?.ram_models?.length ?? 0 }} 个模型 · 占比 {{ Math.round(health?.ram_utilization_pct ?? 0) }}%
+              常驻 {{ health?.ram_models?.length ?? 0 }} 个模型 · 已用 {{ Math.round(health?.ram_utilization_pct ?? 0) }}%
             </div>
           </div>
 
@@ -149,7 +139,7 @@ function sourceStateText(id: ModelId): { text: string; cls: string } {
             <div class="stat-label">当前显存驻留</div>
             <div class="stat-value" :title="residentHeadline">{{ residentHeadline }}</div>
             <div class="stat-sub">
-              本地 SSD 可用 {{ (health?.disk_free_gb ?? 0).toFixed(1) }} / {{ (health?.disk_total_gb ?? 0).toFixed(1) }} GB
+              本地盘可用 {{ (health?.disk_free_gb ?? 0).toFixed(1) }} GB
             </div>
           </div>
 
@@ -157,7 +147,7 @@ function sourceStateText(id: ModelId): { text: string; cls: string } {
             <div class="stat-label">任务队列</div>
             <div class="stat-value">{{ health?.total_tasks ?? 0 }}</div>
             <div class="stat-sub">
-              排队 {{ health?.queue_length ?? 0 }} · 运行 {{ health?.running_tasks ?? 0 }} · PostgreSQL 全量归档
+              排队 {{ health?.queue_length ?? 0 }} · 运行 {{ health?.running_tasks ?? 0 }}
             </div>
           </div>
         </section>
@@ -170,18 +160,18 @@ function sourceStateText(id: ModelId): { text: string; cls: string } {
             class="model-card"
             :data-model-id="spec.id"
           >
-            <div class="card-top">
+            <div class="card-top" role="button" tabindex="0" @click="router.push(`/models/${spec.id}`)">
               <div class="card-brand">
                 <span class="logo-avatar">
                   <img :src="spec.logo" :alt="spec.shortName" class="card-logo" />
                 </span>
                 <div class="card-titles">
                   <h2 class="card-name">{{ spec.shortName }}</h2>
-                  <div class="card-vendor">{{ spec.vendor }} · {{ spec.tag }}</div>
+                  <div class="card-vendor">{{ spec.vendor }}</div>
                 </div>
               </div>
-              <span class="status-badge" :class="residencyBadge(spec.id).cls">
-                {{ residencyBadge(spec.id).label }}
+              <span class="status-badge" :class="cardBadge(spec.id).cls">
+                {{ cardBadge(spec.id).label }}
               </span>
             </div>
 
@@ -191,26 +181,22 @@ function sourceStateText(id: ModelId): { text: string; cls: string } {
               <div class="card-meta-row">
                 <span class="meta-spec">
                   显存 ~{{ status?.vram_hint_gb ?? '-' }}G · 内存 ~{{ status?.ram_hint_gb ?? '-' }}G
+                  <template v-if="sourceNote(spec.id)">
+                    · <span :class="sourceNote(spec.id)?.cls">{{ sourceNote(spec.id)?.text }}</span>
+                  </template>
                 </span>
-                <span class="meta-status" :class="sourceStateText(spec.id).cls">
-                  {{ sourceStateText(spec.id).text }}
-                </span>
+                <button
+                  type="button"
+                  class="card-open-link"
+                  @click="router.push(`/models/${spec.id}`)"
+                >
+                  打开工作台
+                </button>
               </div>
 
               <!-- 零偏移固定三槽资源控制胶囊组 -->
               <div class="card-controls">
                 <ResourceCapsuleGroup :model-id="spec.id" />
-              </div>
-
-              <div class="card-footer">
-                <code class="card-endpoint">{{ spec.endpoint }}</code>
-                <button
-                  type="button"
-                  class="btn-pill soft card-enter-btn"
-                  @click="router.push(`/models/${spec.id}`)"
-                >
-                  打开工作台
-                </button>
               </div>
             </div>
           </article>
@@ -352,7 +338,7 @@ function sourceStateText(id: ModelId): { text: string; cls: string } {
 }
 
 .model-card {
-  height: 274px;
+  height: 236px;
   background: var(--bg-page);
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-lg);
@@ -377,6 +363,7 @@ function sourceStateText(id: ModelId): { text: string; cls: string } {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  cursor: pointer;
 }
 
 .card-brand {
@@ -443,7 +430,7 @@ function sourceStateText(id: ModelId): { text: string; cls: string } {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding-top: 10px;
+  padding-top: 12px;
   border-top: 1px solid var(--border-soft);
 }
 
@@ -459,50 +446,32 @@ function sourceStateText(id: ModelId): { text: string; cls: string } {
 
 .meta-spec {
   white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.meta-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
-.meta-status::before {
-  content: '';
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #b0b8c4;
-  flex-shrink: 0;
+.meta-spec .ready {
+  color: var(--ok);
 }
 
-.meta-status.ready {
-  color: var(--text-secondary);
-}
-
-.meta-status.ready::before {
-  background: #34a853;
-}
-
-.meta-status.pending-disk {
+.meta-spec .unready {
   color: var(--warn);
 }
 
-.meta-status.pending-disk::before {
-  background: #e39a2b;
-}
-
-.meta-status.syncing {
+.card-open-link {
+  font-size: 12.5px;
+  font-weight: 500;
   color: var(--primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding: 2px 8px;
+  margin-right: -8px;
+  border-radius: var(--radius-pill);
+  transition: background-color 0.14s ease;
 }
 
-.meta-status.syncing::before {
-  background: var(--primary);
+.card-open-link:hover {
+  background: var(--primary-soft-bg);
 }
 
 .card-controls {
@@ -510,28 +479,6 @@ function sourceStateText(id: ModelId): { text: string; cls: string } {
   scrollbar-width: none;
   height: 30px;
   flex-shrink: 0;
-}
-
-.card-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.card-endpoint {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: var(--text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.card-enter-btn {
-  height: 30px;
-  padding: 0 13px;
-  font-size: 12.5px;
 }
 
 @media (max-width: 1120px) {

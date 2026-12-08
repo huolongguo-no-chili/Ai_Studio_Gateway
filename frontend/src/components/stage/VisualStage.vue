@@ -129,9 +129,6 @@ function handlePrimaryAction(): void {
             <span v-else-if="currentFluxImage" class="info-chip">
               {{ currentFluxImage.width }}×{{ currentFluxImage.height }} · Seed {{ currentFluxImage.seed }}
             </span>
-            <span v-if="task.media_available !== false" class="ephemeral-tip">
-              临时媒体不入库，请及时下载保存
-            </span>
           </div>
 
           <div class="toolbar-actions">
@@ -144,7 +141,7 @@ function handlePrimaryAction(): void {
                 target="_blank"
                 rel="noopener"
               >
-                及时下载视频
+                下载视频
               </a>
               <template v-else-if="currentFluxImage && typeof currentFluxImage.url === 'string'">
                 <button
@@ -168,7 +165,7 @@ function handlePrimaryAction(): void {
                   target="_blank"
                   rel="noopener"
                 >
-                  及时下载原图
+                  下载原图
                 </a>
               </template>
             </template>
@@ -178,7 +175,7 @@ function handlePrimaryAction(): void {
               class="btn-pill"
               @click="ws.openTaskDetail(task.task_id)"
             >
-              任务详情
+              详情
             </button>
           </div>
         </div>
@@ -234,7 +231,7 @@ function handlePrimaryAction(): void {
         <div class="empty-logo-ring">
           <img :src="spec.logo" :alt="spec.shortName" class="empty-logo" />
         </div>
-        <h3 class="empty-title">{{ spec.shortName }} · {{ spec.tag }}</h3>
+        <h3 class="empty-title">{{ spec.shortName }}</h3>
         <p class="empty-desc">{{ spec.emptyHint }}</p>
         <div v-if="spec.starters.length" class="starter-chips">
           <button

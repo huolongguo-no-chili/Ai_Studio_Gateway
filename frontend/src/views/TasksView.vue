@@ -130,40 +130,44 @@ onBeforeUnmount(() => {
 <template>
   <div class="tasks-page">
     <div class="tasks-inner">
-      <!-- 简洁宽敞 Gemini 风格页头（无二级压迫顶栏） -->
+      <!-- 简洁宽敞 Gemini 风格页头（无重复统计与长副文） -->
       <header class="tasks-head">
-        <div class="head-left">
-          <div class="title-row">
-            <h1 class="gemini-title">任务队列</h1>
-            <span class="db-pill">PostgreSQL 持久化 · 共 {{ total }} 条</span>
-          </div>
-          <p class="head-sub">全部同步与异步模型推理记录自动落库，点击任务 ID 或「详情」查看产物与全链路时间线。</p>
-        </div>
+        <h1 class="gemini-title">任务队列</h1>
 
         <div class="filter-bar">
-          <select v-model="filterModel" class="m3-select filter-sel" @change="applyFilter">
-            <option value="">全部模型 (6)</option>
+          <div class="status-seg">
+            <button
+              v-for="[val, lbl] in [
+                ['', '全部'],
+                ['running', '运行中'],
+                ['queued', '排队中'],
+                ['succeeded', '已完成'],
+                ['failed', '失败'],
+              ] as Array<[TaskStatus | '', string]>"
+              :key="val"
+              type="button"
+              class="seg-btn"
+              :class="{ active: filterStatus === val }"
+              @click="filterStatus = val; applyFilter()"
+            >
+              {{ lbl }}
+            </button>
+          </div>
+
+          <select v-model="filterModel" class="m3-select filter-sel" aria-label="按模型筛选" @change="applyFilter">
+            <option value="">全部模型</option>
             <option v-for="id in MODEL_ORDER" :key="id" :value="id">
               {{ MODEL_SPECS[id].shortName }}
             </option>
           </select>
 
-          <select v-model="filterStatus" class="m3-select filter-sel" @change="applyFilter">
-            <option value="">全部状态</option>
-            <option value="running">运行中</option>
-            <option value="queued">排队中</option>
-            <option value="succeeded">已完成</option>
-            <option value="failed">执行失败</option>
-            <option value="cancelled">已取消</option>
-          </select>
-
-          <select v-model="filterMode" class="m3-select filter-sel" @change="applyFilter">
+          <select v-model="filterMode" class="m3-select filter-sel mode-sel" aria-label="按模式筛选" @change="applyFilter">
             <option value="">全部模式</option>
-            <option value="async">异步队列 (async)</option>
-            <option value="sync">同步调用 (sync)</option>
+            <option value="async">异步</option>
+            <option value="sync">同步</option>
           </select>
 
-          <button type="button" class="btn-pill" :disabled="loading" @click="loadPage(false)">
+          <button type="button" class="btn-pill soft" :disabled="loading" @click="loadPage(false)">
             {{ loading ? '刷新中...' : '刷新列表' }}
           </button>
         </div>
@@ -175,11 +179,11 @@ onBeforeUnmount(() => {
           <thead>
             <tr>
               <th>任务 ID</th>
-              <th>所属模型</th>
+              <th>模型</th>
               <th>模式</th>
               <th>状态</th>
-              <th>核心参数摘要</th>
-              <th>产物状态</th>
+              <th>参数摘要</th>
+              <th>产物</th>
               <th>耗时</th>
               <th>创建时间</th>
               <th class="col-actions">操作</th>
@@ -188,7 +192,7 @@ onBeforeUnmount(() => {
           <tbody>
             <tr v-if="!tasks.length && !loading">
               <td colspan="9" class="empty-cell">
-                暂无符合筛选条件的推理任务记录。发起任意同步或异步模型推理后将自动持久化至此。
+                暂无推理任务记录
               </td>
             </tr>
 
@@ -230,9 +234,9 @@ onBeforeUnmount(() => {
                 {{ summarizeTask(t) }}
               </td>
               <td>
-                <span v-if="!t.has_ephemeral_media" class="media-tag ok">结构化入库</span>
-                <span v-else-if="t.media_available" class="media-tag ready">临时媒体可下载</span>
-                <span v-else class="media-tag expired">会话已释放</span>
+                <span v-if="!t.has_ephemeral_media" class="media-tag ok">已归档</span>
+                <span v-else-if="t.media_available" class="media-tag ready">可下载</span>
+                <span v-else class="media-tag expired">已释放</span>
               </td>
               <td class="mono-cell">{{ t.elapsed_sec !== null && t.elapsed_sec !== undefined ? `${t.elapsed_sec}s` : '-' }}</td>
               <td class="mono-cell">{{ formatTime(t.created_at) }}</td>
@@ -346,39 +350,10 @@ onBeforeUnmount(() => {
 .tasks-head {
   flex-shrink: 0;
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   justify-content: space-between;
   gap: 16px;
   flex-wrap: wrap;
-}
-
-.head-left {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.title-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.head-sub {
-  margin: 0;
-  font-size: 13.5px;
-  color: var(--text-muted);
-}
-
-.db-pill {
-  padding: 3px 11px;
-  border-radius: var(--radius-pill);
-  background: var(--ok-bg);
-  color: var(--ok);
-  font-size: 12px;
-  font-weight: 500;
-  white-space: nowrap;
 }
 
 .filter-bar {
@@ -388,13 +363,46 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 
+.status-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-panel);
+}
+
+.seg-btn {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: var(--radius-pill);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.seg-btn:hover:not(.active) {
+  color: var(--text-main);
+}
+
+.seg-btn.active {
+  background: var(--bg-page);
+  color: var(--primary);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
 .filter-sel {
   width: auto;
-  min-width: 128px;
+  min-width: 118px;
   height: 34px;
-  padding: 0 30px 0 12px;
+  padding: 0 28px 0 12px;
   border-radius: var(--radius-pill);
-  font-size: 13px;
+  font-size: 12.5px;
+}
+
+.mode-sel {
+  min-width: 98px;
 }
 
 .table-viewport {

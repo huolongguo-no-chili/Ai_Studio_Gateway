@@ -88,14 +88,10 @@ function handleAction(): void {
     <!-- 1. 上方结果视窗 ResultViewport（与视觉/音频 100% 统一纯白居中聚焦画布） -->
     <div class="result-viewport" data-testid="result-viewport">
       <div class="viewport-inner">
-        <div class="viewport-header">
+        <div v-if="outputText || (task && task.task_id !== 'sync_local' && !isRunning)" class="viewport-header">
           <div class="header-badges">
-            <span class="lang-dir-pill">
-              {{ form.source_lang || '自动检测' }} 至 {{ form.target_lang }}
-            </span>
-            <span class="fmt-pill">结构锁定: {{ form.format_type }}</span>
             <span v-if="task?.status === 'succeeded'" class="status-badge succeeded">
-              已落库 · {{ task.elapsed_sec ?? 0 }}s
+              已完成 · {{ task.elapsed_sec ?? 0 }}s
             </span>
           </div>
 
@@ -105,7 +101,7 @@ function handleAction(): void {
                 {{ copied ? '已复制' : '复制译文' }}
               </button>
               <button type="button" class="btn-pill primary" @click="downloadTranslation">
-                导出译文
+                导出
               </button>
             </template>
             <button
@@ -114,7 +110,7 @@ function handleAction(): void {
               class="btn-pill"
               @click="ws.openTaskDetail(task.task_id)"
             >
-              任务详情
+              详情
             </button>
           </div>
         </div>
@@ -125,7 +121,7 @@ function handleAction(): void {
               <img :src="spec.logo" :alt="spec.shortName" class="empty-logo" />
             </div>
             <div class="gemini-loader-bar"></div>
-            <div class="state-title">{{ task?.progress?.stage || '正在执行多语结构化精翻...' }}</div>
+            <div class="state-title">{{ task?.progress?.stage || '正在翻译...' }}</div>
           </div>
 
           <MarkdownJsonBlock
@@ -139,7 +135,7 @@ function handleAction(): void {
             <div class="batch-items">
               <div v-for="(line, idx) in translationsList" :key="idx" class="batch-row">
                 <span class="batch-idx">#{{ idx + 1 }}</span>
-                <span class="batch-txt">{{ line || '（空行原样保留）' }}</span>
+                <span class="batch-txt">{{ line || '（空行）' }}</span>
               </div>
             </div>
           </template>
@@ -157,7 +153,7 @@ function handleAction(): void {
             <div class="empty-logo-ring">
               <img :src="spec.logo" :alt="spec.shortName" class="empty-logo" />
             </div>
-            <h3 class="empty-title">{{ spec.shortName }} · 102 语种工业级精翻</h3>
+            <h3 class="empty-title">{{ spec.shortName }}</h3>
             <p class="empty-desc">{{ spec.emptyHint }}</p>
             <div class="starter-chips">
               <button
@@ -184,14 +180,14 @@ function handleAction(): void {
         <div class="lang-quick-bar">
           <div class="lang-selectors">
             <select v-model="form.source_lang" class="m3-select quick-sel" aria-label="源语言">
-              <option value="">自动检测源语种</option>
+              <option value="">自动检测</option>
               <option v-for="[val, label] in HY_MT3_LANGS" :key="val" :value="val">
                 {{ label }}
               </option>
             </select>
 
             <button type="button" class="swap-pill" @click="swapLanguages">
-              互换语种
+              互换
             </button>
 
             <select v-model="form.target_lang" class="m3-select quick-sel" aria-label="目标语言">
@@ -202,15 +198,7 @@ function handleAction(): void {
           </div>
 
           <div class="mode-quick-tools">
-            <button
-              type="button"
-              class="mode-toggle-pill"
-              :class="{ active: Boolean(form.batch_mode) }"
-              @click="form.batch_mode = !form.batch_mode"
-            >
-              {{ form.batch_mode ? '批量逐行模式 (texts[])' : '单条全文模式 (text)' }}
-            </button>
-            <span class="char-count">{{ String(form.text || '').length }} 字符</span>
+            <span class="char-count">{{ String(form.text || '').length }} 字</span>
             <button
               v-if="form.text"
               type="button"

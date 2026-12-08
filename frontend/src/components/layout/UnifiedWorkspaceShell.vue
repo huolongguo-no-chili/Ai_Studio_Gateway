@@ -37,14 +37,11 @@ watch(
     <!-- 顶栏始终单行；窄屏资源区支持独立横向滚动。 -->
     <header class="ws-topbar" data-testid="workspace-topbar">
       <div class="ws-top-capsules">
-        <div class="ws-brand">
+        <div class="ws-brand" :title="spec.summary">
           <img :src="spec.logo" :alt="spec.shortName" class="ws-logo" />
-          <div class="ws-titles">
-            <div class="ws-name-row">
-              <h1 class="ws-name">{{ spec.shortName }}</h1>
-              <span class="ws-tag">{{ spec.tag }}</span>
-            </div>
-            <div class="ws-repo" :title="spec.summary">{{ spec.summary }}</div>
+          <div class="ws-name-row">
+            <h1 class="ws-name">{{ spec.shortName }}</h1>
+            <span class="ws-tag">{{ spec.tag }}</span>
           </div>
         </div>
         <ResourceCapsuleGroup :model-id="modelId" compact />
@@ -181,19 +178,16 @@ watch(
   flex-shrink: 0;
 }
 
-.ws-titles {
-  min-width: 0;
-}
-
 .ws-name-row {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 
 .ws-name {
   margin: 0;
-  font-size: 17px;
+  font-size: 16.5px;
   font-weight: 500;
   letter-spacing: -0.01em;
   color: var(--text-main);
@@ -203,19 +197,11 @@ watch(
 .ws-tag {
   padding: 2px 9px;
   border-radius: var(--radius-pill);
-  background: var(--primary-soft-bg);
-  color: var(--primary);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
   font-size: 11.5px;
   font-weight: 500;
   white-space: nowrap;
-}
-
-.ws-repo {
-  font-size: 12.5px;
-  color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .ws-top-capsules {
@@ -386,7 +372,7 @@ watch(
 @media (max-width: 900px) {
   .ws-topbar { gap: 6px; padding: 0 8px; }
   .ws-logo { width: 26px; height: 26px; }
-  .ws-repo, .ws-tag { display: none; }
+  .ws-tag { display: none; }
   .ws-name { font-size: 14px; }
   .ws-top-actions { gap: 4px; }
   .seg-btn, .drawer-toggle-btn { padding: 0 9px; font-size: 12px; }

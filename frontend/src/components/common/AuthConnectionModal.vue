@@ -36,29 +36,29 @@ async function submit(): Promise<void> {
       @click.self="conn.showAuthModal = false"
     >
       <div class="auth-dialog" role="dialog" aria-modal="true">
-        <h3>网关连接与 API Key 配置</h3>
+        <h3>连接与密钥</h3>
         <p class="auth-desc">
-          支持直连本地网关或远端 Colab Cloudflare Tunnel 地址。凭证仅保存在当前浏览器同源存储中。
+          支持同源或远端网关地址，密钥仅保存在当前浏览器。
         </p>
 
         <label class="auth-field">
-          <span>API Key (X-API-Key)</span>
+          <span>API Key</span>
           <input
             v-model="draftKey"
             type="password"
             class="m3-input"
-            placeholder="粘贴网关启动输出的 API_KEY（清空可移除已存密钥）"
+            placeholder="粘贴 API_KEY（留空清除）"
             @keydown.enter.prevent="submit"
           />
         </label>
 
         <label class="auth-field">
-          <span>远端网关地址 (同源部署请留空)</span>
+          <span>网关地址</span>
           <input
             v-model="draftBase"
             type="text"
             class="m3-input"
-            placeholder="例如 https://xxx.trycloudflare.com（默认留空走当前域名）"
+            placeholder="同源留空，或填 https://..."
             @keydown.enter.prevent="submit"
           />
         </label>
@@ -68,7 +68,7 @@ async function submit(): Promise<void> {
             取消
           </button>
           <button type="button" class="btn-pill primary" @click="submit">
-            保存并连接
+            保存连接
           </button>
         </div>
       </div>

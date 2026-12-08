@@ -122,60 +122,68 @@ const statusLabelMap: Record<string, string> = {
               <img :src="modelSpec.logo" :alt="modelSpec.shortName" class="modal-logo" />
             </div>
             <div>
-              <div class="modal-title">
-                任务全链路详情 · {{ modelSpec?.shortName || task?.model || '' }}
+              <div class="modal-title-row">
+                <span class="modal-title">{{ modelSpec?.shortName || task?.model || '任务详情' }}</span>
+                <span v-if="task" class="status-badge" :class="task.status">
+                  {{ statusLabelMap[task.status] || task.status }}
+                </span>
               </div>
               <code class="modal-tid">{{ ws.detailTaskId }}</code>
             </div>
           </div>
-          <button type="button" class="btn-pill" @click="ws.closeTaskDetail()">
-            关闭弹窗 (Esc)
+          <button
+            type="button"
+            class="modal-close-btn"
+            title="关闭 (Esc)"
+            aria-label="关闭"
+            @click="ws.closeTaskDetail()"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
           </button>
         </header>
 
         <div ref="scrollBody" class="modal-body">
-          <div v-if="loading && !task" class="loading-box">正在从 PostgreSQL 读取任务记录...</div>
+          <div v-if="loading && !task" class="loading-box">加载中...</div>
 
           <template v-else-if="task">
             <!-- 1. 4 格核心摘要 -->
             <div class="kpi-grid">
               <div class="kpi-box">
-                <span class="kpi-label">模型与接口</span>
+                <span class="kpi-label">模型</span>
                 <strong class="kpi-val">{{ modelSpec?.shortName || task.model }}</strong>
                 <span class="kpi-sub">{{ task.endpoint || modelSpec?.endpoint }}</span>
               </div>
               <div class="kpi-box">
-                <span class="kpi-label">状态与调用模式</span>
-                <div>
-                  <span class="status-badge" :class="task.status">
-                    {{ statusLabelMap[task.status] || task.status }}
-                  </span>
-                </div>
-                <span class="kpi-sub">{{ task.mode === 'sync' ? '同步调用 (sync)' : '异步队列 (async)' }}</span>
+                <span class="kpi-label">调用模式</span>
+                <strong class="kpi-val">{{ task.mode === 'sync' ? '同步' : '异步队列' }}</strong>
+                <span class="kpi-sub">{{ statusLabelMap[task.status] || task.status }}</span>
               </div>
               <div class="kpi-box">
-                <span class="kpi-label">执行耗时</span>
-                <strong class="kpi-val">{{ task.elapsed_sec ?? 0 }} 秒</strong>
-                <span class="kpi-sub">创建于 {{ formatTs(task.created_at) }}</span>
+                <span class="kpi-label">耗时</span>
+                <strong class="kpi-val">{{ task.elapsed_sec ?? 0 }}s</strong>
+                <span class="kpi-sub">{{ formatTs(task.created_at) }}</span>
               </div>
               <div class="kpi-box">
-                <span class="kpi-label">算力实例与媒体状态</span>
+                <span class="kpi-label">媒体状态</span>
                 <strong class="kpi-val">
                   {{
                     !task.has_ephemeral_media
-                      ? '结构化持久入库'
+                      ? '已归档'
                       : task.media_available
-                        ? '临时媒体可下载'
-                        : '临时媒体已释放'
+                        ? '可下载'
+                        : '已释放'
                   }}
                 </strong>
-                <span class="kpi-sub">节点 {{ (task.node_boot_id || 'local').slice(0, 10) }}</span>
+                <span class="kpi-sub">节点 {{ (task.node_boot_id || 'local').slice(0, 8) }}</span>
               </div>
             </div>
 
             <!-- 2. 产物直接预览区 -->
             <section v-if="task.status === 'succeeded' && task.result" class="detail-section">
-              <h4>推理产物预览</h4>
+              <h4>产物预览</h4>
 
               <EphemeralMediaNotice
                 v-if="task.has_ephemeral_media && task.media_available === false"
@@ -286,7 +294,7 @@ const statusLabelMap: Record<string, string> = {
 
             <!-- 3. 纵向执行时间线 -->
             <section class="detail-section">
-              <h4>执行过程时间线 ({{ task.timeline.length }} 个节点)</h4>
+              <h4>执行时间线 ({{ task.timeline.length }})</h4>
               <div class="timeline-list">
                 <div v-for="(ev, idx) in task.timeline" :key="idx" class="tl-item">
                   <span class="tl-dot" :class="ev.status"></span>
@@ -303,12 +311,12 @@ const statusLabelMap: Record<string, string> = {
 
             <!-- 4. 规范化 .md-code-block JSON 明细 -->
             <section class="detail-section">
-              <h4>请求参数详情（已自动剥离二进制与 Base64 载荷）</h4>
+              <h4>请求参数</h4>
               <MarkdownJsonBlock :value="task.request_details" lang="json" />
             </section>
 
             <section v-if="task.result" class="detail-section">
-              <h4>持久化结构化结果载荷</h4>
+              <h4>返回结果</h4>
               <MarkdownJsonBlock :value="task.result" lang="json" />
             </section>
 
@@ -316,7 +324,7 @@ const statusLabelMap: Record<string, string> = {
               v-if="task.vram_snapshot && Object.keys(task.vram_snapshot).length"
               class="detail-section"
             >
-              <h4>推理前后 GPU 显存与系统内存快照</h4>
+              <h4>显存与内存快照</h4>
               <MarkdownJsonBlock :value="task.vram_snapshot" lang="json" :max-height="260" />
             </section>
           </template>
@@ -399,10 +407,35 @@ const statusLabelMap: Record<string, string> = {
   object-fit: contain;
 }
 
+.modal-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .modal-title {
   font-size: 17px;
   font-weight: 500;
   letter-spacing: -0.01em;
+  color: var(--text-main);
+}
+
+.modal-close-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.modal-close-btn:hover {
+  background: var(--bg-hover);
   color: var(--text-main);
 }
 
