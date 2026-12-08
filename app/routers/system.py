@@ -169,15 +169,9 @@ async def list_models(
 
 @router.post("/system/disk/sync", dependencies=[Depends(verify_api_key)])
 async def sync_model_to_disk(req: DiskSyncRequest, response: Response) -> Dict[str, Any]:
-    """手动触发将指定模型从 Google Drive 云盘高速并发拉取到本地 SSD 磁盘（202 异步 + 进度轮询）。"""
+    """手动触发将指定模型从 Google Drive 云盘高速并发拉取到本地 SSD 磁盘（202 异步 + 进度轮询，进行中不可中途取消）。"""
     response.status_code = status.HTTP_202_ACCEPTED
     return await run_in_threadpool(disk_sync_manager.start_sync, req.model)
-
-
-@router.post("/system/disk/cancel", dependencies=[Depends(verify_api_key)])
-async def cancel_model_disk_sync(req: DiskSyncRequest) -> Dict[str, Any]:
-    """取消正在进行的模型云盘到本地磁盘拉取（保留已落盘文件，支持续传）。"""
-    return await run_in_threadpool(disk_sync_manager.cancel_sync, req.model, req.op_id)
 
 
 @router.post("/system/disk/clear", dependencies=[Depends(verify_api_key)])
@@ -240,12 +234,36 @@ async def list_tasks(
     request: Request,
     model: Optional[str] = Query(default=None, description="按模型 ID 过滤"),
     status: Optional[str] = Query(default=None, description="按任务状态过滤"),
+    mode: Optional[str] = Query(default=None, description="按执行模式过滤 (sync / async)"),
     active: bool = False,
+    page: Optional[int] = Query(default=None, ge=1, description="页码（从 1 开始，传入则启用标准分页）"),
+    page_size: int = Query(default=20, ge=1, le=200, description="每页条数"),
     cursor: Optional[str] = None,
-    limit: Optional[int] = Query(default=None, ge=1, le=200, description="最大返回条数"),
+    limit: Optional[int] = Query(default=None, ge=1, le=200, description="最大返回条数（游标模式兼容）"),
 ) -> Dict[str, Any]:
-    """查询异步任务列表。"""
+    """查询全量持久化推理任务列表（支持服务端过滤、标准页码分页与游标查询）。"""
     base_url = build_base_url(request)
+    if page is not None:
+        items, total = await run_in_threadpool(
+            lambda: task_manager.query_tasks(
+                model=model,
+                status=status,
+                mode=mode,
+                active=active,
+                page=page,
+                page_size=page_size,
+                base_url=base_url,
+            )
+        )
+        return {
+            "tasks": items,
+            "count": len(items),
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "next_cursor": None,
+        }
+
     position = None
     if cursor:
         try:
@@ -255,19 +273,25 @@ async def list_tasks(
             raise GatewayError("invalid_cursor", "无效游标", status_code=400) from exc
     if limit is None and (not active or cursor):
         limit = 50
-    items = task_manager.list_tasks(
-        model=model,
-        status=status,
-        active=active,
-        cursor=position,
-        limit=limit + 1 if limit is not None else None,
-        base_url=base_url,
+    items, total = await run_in_threadpool(
+        lambda: task_manager.query_tasks(
+            model=model,
+            status=status,
+            mode=mode,
+            active=active,
+            cursor=position,
+            limit=limit + 1 if limit is not None else None,
+            base_url=base_url,
+        )
     )
-    page = items[:limit]
+    sliced = items[:limit] if limit is not None else items
     return {
-        "tasks": page,
-        "count": len(page),
-        "next_cursor": (str(page[-1]["created_at"]) + ":" + page[-1]["task_id"])
+        "tasks": sliced,
+        "count": len(sliced),
+        "total": total,
+        "page": 1,
+        "page_size": limit or max(1, len(sliced)),
+        "next_cursor": (str(sliced[-1]["created_at"]) + ":" + sliced[-1]["task_id"])
         if limit is not None and len(items) > limit
         else None,
     }

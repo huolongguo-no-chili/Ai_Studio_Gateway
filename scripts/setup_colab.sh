@@ -21,13 +21,23 @@ git -C "${COMFY_DIR}" checkout --detach "${COMFY_REV}"
 uv pip install --system -q -r "${COMFY_DIR}/requirements.txt" -r "${APP_DIR}/requirements.txt"
 # The extension receives the verified SSD snapshot path at process startup.
 
-echo "[4/5] 构建 Qwen3-ASR / Aligner 独立 Python 3.12 虚拟环境..."
+echo "[4/6] 构建 Qwen3-ASR / Aligner 独立 Python 3.12 虚拟环境..."
 if [ ! -d "${ASR_VENV}" ]; then
   uv venv "${ASR_VENV}" --python 3.12 -q
 fi
 uv pip install --python "${ASR_VENV}/bin/python" -q qwen-asr==0.0.6 soundfile
 
-echo "[5/5] 安装 Cloudflare Tunnel 客户端..."
+echo "[5/6] 构建 Vue 3 + TypeScript 前端静态包 (frontend/dist)..."
+if command -v npm >/dev/null 2>&1; then
+  PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm --prefix "${APP_DIR}/frontend" install --no-audit --no-fund --silent
+  npm --prefix "${APP_DIR}/frontend" run build
+fi
+
+if [ -n "${DATABASE_DIRECT_URL:-}${DATABASE_URL:-}" ]; then
+  (cd "${APP_DIR}" && alembic upgrade head)
+fi
+
+echo "[6/6] 安装 Cloudflare Tunnel 客户端..."
 CF_VERSION=2026.12.0
 CF_SHA256=55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef
 if ! echo "$CF_SHA256  /content/cloudflared" | sha256sum --check --status; then

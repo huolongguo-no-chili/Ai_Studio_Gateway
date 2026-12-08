@@ -1,4 +1,4 @@
-"""CPU-only regressions for disk cancellation and task-scoped progress."""
+"""CPU-only regressions for non-cancellable disk sync snapshots and task-scoped progress."""
 
 import asyncio
 from concurrent.futures import Future
@@ -9,14 +9,16 @@ from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 
+from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 from app.config import settings
 from app.core import model_cache
 from app.core.model_cache import ModelDiskSyncManager
 from app.core.vram_manager import VRAMManager
+from app.main import app
 from app.routers import system
-from app.schemas.common import DiskSyncRequest, DiskSyncStatus, TaskInfoResponse
+from app.schemas.common import DiskSyncStatus, TaskInfoResponse
 
 
 def run_concurrently(*calls):
@@ -35,11 +37,24 @@ def run_concurrently(*calls):
     return [future.result(timeout=5) for future in futures]
 
 
-class DiskCancellationTests(unittest.TestCase):
-    def test_repeated_cancel_with_concurrent_health_and_models(self):
+class DiskNoMidFlightCancelTests(unittest.TestCase):
+    def test_user_cancel_endpoint_is_removed_and_concurrent_snapshots_stay_isolated(self):
         manager = ModelDiskSyncManager()
+        self.assertFalse(hasattr(manager, "cancel_sync"))
+
+        with patch.object(settings, "api_key", "private-test-key-just-for-this-session"):
+            client = TestClient(app, base_url="https://fixture.test")
+            try:
+                resp = client.post(
+                    "/api/v1/system/disk/cancel",
+                    headers={"X-API-Key": settings.api_key},
+                    json={"model": "hy_mt3"},
+                )
+                self.assertEqual(resp.status_code, 404)
+            finally:
+                client.close()
+
         model = "minimax_h3"
-        req = DiskSyncRequest(model=model)
         vram = VRAMManager()
         drive = {"disk_ready": False, "missing_files": [], "model_dir": "fixture"}
         with (
@@ -51,33 +66,25 @@ class DiskCancellationTests(unittest.TestCase):
             patch("app.core.vram_manager._read_nvidia_smi_stats", return_value=None),
             patch("app.core.vram_manager._try_import_torch", return_value=None),
         ):
-            for status in ("idle", "running", "cancelled", "succeeded", "failed"):
-                with self.subTest(status=status):
-                    if status != "idle":
-                        manager._sync_states[model] = DiskSyncStatus(status=status).model_dump()
-                        manager._cancel_events[model] = Event()
-
-                    def cancel():
-                        return asyncio.run(system.cancel_model_disk_sync(req))
-
-                    a, b, health, models = run_concurrently(
-                        cancel,
-                        cancel,
+            for st_val in ("idle", "running", "succeeded", "failed"):
+                with self.subTest(status=st_val):
+                    if st_val != "idle":
+                        manager._sync_states[model] = DiskSyncStatus(status=st_val).model_dump()
+                    h1, h2, m1, m2 = run_concurrently(
+                        lambda: asyncio.run(system.system_health(refresh=False)),
                         lambda: asyncio.run(system.system_health(refresh=False)),
                         lambda: asyncio.run(system.list_models(refresh=False)),
+                        lambda: asyncio.run(system.list_models(refresh=False)),
                     )
-                    self.assertEqual(a, b)
-                    self.assertEqual(a["cancelled"], status == "running")
-                    self.assertEqual(a["sync"]["status"], status)
-                    self.assertEqual(health["disk_ops"].get(model, {"status": "idle"})["status"], status)
-                    item = next(m for m in models["models"] if m.id == model)
-                    self.assertEqual(item.disk_sync.status, status)
-                    a["sync"]["message"] = "changed by caller"
-                    self.assertNotEqual(manager.get_sync_state(model)["message"], "changed by caller")
-                    if status == "running":
-                        self.assertTrue(manager._cancel_events[model].is_set())
+                    self.assertEqual(h1["disk_ops"].get(model, {"status": "idle"})["status"], st_val)
+                    self.assertEqual(h2["disk_ops"].get(model, {"status": "idle"})["status"], st_val)
+                    item = next(m for m in m1["models"] if m.id == model)
+                    self.assertEqual(item.disk_sync.status, st_val)
+                    snapshot_copy = manager.get_sync_state(model)
+                    snapshot_copy["message"] = "mutated_by_caller"
+                    self.assertNotEqual(manager.get_sync_state(model)["message"], "mutated_by_caller")
 
-    def test_cancel_while_scanning_an_already_cached_file(self):
+    def test_runtime_shutdown_cleanly_reclaims_inflight_transfer_worker(self):
         manager = ModelDiskSyncManager()
         model = "hy_mt3"
         scanning, resume = Event(), Event()
@@ -105,11 +112,11 @@ class DiskCancellationTests(unittest.TestCase):
                     return_value={"in_ram": False, "in_vram": False},
                 ),
             ):
-                try:
+                with manager.exclusive_runtime():
                     manager.start_sync(model)
                     self.assertTrue(scanning.wait(timeout=2))
-                    self.assertTrue(manager.cancel_sync(model)["cancelled"])
-                finally:
+                    for ev in manager._shutdown_events.values():
+                        ev.set()
                     resume.set()
                 deadline = monotonic() + 3
                 while manager.get_sync_state(model)["status"] == "running" and monotonic() < deadline:

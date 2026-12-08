@@ -127,7 +127,7 @@ class ModelDiskSyncManager:
         self._lock = threading.Lock()
         self._condition = threading.Condition(self._lock)
         self._sync_states = {}
-        self._cancel_events = {}
+        self._shutdown_events = {}
         self._users = Counter()
         self._writers = set()
         self._waiting = deque()
@@ -161,7 +161,7 @@ class ModelDiskSyncManager:
             finally:
                 # Keep sole ownership of the SSD until every child has actually exited.
                 with self._condition:
-                    for event in self._cancel_events.values():
+                    for event in self._shutdown_events.values():
                         event.set()
                     self._condition.notify_all()
                     self._condition.wait_for(lambda: not self._writers)
@@ -428,7 +428,7 @@ class ModelDiskSyncManager:
         event = threading.Event()
         with self._condition:
             self._manifest_cache.pop(model_id, None)
-            self._cancel_events[model_id] = event
+            self._shutdown_events[model_id] = event
             self._sync_states[model_id] = {
                 **_IDLE_SYNC_STATE,
                 "status": "running",
@@ -607,32 +607,17 @@ class ModelDiskSyncManager:
                     state.update(
                         status="cancelled" if event.is_set() else "failed",
                         phase="complete",
-                        message="已取消，已校验分块可续传" if event.is_set() else "磁盘拉取失败",
+                        message="网关停止，已校验分块可续传" if event.is_set() else "磁盘拉取失败",
                         speed_mb_s=0,
                         eta_sec=None,
                     )
                 self._streams += streams
                 if op in self._waiting:
                     self._waiting.remove(op)
-                self._cancel_events.pop(mid, None)
+                self._shutdown_events.pop(mid, None)
                 self._reserved.pop(mid, None)
                 self._writers.discard(mid)
                 self._condition.notify_all()
-
-    def cancel_sync(self, model_id, op_id=None):
-        if model_id not in settings.model_specs:
-            raise GatewayError("invalid_model", "未知模型", status_code=400)
-        with self._condition:
-            st = self._sync_states.get(model_id, _IDLE_SYNC_STATE)
-            if op_id and st.get("op_id") != op_id:
-                raise GatewayError("operation_changed", "拉取代次已变化", status_code=409)
-            ev = self._cancel_events.get(model_id)
-            accepted = ev is not None and st["status"] == "running" and st.get("phase") != "publishing"
-            if accepted:
-                ev.set()
-                st["message"] = "正在取消拉取..."
-                self._condition.notify_all()
-            return {"model": model_id, "cancelled": accepted, "sync": dict(st)}
 
     def clear_local_cache(self, model_id=None, op_id=None):
         targets = [model_id] if model_id else sorted(settings.model_specs)

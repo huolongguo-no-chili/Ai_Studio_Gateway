@@ -1,6 +1,6 @@
 # AI Studio Gateway v5.0
 
-面向云端 GPU（Google Colab L4 22GB / A100 40GB+，Cloudflare Tunnel 公网 HTTPS）的 **6 模型独立 REST API 网关与可视化调度工作台**。
+面向云端 GPU（Google Colab L4 22GB / A100 40GB+，Cloudflare Tunnel 公网 HTTPS）的 **6 模型独立 REST API 网关、Vue 3 锁定视口控制台与海外 PostgreSQL 规范化任务账本平台**。
 
 ## 独立模型接口一览
 
@@ -17,10 +17,11 @@
 
 - `GET /api/v1/system/health`：GPU 显存、系统内存（RAM）实时占用、驻留模型与队列状态
 - `GET /api/v1/system/models`：6 个模型的元数据、磁盘落盘状态及显存 / 系统内存驻留状态
+- `POST /api/v1/system/disk/sync` / `POST /api/v1/system/disk/clear`：将模型从 Google Drive 并发拉取至本地高速 SSD（拉取期间锁定直至完成），或在卸下内存后手动清理本地 SSD 缓存
 - `POST /api/v1/system/vram/preload` / `POST /api/v1/system/vram/unload`：手动加载或卸载 GPU 显存驻留模型
 - `POST /api/v1/system/ram/preload` / `POST /api/v1/system/ram/unload`：手动将模型入驻系统内存（0 显存占用）或彻底释放系统内存并归还 OS
-- `GET /api/v1/tasks` / `GET /api/v1/tasks/{task_id}` / `DELETE /api/v1/tasks/{task_id}`：统一异步任务列表、查询与清理
-- `GET /api/v1/files/{filename}`：产物下载（支持 `X-API-Key`、`Authorization: Bearer`、资源专用短期签名 与 HTTP Range）
+- `GET /api/v1/tasks` / `GET /api/v1/tasks/{task_id}` / `POST /api/v1/tasks/{task_id}/cancel` / `DELETE /api/v1/tasks/{task_id}`：基于海外 PostgreSQL 17 的全量同步/异步推理任务筛选分页、详情审计、运行中断与清理（图像/音视频非结构化产物不入库，当前实例有效期内及时下载）
+- `GET /api/v1/files/{filename}`：当前会话临时媒体产物下载（支持 `X-API-Key`、`Authorization: Bearer`、资源专用短期签名 与 HTTP Range）
 
 ## Colab 一键启动
 
@@ -52,10 +53,8 @@ subprocess.run([sys.executable, "/content/gateway/scripts/colab_runtime.py", "de
 
 ### 3. 手动加载和传输
 
-从控制台依次执行「拉取到磁盘」「入驻内存」「加载显存」。低于 36 GiB 的 GPU 上，手动激活 FLUX 或 H3 后会显示「受管显存（按需迁移）」。悬停可查看上次探测的 CPU 与 CUDA 权重字节。大显存卡按实际全量驻留验收。开启 ASR 时间戳或生成 SRT/VTT 前，还需手动激活 Aligner。
+从控制台依次执行「拉取磁盘」「入驻内存」「加载显存」。拉取进行中胶囊原位展示渐变进度并锁定（禁止中途取消）；落盘完成后呈现绿色「已落盘」，未驻留内存/显存时鼠标悬停变红即可一键清理本地 SSD 缓存。低于 36 GiB 的 GPU 上，手动激活 FLUX 或 H3 后显示「受管显存」。开启 ASR 时间戳或生成 SRT/VTT 前，还需手动激活 Aligner。
 
-拉取使用 Colab 已挂载的 Google Drive，全网关最多同时传输四个文件。每个文件顺序读取，每 16 MiB 实时刷新进度，每 256 MiB 或收到停止信号时将断点刷到 SSD。取消保留 `.part` 和 `.part.meta`。进度含可复用字节，本次速率只计新传输的数据。只有完整模型提交 `.manifest.json` 后才允许加载，随后可以离线使用。云盘文件更新时应刷新修改时间，保留同一大小和修改时间的内容变更需要手动清理本地缓存并重新拉取。
+配置环境变量 `DATABASE_URL`（及可选 `DATABASE_DIRECT_URL`，参考 `.env.example`）后，网关自动将全部 6 个模型的同步与异步推理任务持久化至海外 PostgreSQL 17 数据库（Alembic 迁移：`alembic upgrade head`）。生成的视频、图像与分离音轨等非结构化二进制媒体绝不写入数据库，请在生成当次算力会话内及时下载。
 
-4.x 已发布的 SSD 快照在启动时就地升级。旧版未发布的分块在下一次显式拉取时重新传输。浏览器首次使用新版需输入一次管理密钥。原先配置 Drive API 或 rclone 的部署需挂载项目约定的 Drive 目录。
-
-本地预览可使用 `scripts/local_gateway.ps1` 或 `scripts/local_gateway.sh`。启动时优先读取 `API_KEY`，未设置时使用当前用户的私有文件 `~/.ai-studio-gateway/local.key`。历史整改与验收记录已归档至 [doc/README.md](doc/README.md)。
+本地预览可使用 `scripts/local_gateway.ps1` 或 `scripts/local_gateway.sh`（自动构建 `frontend/dist` 并后台启动 FastAPI）。前端独立开发可运行 `npm --prefix frontend run dev`（自动代理 `/api` 至 `127.0.0.1:8765`）。架构设计与历史归档详见 [doc/README.md](doc/README.md)。

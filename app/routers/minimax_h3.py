@@ -4,14 +4,11 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, Request, Response, status
 
-from fastapi.concurrency import run_in_threadpool
-
-from app.auth import build_base_url, verify_api_key
-from app.core.media import build_dual_openapi_extra, parse_dual_request
-from app.core.vram_manager import vram_manager
-from app.core.task_manager import task_manager, idempotency_key
+from app.auth import verify_api_key
+from app.core.dispatcher import dispatch_parsed_inference, parse_ready_dual_request
+from app.core.media import build_dual_openapi_extra
 from app.schemas.minimax_h3 import MiniMaxH3Request
 from app.services.minimax_h3 import minimax_h3_service
 
@@ -27,21 +24,16 @@ router = APIRouter(prefix="/api/v1/minimax-h3", tags=["MiniMax-H3"])
         file_fields={"first_frame_file": ".png", "last_frame_file": ".png"},
     ),
 )
-async def create_minimax_video(request: Request) -> Dict[str, Any]:
-    """
-    提交 Comfy-Org/MiniMax-H3 异步视频生成任务。
-    支持 application/json（首尾帧 URL/Base64）与 multipart/form-data（首尾帧文件上传）。
-    """
-    if not task_manager.known_key(idempotency_key(request)):
-        await run_in_threadpool(vram_manager.require_ready, "minimax_h3")
-    req, single_files, _ = await parse_dual_request(
+async def create_minimax_video(request: Request, response: Response) -> Dict[str, Any]:
+    """提交 Comfy-Org/MiniMax-H3 异步视频生成任务（支持 JSON 与 Multipart 双协议）。"""
+    req, single_files, _ = await parse_ready_dual_request(
         request,
+        "minimax_h3",
         MiniMaxH3Request,
         file_fields={"first_frame_file": ".png", "last_frame_file": ".png"},
     )
     first_file = single_files.get("first_frame_file") or single_files.get("first_frame")
     last_file = single_files.get("last_frame_file") or single_files.get("last_frame")
-    base_url = build_base_url(request)
 
     summary = {
         "prompt": req.prompt[:120],
@@ -65,18 +57,19 @@ async def create_minimax_video(request: Request) -> Dict[str, Any]:
         },
     }
 
-    return await run_in_threadpool(
-        task_manager.submit,
-        model="minimax_h3",
-        fn=lambda tid: minimax_h3_service.generate(
+    return await dispatch_parsed_inference(
+        request=request,
+        response=response,
+        model_id="minimax_h3",
+        endpoint="POST /api/v1/minimax-h3/generations",
+        is_sync=False,
+        summary=summary,
+        request_details=request_details,
+        runner=lambda tid, base_url: minimax_h3_service.generate(
             task_id=tid,
             req=req,
             base_url=base_url,
             first_frame_file=first_file,
             last_frame_file=last_file,
         ),
-        params_summary=summary,
-        base_url=base_url,
-        endpoint="POST /api/v1/minimax-h3/generations",
-        request_details=request_details,
     )

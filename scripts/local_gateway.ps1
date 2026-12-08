@@ -119,6 +119,22 @@ function Start-Gateway {
         exit 1
     }
 
+    $distIndex = Join-Path $script:RepoRoot "frontend\dist\index.html"
+    if (-not (Test-Path -LiteralPath $distIndex -PathType Leaf)) {
+        $npmCmd = Get-Command "npm" -ErrorAction SilentlyContinue
+        if ($npmCmd) {
+            Write-Output "检测到 frontend/dist 尚未构建，正在执行 Vue 3 生产构建..."
+            $feDir = Join-Path $script:RepoRoot "frontend"
+            if (-not (Test-Path -LiteralPath (Join-Path $feDir "node_modules"))) {
+                $env:PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1"
+                & npm --prefix $feDir install --no-audit --no-fund
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            & npm --prefix $feDir run build
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+    }
+
     $logDir = Split-Path -Parent $script:LogFile
     if ($logDir -and -not (Test-Path -LiteralPath $logDir)) {
         New-Item -ItemType Directory -Path $logDir -Force | Out-Null
