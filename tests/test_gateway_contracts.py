@@ -578,6 +578,37 @@ class QueueTests(unittest.TestCase):
         finally:
             restarted.shutdown()
 
+    def test_utf8_jsonb_byte_budget_prevents_pg_check_violation(self):
+        # 30,000 个汉字 = 90,000 UTF-8 字节 (> 65,536)，8,000 个时间戳 (> 262,144)
+        huge_cn_text = "多模态网关持久化测试" * 3000
+        huge_timestamps = [
+            {"text": "测试词条", "start_time": round(i * 0.2, 2), "end_time": round(i * 0.2 + 0.18, 2)}
+            for i in range(8000)
+        ]
+        out = self.m.record_sync(
+            "qwen3_asr",
+            lambda _tid: {
+                "model": "qwen3_asr",
+                "text": "完整转写结果正文保留",
+                "timestamps": huge_timestamps,
+                "elapsed_sec": 3.2,
+            },
+            params_summary={"language": "Chinese"},
+            endpoint="POST /api/v1/qwen3-asr/transcriptions",
+            request_details={"context": huge_cn_text, "texts": [huge_cn_text[:2000]] * 40},
+        )
+        # 同步调用返回值本身保持原始结果完整返回给调用方
+        self.assertEqual(len(out["timestamps"]), 8000)
+
+        # 数据库归档行严格受控于 PostgreSQL pg_column_size 上限之内
+        items = self.m.list_tasks(model="qwen3_asr", limit=1)
+        raw_row = self.m._ensure_repo().get_task(items[0]["task_id"], include_events=False)
+        req_bytes = len(json.dumps(raw_row.request_details, ensure_ascii=False).encode("utf-8"))
+        res_bytes = len(json.dumps(raw_row.result_payload, ensure_ascii=False).encode("utf-8"))
+        self.assertLess(req_bytes, 60000)
+        self.assertLess(res_bytes, 240000)
+        self.assertEqual(raw_row.result_payload["text"], "完整转写结果正文保留")
+
 
 class RestTests(unittest.TestCase):
     def setUp(self):
@@ -661,11 +692,13 @@ class RestTests(unittest.TestCase):
             self.assertEqual(
                 (page("?active=true")["count"], page("?active=true")["next_cursor"]), (230, None)
             )
-            # 标准页码分页与 mode 筛选
+            # 标准页码分页与 mode 筛选（同时包含 items 与 tasks）
             paged = page("?page=12&page_size=20")
             self.assertEqual((paged["total"], paged["page"], paged["count"]), (231, 12, 11))
+            self.assertEqual(len(paged["items"]), 11)
+            self.assertEqual(paged["items"], paged["tasks"])
             sync_only = page("?mode=sync&page=1&page_size=20")
-            self.assertEqual((sync_only["total"], sync_only["tasks"][0]["task_id"]), (1, "0"))
+            self.assertEqual((sync_only["total"], sync_only["items"][0]["task_id"]), (1, "0"))
             # 游标分页向后兼容
             first = page("?active=true&limit=100")
             self.assertEqual(first["count"], 100)

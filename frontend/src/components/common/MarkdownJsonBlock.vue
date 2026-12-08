@@ -79,7 +79,7 @@ async function copyCode(): Promise<void> {
       copied.value = false
     }, 1600)
   } catch {
-    // 剪贴板权限受限时忽略
+    // 剪贴板权限受限时静默跳过
   }
 }
 </script>

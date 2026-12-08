@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRouter } from 'vue-router'
-import ResourceCapsuleGroup from '@/components/ResourceCapsuleGroup.vue'
+import ResourceCapsuleGroup from '@/components/common/ResourceCapsuleGroup.vue'
 import { MODEL_ORDER, MODEL_SPECS } from '@/specs/models'
 import { useConnectionStore } from '@/stores/connection'
 import { useResourcesStore } from '@/stores/resources'
@@ -213,7 +213,8 @@ function residencyBadge(id: ModelId): { label: string; cls: string } {
 .overview-page {
   display: flex;
   flex-direction: column;
-  height: 100dvh;
+  height: 100%;
+  min-height: 0;
   overflow: hidden;
 }
 
@@ -461,7 +462,7 @@ function residencyBadge(id: ModelId): { label: string; cls: string } {
 }
 
 .card-controls {
-  height: 32px;
+  height: 30px;
   flex-shrink: 0;
 }
 

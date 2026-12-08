@@ -237,7 +237,7 @@ async def list_tasks(
     mode: Optional[str] = Query(default=None, description="按执行模式过滤 (sync / async)"),
     active: bool = False,
     page: Optional[int] = Query(default=None, ge=1, description="页码（从 1 开始，传入则启用标准分页）"),
-    page_size: int = Query(default=20, ge=1, le=200, description="每页条数"),
+    page_size: int = Query(default=20, ge=1, le=100, description="每页条数（1..100）"),
     cursor: Optional[str] = None,
     limit: Optional[int] = Query(default=None, ge=1, le=200, description="最大返回条数（游标模式兼容）"),
 ) -> Dict[str, Any]:
@@ -256,6 +256,7 @@ async def list_tasks(
             )
         )
         return {
+            "items": items,
             "tasks": items,
             "count": len(items),
             "total": total,
@@ -286,6 +287,7 @@ async def list_tasks(
     )
     sliced = items[:limit] if limit is not None else items
     return {
+        "items": sliced,
         "tasks": sliced,
         "count": len(sliced),
         "total": total,

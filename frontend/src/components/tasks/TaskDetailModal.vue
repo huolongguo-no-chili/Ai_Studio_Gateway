@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { fetchTaskDetail } from '@/api/tasks'
-import EphemeralMediaNotice from '@/components/EphemeralMediaNotice.vue'
-import MarkdownJsonBlock from '@/components/MarkdownJsonBlock.vue'
+import MarkdownJsonBlock from '@/components/common/MarkdownJsonBlock.vue'
+import EphemeralMediaNotice from '@/components/stage/EphemeralMediaNotice.vue'
 import { MODEL_SPECS } from '@/specs/models'
 import { useWorkspaceStore } from '@/stores/workspace'
 import type { TaskRecord } from '@/types/gateway'
@@ -14,7 +14,6 @@ const scrollBody = ref<HTMLElement | null>(null)
 let pollTimer: number | null = null
 
 const isOpen = computed(() => Boolean(ws.detailTaskId))
-
 const modelSpec = computed(() => (task.value ? MODEL_SPECS[task.value.model] : null))
 
 function stopLivePoll(): void {
@@ -67,10 +66,7 @@ function onKeyDown(e: KeyboardEvent): void {
   }
 }
 
-onMounted(() => {
-  window.addEventListener('keydown', onKeyDown)
-})
-
+onMounted(() => window.addEventListener('keydown', onKeyDown))
 onBeforeUnmount(() => {
   stopLivePoll()
   window.removeEventListener('keydown', onKeyDown)
@@ -99,7 +95,6 @@ const statusLabelMap: Record<string, string> = {
       @click.self="ws.closeTaskDetail()"
     >
       <div class="modal-panel" role="dialog" aria-modal="true">
-        <!-- 顶部标题栏 -->
         <header class="modal-header">
           <div class="header-left">
             <img v-if="modelSpec" :src="modelSpec.logo" :alt="modelSpec.shortName" class="modal-logo" />
@@ -115,12 +110,11 @@ const statusLabelMap: Record<string, string> = {
           </button>
         </header>
 
-        <!-- 独立滚动内容体（切换任务自动归零 scrollTop） -->
         <div ref="scrollBody" class="modal-body">
           <div v-if="loading && !task" class="loading-box">正在从 PostgreSQL 读取任务记录...</div>
 
           <template v-else-if="task">
-            <!-- 1. 顶部 4 格核心摘要 -->
+            <!-- 1. 4 格核心摘要 -->
             <div class="kpi-grid">
               <div class="kpi-box">
                 <span class="kpi-label">模型与接口</span>
@@ -165,7 +159,6 @@ const statusLabelMap: Record<string, string> = {
                 :media-files="task.media_files"
               />
 
-              <!-- MiniMax-H3 视频预览 (<video controls>) -->
               <div
                 v-else-if="task.model === 'minimax_h3' && typeof task.result.url === 'string'"
                 class="preview-box"
@@ -184,12 +177,11 @@ const statusLabelMap: Record<string, string> = {
                     target="_blank"
                     rel="noopener"
                   >
-                    立即下载视频文件
+                    及时下载视频文件
                   </a>
                 </div>
               </div>
 
-              <!-- FLUX.3 图像预览 -->
               <div
                 v-else-if="task.model === 'flux3_klein' && Array.isArray(task.result.images)"
                 class="flux-preview-grid"
@@ -221,7 +213,6 @@ const statusLabelMap: Record<string, string> = {
                 </div>
               </div>
 
-              <!-- BS-RoFormer 音轨预览 -->
               <div
                 v-else-if="task.model === 'bs_roformer' && Array.isArray(task.result.stems)"
                 class="stems-preview"
@@ -248,7 +239,6 @@ const statusLabelMap: Record<string, string> = {
                 </div>
               </div>
 
-              <!-- 文本 / 翻译 / 字幕持久预览 -->
               <div
                 v-else-if="task.result.translated_text || task.result.text || task.result.srt"
                 class="text-preview-card"
@@ -259,7 +249,6 @@ const statusLabelMap: Record<string, string> = {
               </div>
             </section>
 
-            <!-- 错误详情 -->
             <section v-if="task.error" class="detail-section">
               <h4>异常信息</h4>
               <MarkdownJsonBlock :value="task.error" lang="json" :max-height="220" />

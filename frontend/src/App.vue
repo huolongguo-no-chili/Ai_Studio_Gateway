@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted } from 'vue'
 import { RouterView } from 'vue-router'
-import AuthConnectionModal from '@/components/AuthConnectionModal.vue'
-import TaskDetailModal from '@/components/TaskDetailModal.vue'
-import AppShell from '@/layouts/AppShell.vue'
+import AuthConnectionModal from '@/components/common/AuthConnectionModal.vue'
+import AppShell from '@/components/layout/AppShell.vue'
+import TaskDetailModal from '@/components/tasks/TaskDetailModal.vue'
 import { useResourcesStore } from '@/stores/resources'
 import { useWorkspaceStore } from '@/stores/workspace'
 

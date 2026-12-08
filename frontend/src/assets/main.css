@@ -33,8 +33,9 @@
   --danger-border: #f2b8b5;
 
   --rail-width: 92px;
+  --topbar-height: 56px;
   --header-height: 60px;
-  --settings-width: 356px;
+  --settings-width: 340px;
 
   --radius-sm: 8px;
   --radius-md: 12px;
@@ -330,4 +331,46 @@ button:disabled {
 .m3-textarea {
   resize: vertical;
   min-height: 68px;
+}
+
+/* 统一工作台右下角定宽运行 / 停止原位切换主按钮（方案 3.2：空闲蓝底，运行中红色描边 + 实时百分比） */
+.primary-exec-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 136px;
+  height: 38px;
+  padding: 0 16px;
+  flex-shrink: 0;
+  border-radius: var(--radius-md);
+  border: 1.5px solid var(--primary);
+  background: var(--primary);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+
+.primary-exec-btn:hover {
+  background: var(--primary-hover);
+  border-color: var(--primary-hover);
+}
+
+.primary-exec-btn.is-stop {
+  background: var(--danger-bg);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.primary-exec-btn.is-stop:hover {
+  background: var(--danger);
+  color: #ffffff;
+}
+
+.primary-exec-btn.is-unready {
+  background: #e2eaf6;
+  border-color: #c6d4ea;
+  color: #41536f;
 }

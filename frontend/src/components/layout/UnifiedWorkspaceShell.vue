@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import ModelApiDocPane from '@/components/ModelApiDocPane.vue'
-import ResourceCapsuleGroup from '@/components/ResourceCapsuleGroup.vue'
+import ModelApiDocPane from '@/components/common/ModelApiDocPane.vue'
+import ResourceCapsuleGroup from '@/components/common/ResourceCapsuleGroup.vue'
 import ParamAccordion from '@/components/controls/ParamAccordion.vue'
 import SchemaParamList from '@/components/controls/SchemaParamList.vue'
 import { MODEL_SPECS } from '@/specs/models'
@@ -34,7 +34,7 @@ watch(
 
 <template>
   <div class="workspace-shell">
-    <!-- 顶栏固定 60px：模型品牌 + 零位移三槽资源胶囊 + 工作台/API 切换 -->
+    <!-- 工作台固定头栏 (height: 60px, 绝不折行、绝无下方弹出进度横幅) -->
     <header class="ws-topbar" data-testid="workspace-topbar">
       <div class="ws-brand">
         <img :src="spec.logo" :alt="spec.shortName" class="ws-logo" />
@@ -43,7 +43,7 @@ watch(
             <h1 class="ws-name">{{ spec.shortName }}</h1>
             <span class="ws-tag">{{ spec.tag }}</span>
           </div>
-          <div class="ws-repo">{{ spec.repo }}</div>
+          <div class="ws-repo" :title="spec.summary">{{ spec.summary }}</div>
         </div>
       </div>
 
@@ -65,7 +65,7 @@ watch(
             :class="{ active: activeView === 'apidoc' }"
             @click="activeView = 'apidoc'"
           >
-            API 接入
+            API 文档
           </button>
         </div>
 
@@ -75,7 +75,7 @@ watch(
           class="btn-pill drawer-toggle-btn"
           @click="mobileDrawerOpen = !mobileDrawerOpen"
         >
-          参数设置
+          参数面板
         </button>
       </div>
     </header>
@@ -85,46 +85,45 @@ watch(
       <ModelApiDocPane :model-id="modelId" />
     </div>
 
-    <!-- 统一锁定视口双栏工作台主体 (calc(100dvh - 60px)) -->
+    <!-- 统一双栏工作台主体 (主舞台 StagePane + 定宽 340px 参数栏 SettingsCol) -->
     <div v-else class="ws-body">
-      <!-- 左栏：自适应结果舞台 + 底部操作坞 -->
       <section class="ws-stage-col">
         <slot />
       </section>
 
-      <!-- 窄屏抽屉遮罩 -->
+      <!-- < 1080px 滑出式抽屉遮罩 -->
       <div
         v-if="mobileDrawerOpen"
         class="drawer-backdrop"
         @click="mobileDrawerOpen = false"
       ></div>
 
-      <!-- 右栏：纯块级独立滚动参数栏（展开「次要参数」永不压缩裁剪） -->
+      <!-- 右栏：顶部固定小标题+重置，下方纯块级独立内滚（展开「次要参数」100% 完整可滚到底） -->
       <aside
         class="ws-settings-col"
         :class="{ 'drawer-open': mobileDrawerOpen }"
         data-testid="workspace-settings-col"
       >
-        <div ref="settingsScrollEl" class="settings-scroll" data-testid="settings-scroll">
-          <div class="settings-head">
-            <span class="settings-title">推理参数配置</span>
-            <button
-              type="button"
-              class="reset-btn"
-              @click="ws.resetForm(modelId)"
-            >
-              恢复默认
-            </button>
-          </div>
+        <div class="settings-fixed-head">
+          <span class="settings-title">参数配置</span>
+          <button
+            type="button"
+            class="reset-btn"
+            @click="ws.resetForm(modelId)"
+          >
+            重置默认
+          </button>
+        </div>
 
-          <!-- 主要参数 -->
+        <div ref="settingsScrollEl" class="settings-scroll" data-testid="settings-scroll">
+          <!-- 主要参数常驻 -->
           <SchemaParamList
             :model-id="modelId"
             :controls="spec.primaryControls"
             :form="form"
           />
 
-          <!-- 次要参数（纯块级展开，100% 完整可滚到底） -->
+          <!-- 次要参数（无 overflow: hidden 裁切隐患，展开后自然撑开滚动高度） -->
           <ParamAccordion
             v-if="spec.secondaryControls.length > 0"
             title="次要参数"
@@ -147,7 +146,8 @@ watch(
   display: flex;
   flex-direction: column;
   width: 100%;
-  height: 100dvh;
+  height: 100%;
+  min-height: 0;
   overflow: hidden;
 }
 
@@ -161,6 +161,7 @@ watch(
   padding: 0 18px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border-light);
+  white-space: nowrap;
 }
 
 .ws-brand {
@@ -168,6 +169,7 @@ watch(
   align-items: center;
   gap: 10px;
   min-width: 0;
+  flex: 1;
 }
 
 .ws-logo {
@@ -268,6 +270,8 @@ watch(
 }
 
 .ws-settings-col {
+  display: flex;
+  flex-direction: column;
   height: 100%;
   min-height: 0;
   background: var(--bg-surface);
@@ -275,25 +279,19 @@ watch(
   overflow: hidden;
 }
 
-/* 关键反裁剪法则：使用 display: block + overflow-y: auto，严禁 flex-column 挤压折叠面板 */
-.settings-scroll {
-  display: block;
-  height: 100%;
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  padding: 14px 16px 36px;
-}
-
-.settings-head {
+.settings-fixed-head {
+  height: 44px;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 14px;
+  padding: 0 18px;
+  border-bottom: 1px solid var(--border-light);
+  background: var(--bg-subtle);
 }
 
 .settings-title {
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 700;
 }
 
@@ -303,11 +301,22 @@ watch(
   color: var(--primary);
 }
 
+/* 核心反裁剪规范：纯块级独立纵向滚动容器，严禁对内部折叠面板做 flex-shrink 压缩 */
+.settings-scroll {
+  display: block;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 16px 18px 36px;
+}
+
 .drawer-backdrop {
   display: none;
 }
 
-@media (max-width: 1120px) {
+/* 中小屏幕 (< 1080px) 平滑切换为右侧滑出抽屉浮层 Slide-over Drawer */
+@media (max-width: 1080px) {
   .drawer-toggle-btn {
     display: inline-flex;
   }
@@ -321,7 +330,7 @@ watch(
     top: 0;
     right: 0;
     bottom: 0;
-    width: min(360px, 90vw);
+    width: min(340px, 90vw);
     z-index: 40;
     box-shadow: -12px 0 32px rgba(15, 23, 42, 0.14);
     transform: translateX(100%);

@@ -26,6 +26,17 @@ export const useConnectionStore = defineStore('connection', () => {
   const toasts = ref<ToastItem[]>([])
   let toastSeq = 0
 
+  if (typeof window !== 'undefined') {
+    window.addEventListener('storage', (e) => {
+      if (e.key === 'ai_studio_gateway_api_key' || e.key === null) {
+        apiKey.value = getStoredApiKey()
+      }
+      if (e.key === 'ai_studio_gateway_base_url' || e.key === null) {
+        baseUrl.value = getStoredBaseUrl()
+      }
+    })
+  }
+
   function notify(text: string, kind: ToastItem['kind'] = 'info', durationMs = 3600): void {
     const id = ++toastSeq
     toasts.value.push({ id, kind, text })
@@ -50,7 +61,6 @@ export const useConnectionStore = defineStore('connection', () => {
 
   function markUnauthorized(): void {
     authError.value = true
-    showAuthModal.value = true
   }
 
   function markConnected(): void {

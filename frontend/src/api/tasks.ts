@@ -10,7 +10,7 @@ export interface TasksQuery {
   page_size?: number
 }
 
-export function fetchTasksPage(query: TasksQuery = {}): Promise<TasksPageResponse> {
+export async function fetchTasksPage(query: TasksQuery = {}): Promise<TasksPageResponse> {
   const params = new URLSearchParams()
   if (query.model) params.set('model', query.model)
   if (query.status) params.set('status', query.status)
@@ -19,7 +19,13 @@ export function fetchTasksPage(query: TasksQuery = {}): Promise<TasksPageRespons
   if (query.page !== undefined) params.set('page', String(query.page))
   if (query.page_size !== undefined) params.set('page_size', String(query.page_size))
   const qs = params.toString()
-  return apiRequest<TasksPageResponse>(`/api/v1/tasks${qs ? `?${qs}` : ''}`)
+  const raw = await apiRequest<TasksPageResponse>(`/api/v1/tasks${qs ? `?${qs}` : ''}`)
+  const normalized = raw.items || raw.tasks || []
+  return {
+    ...raw,
+    items: normalized,
+    tasks: normalized,
+  }
 }
 
 export function fetchTaskDetail(taskId: string): Promise<TaskRecord> {

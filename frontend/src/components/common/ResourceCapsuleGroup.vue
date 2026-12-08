@@ -17,6 +17,9 @@ const resOp = computed(() => resStore.health?.resource_op || null)
 
 const isSyncingDisk = computed(() => diskSync.value?.status === 'running')
 const isClearingDisk = computed(() => Boolean(resStore.clearingModel[props.modelId]))
+const isDiskFailed = computed(
+  () => !model.value?.local_disk_ready && diskSync.value?.status === 'failed',
+)
 const diskPct = computed(() => {
   if (!isSyncingDisk.value) return 0
   return Math.max(4, Math.min(100, Math.round(diskSync.value?.progress_pct || 0)))
@@ -52,10 +55,35 @@ const vramRunning = computed(() => {
 const opPct = computed(() => {
   const p = activeOpForThis.value?.progress_pct
   if (typeof p === 'number' && p >= 0) return Math.max(6, Math.min(100, Math.round(p)))
-  return 35
+  return 38
 })
 
-// 第 1 槽：本地 SSD 磁盘文案与点击
+/**
+ * 解析物理探针回报的 device_bytes（CPU / CUDA 权重字节分布），用于 L4 受管显存与驻留核验悬浮展示。
+ */
+const deviceDistributionSummary = computed(() => {
+  const ev = model.value?.evidence
+  if (!ev || typeof ev !== 'object') return ''
+  const rawBytes = (ev as Record<string, unknown>).device_bytes
+  if (!rawBytes || typeof rawBytes !== 'object') return ''
+  let cudaBytes = 0
+  let cpuBytes = 0
+  for (const [dev, val] of Object.entries(rawBytes as Record<string, unknown>)) {
+    const num = Number(val || 0)
+    if (!Number.isFinite(num) || num <= 0) continue
+    if (dev.startsWith('cuda')) cudaBytes += num
+    else if (dev === 'cpu') cpuBytes += num
+  }
+  const parts: string[] = []
+  const gib = 1024 ** 3
+  if (cudaBytes > 0) parts.push(`CUDA ${(cudaBytes / gib).toFixed(2)} GiB`)
+  if (cpuBytes > 0) parts.push(`CPU ${(cpuBytes / gib).toFixed(2)} GiB`)
+  const managedAct = Number((ev as Record<string, unknown>).managed_activation_bytes || 0)
+  if (managedAct > 0) parts.push(`激活工作集 ${(managedAct / gib).toFixed(2)} GiB`)
+  return parts.length ? `物理权重分布: ${parts.join(' / ')}` : ''
+})
+
+// 槽位 1：本地磁盘 SSD
 const diskLabel = computed(() => {
   if (isClearingDisk.value) return '清理中...'
   if (isSyncingDisk.value) return `拉取 ${diskPct.value}%`
@@ -65,7 +93,6 @@ const diskLabel = computed(() => {
     }
     return '已落盘'
   }
-  if (diskSync.value?.status === 'failed') return '重试拉盘'
   return '拉取磁盘'
 })
 
@@ -74,41 +101,42 @@ const diskTitle = computed(() => {
     const spd = diskSync.value?.speed_mb_s ? `${diskSync.value.speed_mb_s.toFixed(1)} MB/s` : '校验中'
     const eta =
       typeof diskSync.value?.eta_sec === 'number' ? ` · 预计剩余 ${Math.ceil(diskSync.value.eta_sec)}s` : ''
-    return `正在拉取至本地高速 SSD (${spd}${eta})，进行中锁定不可取消`
+    return `正在拉取至本地高速 SSD (${spd}${eta})，进行中锁定不可中途取消`
   }
   if (model.value?.local_disk_ready) {
     if (isLoadedAnywhere.value) {
-      return '已落盘本地 SSD（模型当前驻留内存/显存，卸下内存后可悬浮删除缓存）'
+      return '已落盘本地 SSD（模型当前驻留内存/显存，卸下内存后可悬浮变红清理缓存）'
     }
-    return `本地 SSD 已就绪 (${model.value.local_cached_gb.toFixed(1)} GB)，点击删除本地缓存`
+    return `本地 SSD 已就绪 (${model.value.local_cached_gb.toFixed(1)} GB)，点击清理本地缓存`
   }
-  return '从 Google Drive 云盘 4 并发拉取至本地高速 SSD'
+  if (isDiskFailed.value) {
+    const reason = diskSync.value?.error || diskSync.value?.message || '传输中断'
+    return `上次拉取未完成：${reason}（点击直接重新拉取）`
+  }
+  return '从 Google Drive 云盘 4 并发流式拉取至本地高速 SSD'
 })
 
 const diskDisabled = computed(() => {
   if (isSyncingDisk.value || isClearingDisk.value) return true
-  if (model.value?.local_disk_ready) {
-    return !canClearDisk.value
-  }
+  if (model.value?.local_disk_ready) return !canClearDisk.value
   return globalResourceBusy.value
 })
 
 function onDiskClick(): void {
   if (diskDisabled.value) return
   if (model.value?.local_disk_ready) {
-    if (canClearDisk.value) {
-      void resStore.clearDisk(props.modelId)
-    }
+    if (canClearDisk.value) void resStore.clearDisk(props.modelId)
     return
   }
   void resStore.syncDisk(props.modelId)
 }
 
-// 第 2 槽：系统内存 RAM
+// 槽位 2：系统内存 RAM
 const ramLabel = computed(() => {
   if (ramRunning.value) {
     const act = activeOpForThis.value?.action
-    return act === 'unload_ram' ? '卸载中...' : `入驻 ${opPct.value}%`
+    if (act === 'unload_ram') return '卸载中...'
+    return typeof activeOpForThis.value?.progress_pct === 'number' ? `入驻 ${opPct.value}%` : '入驻中...'
   }
   if (model.value?.in_vram) return '内存底座'
   if (model.value?.in_ram) {
@@ -118,10 +146,13 @@ const ramLabel = computed(() => {
 })
 
 const ramTitle = computed(() => {
-  if (!model.value?.local_disk_ready) return '请先完成第 1 步：拉取到本地高速 SSD'
+  if (!model.value?.local_disk_ready) return '请先完成槽位 1：拉取到本地高速 SSD'
   if (model.value?.in_vram) return '模型当前已在 GPU 显存中，请先点击右侧胶囊退回内存'
-  if (model.value?.in_ram) return '模型已常驻系统内存 (0 显存占用)，点击从系统内存卸载'
-  return `从本地 SSD 加载至系统内存 RAM (约需 ${model.value?.ram_hint_gb || 0} GB)`
+  if (model.value?.in_ram) {
+    const dist = deviceDistributionSummary.value
+    return `模型已常驻系统内存 (0 显存占用)${dist ? ` · ${dist}` : ''}，点击从系统内存卸载`
+  }
+  return `从本地 SSD 入驻系统内存 RAM (参考约 ${model.value?.ram_hint_gb || 0} GB)`
 })
 
 const ramDisabled = computed(() => {
@@ -140,16 +171,23 @@ function onRamClick(): void {
   }
 }
 
-// 第 3 槽：GPU 显存 VRAM
+// 槽位 3：GPU 显存 VRAM
 const isManagedVram = computed(() => {
   const detail = model.value?.device_detail || ''
-  return Boolean(model.value?.in_vram && (detail.includes('managed') || detail.includes('offload')))
+  return Boolean(
+    model.value?.in_vram &&
+      (detail === 'cuda:auto_offload' ||
+        detail === 'comfyui:managed_vram' ||
+        detail.includes('managed') ||
+        detail.includes('offload')),
+  )
 })
 
 const vramLabel = computed(() => {
   if (vramRunning.value) {
     const act = activeOpForThis.value?.action
-    return act === 'unload_vram' ? '退回中...' : `加载 ${opPct.value}%`
+    if (act === 'unload_vram') return '退回中...'
+    return typeof activeOpForThis.value?.progress_pct === 'number' ? `加载 ${opPct.value}%` : '加载中...'
   }
   if (model.value?.in_vram) {
     if (hoverSlot.value === 'vram' && !globalResourceBusy.value) {
@@ -162,14 +200,16 @@ const vramLabel = computed(() => {
 
 const vramTitle = computed(() => {
   if (model.value?.in_vram) {
-    const detail = model.value.device_detail
-    const prefix = isManagedVram.value ? `受管显存激活态 (${detail})` : '全量 CUDA 显存驻留已就绪'
-    return `${prefix}，点击安全撤回系统内存 RAM 保留`
+    const modeDesc = isManagedVram.value
+      ? `受管显存按需迁移已激活 (${model.value.device_detail})`
+      : '全量 CUDA 显存驻留已就绪'
+    const dist = deviceDistributionSummary.value
+    return `${modeDesc}${dist ? ` · ${dist}` : ''} · 点击退回系统内存 RAM`
   }
   if (!model.value?.in_ram) {
     return '严禁跳过系统内存直进显存，请先点击「入驻内存」'
   }
-  return `从系统内存推入 GPU 显存激活推理 (约需 ${model.value?.vram_hint_gb || 0} GB)`
+  return `从系统内存推入 GPU 显存激活推理 (参考约 ${model.value?.vram_hint_gb || 0} GB)`
 })
 
 const vramDisabled = computed(() => {
@@ -194,7 +234,7 @@ function onVramClick(): void {
     :class="{ compact: compact }"
     data-testid="resource-capsule-group"
   >
-    <!-- 槽位 1：本地高速 SSD（绿色已落盘 + 悬浮变红删除缓存；拉取中渐变填充且锁定禁取消） -->
+    <!-- 槽位 1：本地高速 SSD（绿底已落盘 + 悬浮变红删除；上次失败浅红描边；拉取中渐变锁定禁取消） -->
     <button
       type="button"
       class="res-capsule slot-disk"
@@ -202,9 +242,9 @@ function onVramClick(): void {
         'is-disk-ready': model?.local_disk_ready && !isSyncingDisk && !isClearingDisk,
         'can-hover-delete': canClearDisk,
         'is-progress': isSyncingDisk || isClearingDisk,
-        'is-failed': diskSync?.status === 'failed' && !model?.local_disk_ready,
+        'is-failed-outline': isDiskFailed && !isSyncingDisk,
       }"
-      :style="isSyncingDisk ? { '--pct': `${diskPct}%` } : undefined"
+      :style="isSyncingDisk ? { '--fill-pct': `${diskPct}%` } : undefined"
       :disabled="diskDisabled"
       :title="diskTitle"
       @mouseenter="hoverSlot = 'disk'"
@@ -214,7 +254,7 @@ function onVramClick(): void {
       <span class="cap-label">{{ diskLabel }}</span>
     </button>
 
-    <!-- 槽位 2：系统内存 RAM -->
+    <!-- 槽位 2：系统内存 RAM（常驻蓝底 + 悬浮变红卸载；执行中锁定原位进度） -->
     <button
       type="button"
       class="res-capsule slot-ram"
@@ -223,7 +263,7 @@ function onVramClick(): void {
         'is-ram-base': model?.in_vram && !ramRunning,
         'is-progress': ramRunning,
       }"
-      :style="ramRunning ? { '--pct': `${opPct}%` } : undefined"
+      :style="ramRunning ? { '--fill-pct': `${opPct}%` } : undefined"
       :disabled="ramDisabled"
       :title="ramTitle"
       @mouseenter="hoverSlot = 'ram'"
@@ -233,7 +273,7 @@ function onVramClick(): void {
       <span class="cap-label">{{ ramLabel }}</span>
     </button>
 
-    <!-- 槽位 3：GPU 显存 VRAM -->
+    <!-- 槽位 3：GPU 显存 VRAM（就绪深绿底 + L4 受管显存字节分布 Tooltip + 悬浮变红退回内存） -->
     <button
       type="button"
       class="res-capsule slot-vram"
@@ -242,7 +282,7 @@ function onVramClick(): void {
         'is-vram-primed': model?.in_ram && !model?.in_vram && !vramRunning,
         'is-progress': vramRunning,
       }"
-      :style="vramRunning ? { '--pct': `${opPct}%` } : undefined"
+      :style="vramRunning ? { '--fill-pct': `${opPct}%` } : undefined"
       :disabled="vramDisabled"
       :title="vramTitle"
       @mouseenter="hoverSlot = 'vram'"
@@ -255,19 +295,19 @@ function onVramClick(): void {
 </template>
 
 <style scoped>
-/* 固定三列等宽单行，0px 换行、0px 尺寸跳变 */
+/* 几何铁律：3 个等高定宽胶囊单行排列，永不换行、永不插第 4 个按钮，0px 变形 */
 .capsule-group {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(88px, 1fr));
   gap: 6px;
   width: 100%;
-  height: 32px;
+  height: 30px;
   align-items: center;
   flex-shrink: 0;
 }
 
 .capsule-group.compact {
-  width: 318px;
+  width: 300px;
 }
 
 .res-capsule {
@@ -275,8 +315,9 @@ function onVramClick(): void {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  min-width: 88px;
   width: 100%;
-  height: 32px;
+  height: 30px;
   padding: 0 8px;
   border-radius: 999px;
   border: 1px solid var(--border-light);
@@ -284,6 +325,7 @@ function onVramClick(): void {
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -307,7 +349,7 @@ function onVramClick(): void {
   opacity: 0.52;
 }
 
-/* 进行中原位进度条：锁定尺寸不可取消，不褪色保证可读性 */
+/* 原位渐变进度层：锁定不可点，等宽数字随 --fill-pct 推进 */
 .res-capsule.is-progress {
   opacity: 1 !important;
   border-color: #9ec0f8;
@@ -315,13 +357,26 @@ function onVramClick(): void {
   background: linear-gradient(
     90deg,
     #cfe1fc 0%,
-    #cfe1fc var(--pct, 35%),
-    #eff4fc var(--pct, 35%),
+    #cfe1fc var(--fill-pct, 38%),
+    #eff4fc var(--fill-pct, 38%),
     #eff4fc 100%
   );
 }
 
-/* 第 1 槽：已落盘默认绿色，悬浮且允许清理时原位平滑变红删除 */
+/* 槽位 1：上次失败浅红描边（点击直接重新拉取） */
+.res-capsule.is-failed-outline {
+  background: #fff9f8;
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.res-capsule.is-failed-outline:hover:not(:disabled) {
+  background: var(--danger-bg);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+/* 槽位 1：已落盘绿底，未驻留 RAM/VRAM 时悬浮原位变红清理缓存 */
 .res-capsule.is-disk-ready {
   opacity: 1;
   background: var(--ok-bg);
@@ -335,13 +390,7 @@ function onVramClick(): void {
   color: #ffffff;
 }
 
-.res-capsule.is-failed {
-  background: var(--danger-bg);
-  border-color: var(--danger-border);
-  color: var(--danger);
-}
-
-/* 第 2 槽：已在内存 */
+/* 槽位 2：已在内存常驻蓝底，悬浮原位变红卸载内存 */
 .res-capsule.is-ram-ready {
   background: var(--primary-soft-bg);
   border-color: #b8d1fa;
@@ -349,19 +398,19 @@ function onVramClick(): void {
 }
 
 .res-capsule.is-ram-ready:hover:not(:disabled) {
-  background: var(--warn-bg);
-  border-color: var(--warn-border);
-  color: var(--warn);
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #ffffff;
 }
 
 .res-capsule.is-ram-base {
-  opacity: 0.85;
+  opacity: 0.86;
   background: #eef3fb;
   border-color: #cddbf3;
   color: #3b5998;
 }
 
-/* 第 3 槽：可推入显存 & 已在显存 */
+/* 槽位 3：可加载显存 & 已就绪深绿底，悬浮原位变红退回内存 */
 .res-capsule.is-vram-primed {
   background: #ffffff;
   border-color: #9bbef8;
@@ -369,14 +418,14 @@ function onVramClick(): void {
 }
 
 .res-capsule.is-vram-ready {
-  background: var(--primary);
-  border-color: var(--primary);
+  background: var(--ok);
+  border-color: var(--ok);
   color: #ffffff;
 }
 
 .res-capsule.is-vram-ready:hover:not(:disabled) {
-  background: #1557b0;
-  border-color: #1557b0;
+  background: var(--danger);
+  border-color: var(--danger);
   color: #ffffff;
 }
 </style>
