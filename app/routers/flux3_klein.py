@@ -83,6 +83,7 @@ async def create_flux3_images(request: Request, response: Response) -> Dict[str,
             summary,
             "POST /api/v1/flux3-klein/generations",
             request_details,
+            base_url,
         )
 
     response.status_code = status.HTTP_202_ACCEPTED

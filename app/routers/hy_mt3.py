@@ -37,6 +37,7 @@ async def translate_text(req: HyMT3Request, request: Request, response: Response
         },
     }
 
+    base_url = build_base_url(request)
     if req.sync:
         return await run_in_threadpool(
             task_manager.record_sync,
@@ -45,10 +46,10 @@ async def translate_text(req: HyMT3Request, request: Request, response: Response
             summary,
             "POST /api/v1/hy-mt3/translations",
             request_details,
+            base_url,
         )
 
     response.status_code = status.HTTP_202_ACCEPTED
-    base_url = build_base_url(request)
     return await run_in_threadpool(
         task_manager.submit,
         model="hy_mt3",

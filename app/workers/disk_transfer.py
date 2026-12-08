@@ -18,6 +18,7 @@ CHUNK = 16 * 1024**2
 CHECKPOINT_BYTES = 256 * 1024**2
 MANIFEST = ".manifest.json"
 LEGACY_MANIFEST = ".gateway-manifest.json"
+_STOP_EVENT = threading.Event()
 
 
 def safe_relative(name):
@@ -278,7 +279,7 @@ def transfer(cfg, origin, emit, reserve, window=None):
                                 raise ValueError(f"传输期间源文件已更新 {name}")
                             inp.seek(offset)
                             while offset < size:
-                                if failed.is_set():
+                                if failed.is_set() or _STOP_EVENT.is_set():
                                     return
                                 count = min(CHUNK, size - offset)
                                 buf = inp.read(count)
@@ -315,7 +316,7 @@ def transfer(cfg, origin, emit, reserve, window=None):
             report("核验", name)
 
     def copy(job):
-        if not failed.is_set():
+        if not (failed.is_set() or _STOP_EVENT.is_set()):
             try:
                 copy_file(job)
             except Exception:
@@ -326,6 +327,8 @@ def transfer(cfg, origin, emit, reserve, window=None):
         with window(min(cfg["streams"], len(jobs))) as streams, ThreadPoolExecutor(streams) as pool:
             for _ in pool.map(copy, jobs):
                 pass
+    if _STOP_EVENT.is_set():
+        raise InterruptedError("收到停止信号")
     if scan("复核云盘") != files:
         raise ValueError("传输期间云盘文件集合或版本已变化，请重试")
 
@@ -364,8 +367,10 @@ def transfer(cfg, origin, emit, reserve, window=None):
 
 
 def main():
+    _STOP_EVENT.clear()
+
     def _handle_term(_signum, _frame):
-        raise InterruptedError("收到停止信号")
+        _STOP_EVENT.set()
 
     with contextlib.suppress(ValueError, OSError):
         signal.signal(signal.SIGTERM, _handle_term)

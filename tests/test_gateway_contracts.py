@@ -144,6 +144,23 @@ class DiskTests(unittest.TestCase):
             (self.src / "model.safetensors").stat().st_mtime_ns,
         )
 
+    def test_stop_event_flushes_worker_checkpoint_across_pool(self):
+        cfg = self.transfer_fixture()
+        cfg["streams"] = 2
+        local = Path(cfg["local"])
+        with patch.object(transfer, "CHUNK", 3):
+            def on_emit(row):
+                if row.get("received_bytes"):
+                    transfer._STOP_EVENT.set()
+
+            try:
+                with self.assertRaises(InterruptedError):
+                    transfer.transfer(cfg, self.src, on_emit, lambda _: None)
+            finally:
+                transfer._STOP_EVENT.clear()
+        self.assertTrue((local / "model.safetensors.part").is_file())
+        self.assertEqual(transfer.read_json(local / "model.safetensors.part.meta").get("offset"), 3)
+
     def test_changed_source_or_corrupt_part_restarts_at_zero(self):
         cfg = self.transfer_fixture()
         with patch.object(transfer, "CHUNK", 3):
@@ -652,7 +669,6 @@ class RestTests(unittest.TestCase):
                     client.get(task["result"]["url"], headers={"Range": "bytes=1-2"}).content, b"ed"
                 )
                 payload["sync"] = True
-                self.assertEqual(
-                    client.post(endpoint, headers=self.headers, json=payload).json()["translated_text"],
-                    "fixture",
-                )
+                sync_res = client.post(endpoint, headers=self.headers, json=payload).json()
+                self.assertEqual(sync_res["translated_text"], "fixture")
+                self.assertTrue(sync_res["url"].startswith("https://fixture.test/api/v1/files/"))

@@ -73,6 +73,7 @@ async def create_separation(request: Request, response: Response) -> Dict[str, A
             summary,
             "POST /api/v1/bs-roformer/separations",
             request_details,
+            base_url,
         )
 
     response.status_code = status.HTTP_202_ACCEPTED

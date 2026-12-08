@@ -440,7 +440,15 @@ class TaskManager:
         with self._lock:
             return rec.to_dict(base_url)
 
-    def record_sync(self, model, fn, params_summary=None, endpoint=None, request_details=None):
+    def record_sync(
+        self,
+        model,
+        fn,
+        params_summary=None,
+        endpoint=None,
+        request_details=None,
+        base_url=None,
+    ):
         rec = self._admit(model, fn, params_summary, endpoint, request_details, "sync")
         if rec.future:
             from concurrent.futures import CancelledError
@@ -452,7 +460,7 @@ class TaskManager:
         if rec.status == "succeeded":
             from app.auth import refresh_result_urls
 
-            return refresh_result_urls(rec.result, None)
+            return refresh_result_urls(rec.result, base_url)
         err = rec.error or {}
         raise GatewayError(
             err.get("code", "task_cancelled"),
