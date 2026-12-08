@@ -164,8 +164,10 @@ def _ensure_frontend_built():
 
 
 def _ensure_db_migrated(env):
-    db_url = (env.get("DATABASE_DIRECT_URL") or env.get("DATABASE_URL") or "").strip()
-    if not db_url.startswith(("postgresql", "postgres://")):
+    # 仅在显式配置了迁移直连串 DATABASE_DIRECT_URL 时执行 Alembic；
+    # 若 Colab 实例仅注入最小权限运行时 DATABASE_URL (gateway_app)，跳过 DDL 迁移防止权限拦截。
+    direct_url = (env.get("DATABASE_DIRECT_URL") or "").strip()
+    if not direct_url.startswith(("postgresql", "postgres://")):
         return
     if not (ROOT / "alembic.ini").is_file():
         return
