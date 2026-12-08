@@ -41,8 +41,7 @@ class AdapterTests(unittest.TestCase):
             state = inspect_components({"a": layer, "b": other})
             self.assertFalse(state["in_vram"] or state["in_ram"])
 
-    def test_lazy_file_storage_is_copied_once_for_tied_views(self):
-        from app.core.residency import materialize_cpu_weights
+    def test_file_backed_cpu_storage_is_accepted_without_duplicating_ram(self):
         from array import array
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -53,13 +52,11 @@ class AdapterTests(unittest.TestCase):
             net.a = torch.nn.Parameter(base[:2])
             net.b = torch.nn.Parameter(base[1:])
             ptr = base.data_ptr()
-            with patch("app.core.residency._file_mappings", return_value=([ptr], [ptr + 16])):
-                self.assertEqual(inspect_components({"net": net})["device_detail"], "ssd_mapped")
-                materialize_cpu_weights({"net": net})
-                self.assertTrue(inspect_components({"net": net})["in_ram"])
-            self.assertEqual(net.b.tolist(), [3, 4, 5])
-            self.assertEqual(net.a.untyped_storage().data_ptr(), net.b.untyped_storage().data_ptr())
-            self.assertNotEqual(net.a.data_ptr(), ptr)
+            state = inspect_components({"net": net})
+            self.assertTrue(state["in_ram"])
+            self.assertEqual(state["device_detail"], "cpu")
+            self.assertEqual(state["device_bytes"]["cpu"], 16)
+            self.assertEqual(net.a.data_ptr(), ptr)
             del base
 
     def test_forced_alignment_preserves_original_words_and_rejects_mismatches(self):
@@ -248,8 +245,17 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         event.clear()
         shifted = True
-        with self.assertRaisesRegex(ValueError, "相邻音频"):
-            run(lambda *args: None)
+        jitter_rows = run(lambda *args: None)
+        self.assertEqual([r["text"] for r in jitter_rows], words)
+        self.assertEqual(jitter_rows, sorted(jitter_rows, key=lambda r: (r["start_time"], r["end_time"])))
+        # 30 秒内短音频应直接走单次原生调用，不拆滑窗
+        calls.clear()
+        shifted = False
+        short_rows = _align_transcript(
+            aligner, torch.arange(12 * 10), 10, " ".join(words[:5]), "English", check, lambda *_: None
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([r["text"] for r in short_rows], words[:5])
 
     def test_asr_window_offsets_and_real_audio_progress(self):
         from app.workers import asr_daemon as d
@@ -413,6 +419,9 @@ class ComfyTests(unittest.TestCase):
             with patch.object(mm, "load_models_gpu"), self.assertRaisesRegex(RuntimeError, "登记"):
                 extension.transition("vram", False)
             self.assertFalse(extension.state()["in_vram"])
+            unloaded = extension.transition("unloaded", False)
+            self.assertEqual((unloaded["in_ram"], unloaded["in_vram"], unloaded["device_detail"]), (False, False, "unloaded"))
+            self.assertEqual(extension.weights, {})
 
     def test_prompt_scoped_progress_and_history(self):
         import websocket
