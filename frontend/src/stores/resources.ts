@@ -28,7 +28,9 @@ export const useResourcesStore = defineStore('resources', () => {
   const clearingModel = ref<Record<string, boolean>>({})
   const submittingResourceModel = ref<string | null>(null)
   let pollTimer: number | null = null
-  let pollingBusy = false
+  let refreshInFlight: Promise<void> | undefined
+  let snapshotNumber = 0
+  const acceptedPulls = new Map<ModelId, number>()
 
   const orderedModels = computed<ModelStatusItem[]>(() =>
     MODEL_ORDER.map((id) => modelsMap.value[id]).filter((m): m is ModelStatusItem => Boolean(m)),
@@ -60,9 +62,21 @@ export const useResourcesStore = defineStore('resources', () => {
     return Boolean(op && op.status === 'running')
   }
 
-  async function refreshAll(forceRefresh = false): Promise<void> {
-    if (pollingBusy && !forceRefresh) return
-    pollingBusy = true
+  function refreshAll(forceRefresh = false): Promise<void> {
+    if (refreshInFlight) {
+      return forceRefresh ? refreshInFlight.then(() => refreshAll(true)) : refreshInFlight
+    }
+    refreshInFlight = readSnapshot(forceRefresh).finally(() => { refreshInFlight = undefined })
+    return refreshInFlight
+  }
+
+  async function refreshAfterAction(): Promise<void> {
+    await refreshInFlight
+    await refreshAll()
+  }
+
+  async function readSnapshot(forceRefresh: boolean): Promise<void> {
+    const version = ++snapshotNumber
     const conn = useConnectionStore()
     try {
       const [h, m] = await Promise.all([
@@ -75,6 +89,14 @@ export const useResourcesStore = defineStore('resources', () => {
         nextMap[item.id] = item
       }
       modelsMap.value = nextMap
+      // A poll that started before acceptance may still report the previous operation.
+      // Only a successful post-acceptance snapshot can hand the lock back to disk_ops.
+      for (const [mid, acceptedAt] of acceptedPulls) {
+        if (version > acceptedAt) {
+          acceptedPulls.delete(mid)
+          delete startingDiskModel.value[mid]
+        }
+      }
       conn.markConnected()
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -82,8 +104,6 @@ export const useResourcesStore = defineStore('resources', () => {
       } else if (err instanceof Error) {
         conn.offlineError = err.message
       }
-    } finally {
-      pollingBusy = false
     }
   }
 
@@ -120,14 +140,12 @@ export const useResourcesStore = defineStore('resources', () => {
     startingDiskModel.value = { ...startingDiskModel.value, [modelId]: true }
     try {
       await startDiskSync(modelId)
+      acceptedPulls.set(modelId, snapshotNumber)
       conn.notify(`已启动本地 SSD 拉取 (${modelId})，拉取期间锁定直至完成`, 'info')
-      await refreshAll(false)
+      await refreshAfterAction()
     } catch (err) {
+      delete startingDiskModel.value[modelId]
       conn.notify(err instanceof Error ? err.message : '启动磁盘拉取失败', 'err')
-    } finally {
-      const copy = { ...startingDiskModel.value }
-      delete copy[modelId]
-      startingDiskModel.value = copy
     }
   }
 
@@ -155,7 +173,7 @@ export const useResourcesStore = defineStore('resources', () => {
     submittingResourceModel.value = modelId
     try {
       await preloadModelRam(modelId)
-      await refreshAll(false)
+      await refreshAfterAction()
     } catch (err) {
       conn.notify(err instanceof Error ? err.message : '入驻系统内存失败', 'err')
     } finally {
@@ -169,7 +187,7 @@ export const useResourcesStore = defineStore('resources', () => {
     submittingResourceModel.value = modelId || 'all'
     try {
       await unloadModelRam(modelId)
-      await refreshAll(false)
+      await refreshAfterAction()
     } catch (err) {
       conn.notify(err instanceof Error ? err.message : '卸载系统内存失败', 'err')
     } finally {
@@ -183,7 +201,7 @@ export const useResourcesStore = defineStore('resources', () => {
     submittingResourceModel.value = modelId
     try {
       await preloadModelVram(modelId)
-      await refreshAll(false)
+      await refreshAfterAction()
     } catch (err) {
       conn.notify(err instanceof Error ? err.message : '加载 GPU 显存失败', 'err')
     } finally {
@@ -197,7 +215,7 @@ export const useResourcesStore = defineStore('resources', () => {
     submittingResourceModel.value = modelId || 'all'
     try {
       await unloadModelVram(modelId, keepInRam)
-      await refreshAll(false)
+      await refreshAfterAction()
     } catch (err) {
       conn.notify(err instanceof Error ? err.message : '退回系统内存失败', 'err')
     } finally {

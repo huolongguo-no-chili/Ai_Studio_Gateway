@@ -12,6 +12,9 @@ export interface ParamControlDef {
   key: string
   label: string
   kind: ParamControlKind
+  requestField?: string
+  requestType?: string
+  restDefault?: string
   hint?: string
   // chips / select
   options?: SelectOption[]
@@ -42,6 +45,8 @@ export interface CapabilityBlock {
   items?: string[]
 }
 
+type ParameterRow = [string, string, string, string, string]
+
 export interface ModelSpecConfig {
   id: ModelId
   stageKind: StageKind
@@ -61,10 +66,46 @@ export interface ModelSpecConfig {
   defaults: Record<string, unknown>
   primaryControls: ParamControlDef[]
   secondaryControls: ParamControlDef[]
-  reqParams: Array<[string, string, string, string, string]>
+  stageParams: ParameterRow[]
   respParams: Array<[string, string, string]>
   capabilities: CapabilityBlock[]
   sampleResponse: Record<string, unknown>
+}
+
+function parameterType(control: ParamControlDef): string {
+  if (control.requestType) return control.requestType
+  if (control.kind === 'switch') return 'bool'
+  if (control.kind === 'slider') return Number.isInteger(control.step) ? 'int' : 'float'
+  if (control.options) return 'enum'
+  return control.numeric ? 'int?' : 'string'
+}
+
+export function requestParameterRows(spec: ModelSpecConfig): ParameterRow[] {
+  const rows: ParameterRow[] = [...spec.stageParams]
+  function add(control: ParamControlDef, tier: string): void {
+    if (control.kind === 'resolution_ratio') {
+      rows.push(
+        ['resolution', tier, 'enum', String(spec.defaults.resolution), (control.resolutions ?? []).map((r) => r.value).join(' | ')],
+        ['aspect_ratio', tier, 'enum', String(spec.defaults.aspect_ratio), (control.aspectRatios ?? []).join(' | ')],
+        ['width / height', '次要', 'int?', 'null', `自定义像素 256..${control.maxCustomPx}，按 ${control.alignMultiple} 对齐`],
+      )
+      return
+    }
+    const initial = spec.defaults[control.key]
+    const defaultValue = control.restDefault ?? (initial === '' || initial == null ? 'null' : String(initial))
+    const constraints: string[] = []
+    if (control.min != null && control.max != null) constraints.push(`${control.min}..${control.max}`)
+    if (control.options) {
+      const options = control.options.map((o) => o.value).filter((v) => v !== '' && v !== 'both')
+      constraints.push(options.length <= 16 ? options.join(' | ') : `${options.length} 个选项`)
+    }
+    if (control.key === 'sync' && defaultValue !== String(initial)) constraints.push(`Web 默认 ${initial}`)
+    rows.push([control.requestField ?? control.key, tier, parameterType(control), defaultValue,
+      [control.hint || control.placeholder || control.label, ...constraints].join(' · ')])
+  }
+  spec.primaryControls.forEach((c) => add(c, '主要'))
+  spec.secondaryControls.forEach((c) => add(c, '次要'))
+  return rows
 }
 
 export const MODEL_ORDER: ModelId[] = [
@@ -326,6 +367,7 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
       },
       {
         key: 'fps',
+        requestType: 'float',
         label: '输出帧率 (FPS)',
         kind: 'slider',
         min: 8,
@@ -338,6 +380,8 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
         label: '精确总帧数 (可选覆盖时长)',
         kind: 'text',
         numeric: true,
+        min: 5,
+        max: 720,
         placeholder: '留空按时长自动换算 (5..719，对齐 17k+5)',
       },
       {
@@ -353,6 +397,8 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
         label: '自定义采样步数',
         kind: 'text',
         numeric: true,
+        min: 1,
+        max: 100,
         placeholder: '留空自动 (Turbo=4 / 标准=20)',
       },
       {
@@ -380,6 +426,8 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
         label: '随机种子 (Seed)',
         kind: 'text',
         numeric: true,
+        min: 0,
+        max: 2 ** 48 - 1,
         placeholder: '留空每次自动随机生成',
       },
       {
@@ -389,26 +437,10 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
         hint: 'Web 控制台推荐保持关闭（走 202 异步队列防网关超时）',
       },
     ],
-    reqParams: [
+    stageParams: [
       ['prompt', '主要', 'string', '必填', '画面动作、镜头运动与环境声音描述（1..4000 字符）'],
-      ['resolution', '主要', 'enum', '480p', '清晰度档位：480p（极速）| 768p（原生高清）'],
-      ['aspect_ratio', '主要', 'enum', '16:9', '画面比例：16:9 | 9:16 | 1:1 | 4:3 | 3:4 | 21:9（32px 对齐）'],
-      ['duration_sec', '主要', 'float', '5.0', '目标时长（0.5..30.0 秒），未传 frame_length 时生效'],
       ['first_frame', '主要', 'url|b64|file', 'null', '可选首帧图（multipart 传 first_frame_file）'],
       ['last_frame', '主要', 'url|b64|file', 'null', '可选尾帧图（multipart 传 last_frame_file）'],
-      ['use_turbo_lora', '主要', 'bool', 'true', '启用官方 4 步 Turbo LoRA 加速'],
-      ['enable_audio', '主要', 'bool', 'true', '解码 Audio VAE 并封装双声道音轨'],
-      ['width / height', '次要', 'int?', 'null', '自定义像素（256..1920，对齐 32 倍数）'],
-      ['frame_length', '次要', 'int?', 'null', '精确帧数（5..720，自动对齐 17k+5 网格，最大 719）'],
-      ['fps', '次要', 'float', '24.0', '视频帧率（8.0..60.0）'],
-      ['lora_strength', '次要', 'float', '1.0', 'Turbo LoRA 权重强度（0.0..1.5）'],
-      ['steps', '次要', 'int?', 'auto', '采样步数（留空 Turbo=4 / 标准=20）'],
-      ['sampler_name', '次要', 'enum', 'res_multistep', 'ComfyUI 采样器（13 种官方枚举）'],
-      ['scheduler', '次要', 'enum', 'simple', 'ComfyUI 调度器（9 种官方枚举）'],
-      ['denoise', '次要', 'float', '1.0', '去噪强度（0.05..1.0）'],
-      ['seed', '次要', 'int?', 'random', '随机种子（0..2^48-1）'],
-      ['output_format', '次要', 'enum', 'mp4', '封装格式：mp4 | webm'],
-      ['sync', '次要', 'bool', 'false', '是否同步等待结果返回（默认 false 走 202 异步队列）'],
     ],
     respParams: [
       ['task_id', 'string', '任务唯一 ID（持久化存入 PostgreSQL）'],
@@ -520,6 +552,7 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
       },
       {
         key: 'num_images',
+        requestType: 'int',
         label: '单次生成张数',
         kind: 'chips',
         options: [
@@ -572,10 +605,14 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
         label: '基础随机种子 (Seed)',
         kind: 'text',
         numeric: true,
+        min: 0,
+        max: 2 ** 31 - 1,
         placeholder: '留空每次自动随机生成',
       },
       {
         key: 'layout_boxes_raw',
+        requestField: 'layout_boxes',
+        requestType: 'array?',
         label: '空间布局框 JSON (layout_boxes)',
         kind: 'text',
         multiline: true,
@@ -589,20 +626,9 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
         hint: 'Web 控制台推荐保持关闭（走 202 异步防 Cloudflare 100s 超时）',
       },
     ],
-    reqParams: [
+    stageParams: [
       ['prompt', '主要', 'string', '必填', '画面描述或编辑指令（支持 <ref_image_0>..<ref_image_9>）'],
-      ['resolution', '主要', 'enum', '1K', '清晰度档位：1K | 2K'],
-      ['aspect_ratio', '主要', 'enum', '1:1', '画面比例：1:1 | 16:9 | 9:16 | 4:3 | 3:4 | 21:9（16px 对齐）'],
-      ['num_images', '主要', 'int', '1', '生成张数（1..4）'],
-      ['output_format', '主要', 'enum', 'png', '输出格式：png | webp | jpeg'],
       ['reference_images', '主要', 'array', '[]', '最多 10 张参考图（multipart 使用 reference_files）'],
-      ['width / height', '次要', 'int?', 'null', '自定义像素（256..4096，对齐 16 倍数）'],
-      ['num_inference_steps', '次要', 'int', '16', '扩散采样步数（1..50）'],
-      ['max_sequence_length', '次要', 'int', '512', 'Qwen3-VL 文本编码序列上限（128..1024）'],
-      ['output_quality', '次要', 'int', '95', '图像编码质量（1..100）'],
-      ['seed', '次要', 'int?', 'random', '随机种子（0..2^31-1）'],
-      ['layout_boxes', '次要', 'array?', 'null', '0~1000 归一化布局框数组'],
-      ['sync', '次要', 'bool', 'false', '是否同步阻塞返回'],
     ],
     respParams: [
       ['images[]', 'array', '生成图像元数据列表（index, filename, url, seed, width, height, format）'],
@@ -715,12 +741,17 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
       },
       {
         key: 'batch_mode',
+        requestField: 'text / texts',
+        requestType: 'string | string[]',
+        restDefault: '必填',
         label: '按行批量数组模式 (texts[])',
         kind: 'switch',
         hint: '开启后按换行拆分为 texts 数组逐条对齐翻译（≤200 行）',
       },
       {
         key: 'glossary_raw',
+        requestField: 'glossary',
+        requestType: 'object?',
         label: '术语干预表 (每行 原词=译法)',
         kind: 'text',
         multiline: true,
@@ -780,22 +811,14 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
       },
       {
         key: 'sync',
+        restDefault: 'true',
         label: '同步阻塞等待响应',
         kind: 'switch',
         hint: 'Web 控制台默认关闭（走异步队列防网关超时）',
       },
     ],
-    reqParams: [
-      ['text / texts', '主要', 'string | string[]', '必填', '单条待译文本或最多 200 条批量文本数组'],
-      ['target_lang', '主要', 'string', 'Chinese', '目标语种全称（支持 102 语种）'],
-      ['source_lang', '主要', 'string?', 'null', '源语种全称，留空自动识别'],
-      ['format_type', '主要', 'enum', 'plain', '结构锁定：plain | srt | json | html | markdown'],
-      ['glossary', '主要', 'object?', 'null', '术语字典 {原词: 指定译法}'],
-      ['context', '次要', 'string?', 'null', '背景上下文参考（≤4000 字符）'],
-      ['temperature / top_p / top_k', '次要', 'number', '0.2 / 0.6 / 20', '解码采样超参'],
-      ['repetition_penalty', '次要', 'float', '1.05', '重复惩罚系数（1.0..2.0）'],
-      ['max_new_tokens', '次要', 'int', '1024', '最大输出 Token 数（16..8192）'],
-      ['sync', '次要', 'bool', 'true', 'REST 默认 true；Web 默认 false'],
+    stageParams: [
+
     ],
     respParams: [
       ['translated_text', 'string?', '单条模式完整译文（持久保存于 PostgreSQL）'],
@@ -908,20 +931,14 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
       },
       {
         key: 'sync',
+        restDefault: 'true',
         label: '同步阻塞等待响应',
         kind: 'switch',
         hint: '长音频推荐保持关闭走 202 异步队列',
       },
     ],
-    reqParams: [
+    stageParams: [
       ['audio / file', '主要', 'url|b64|file', '必填', '音视频输入（multipart 传 file）'],
-      ['language', '主要', 'enum', 'auto', 'auto + 30 核心语言 + 22 中文方言'],
-      ['response_format', '主要', 'enum', 'json', 'json | text | srt | vtt'],
-      ['with_timestamps', '主要', 'bool', 'false', '串联 ForcedAligner 输出时间戳'],
-      ['context', '次要', 'string?', 'null', '热词与专有名词偏置（≤2000 字符）'],
-      ['max_new_tokens', '次要', 'int', '1024', '单段最大 Token（64..8192）'],
-      ['max_inference_batch_size', '次要', 'int', '32', '推理微批大小（1..128）'],
-      ['sync', '次要', 'bool', 'true', 'REST 默认 true；Web 默认 false'],
     ],
     respParams: [
       ['text', 'string', '完整转写正文（持久存入 PostgreSQL）'],
@@ -1009,18 +1026,15 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
     secondaryControls: [
       {
         key: 'sync',
+        restDefault: 'true',
         label: '同步阻塞等待响应',
         kind: 'switch',
         hint: 'Web 控制台推荐保持关闭走 202 异步队列',
       },
     ],
-    reqParams: [
+    stageParams: [
       ['audio / file', '主要', 'url|b64|file', '必填', '音视频输入（multipart 传 file）'],
       ['text', '主要', 'string', '必填', '已知台词或歌词原文（1..20000 字符，绝不改写原词）'],
-      ['language', '主要', 'enum', 'Chinese', '严格校验官方 11 种支持语言'],
-      ['granularity', '主要', 'enum', 'word', 'word | char'],
-      ['response_format', '主要', 'enum', 'json', 'json | srt | vtt'],
-      ['sync', '次要', 'bool', 'true', 'REST 默认 true；Web 默认 false'],
     ],
     respParams: [
       ['alignments[] / segments[]', 'array', '毫秒级对齐词条与断句段落（持久落库）'],
@@ -1095,6 +1109,7 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
       },
       {
         key: 'output_single_stem',
+        restDefault: 'null',
         label: '导出音轨模式',
         kind: 'chips',
         options: [
@@ -1128,6 +1143,7 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
       },
       {
         key: 'overlap',
+        requestField: 'mdxc_params.overlap',
         label: 'MDXC 切片重叠次数 (Overlap)',
         kind: 'slider',
         min: 2,
@@ -1137,6 +1153,7 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
       },
       {
         key: 'segment_size',
+        requestField: 'mdxc_params.segment_size',
         label: 'MDXC 切片尺寸 (Segment Size)',
         kind: 'slider',
         min: 32,
@@ -1145,11 +1162,13 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
       },
       {
         key: 'override_model_segment_size',
+        requestField: 'mdxc_params.override_model_segment_size',
         label: '强制覆盖模型 YAML 切片尺寸',
         kind: 'switch',
       },
       {
         key: 'batch_size',
+        requestField: 'mdxc_params.batch_size',
         label: '单次推理批大小 (Batch Size)',
         kind: 'slider',
         min: 1,
@@ -1158,6 +1177,7 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
       },
       {
         key: 'pitch_shift',
+        requestField: 'mdxc_params.pitch_shift',
         label: '分离前移调半音 (Pitch Shift)',
         kind: 'slider',
         min: -12,
@@ -1202,15 +1222,8 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
         hint: '长音频推荐保持关闭走 202 异步队列',
       },
     ],
-    reqParams: [
+    stageParams: [
       ['audio / file', '主要', 'url|b64|file', '必填', '音视频输入（multipart 传 file）'],
-      ['output_format', '主要', 'enum', 'wav', 'wav | flac | mp3 | m4a'],
-      ['output_single_stem', '主要', 'enum?', 'null', 'null（双轨）| Vocals | Instrumental'],
-      ['sample_rate / bitrate', '次要', 'int / string', '44100 / 320k', '采样率与比特率'],
-      ['normalization_threshold / amplification_threshold', '次要', 'float', '0.9 / 0.0', '归一化与增益阈值'],
-      ['use_autocast / use_soundfile / invert_using_spec', '次要', 'bool', 'true/false/false', '底层性能与反相开关'],
-      ['mdxc_params', '次要', 'object', '{overlap:8,...}', 'overlap / segment_size / batch_size / pitch_shift'],
-      ['sync', '次要', 'bool', 'false', '是否同步等待返回'],
     ],
     respParams: [
       ['stems[]', 'array', '分离音轨元数据 [{stem, filename, url, format}]（音频流不入库，当前会话即时下载）'],
@@ -1286,6 +1299,7 @@ export function buildInferenceSubmission(
   form: Record<string, unknown>,
   media: WorkspaceMediaBag,
 ): BuiltSubmission {
+  const defaults = MODEL_SPECS[modelId].defaults
   const payload: Record<string, unknown> = {}
   const fileHints: Array<{ field: string; filename: string }> = []
   let hasBinaryFile = false
@@ -1294,36 +1308,36 @@ export function buildInferenceSubmission(
     payload.prompt = String(form.prompt || '').trim()
     if (form.custom_size) {
       const [w, h] = resolveMiniMaxSize(
-        String(form.aspect_ratio || '16:9'),
-        String(form.resolution || '480p'),
+        String(form.aspect_ratio || defaults.aspect_ratio),
+        String(form.resolution || defaults.resolution),
         true,
-        Number(form.width || 864),
-        Number(form.height || 480),
+        Number(form.width || defaults.width),
+        Number(form.height || defaults.height),
       )
       payload.width = w
       payload.height = h
     } else {
-      payload.aspect_ratio = form.aspect_ratio || '16:9'
-      payload.resolution = form.resolution || '480p'
+      payload.aspect_ratio = form.aspect_ratio || defaults.aspect_ratio
+      payload.resolution = form.resolution || defaults.resolution
     }
     const rawFl = String(form.frame_length ?? '').trim()
     if (rawFl !== '') {
       payload.frame_length = Number(rawFl)
     } else {
-      payload.duration_sec = Number(form.duration_sec ?? 5.0)
+      payload.duration_sec = Number(form.duration_sec ?? defaults.duration_sec)
     }
-    payload.fps = Number(form.fps ?? 24)
+    payload.fps = Number(form.fps ?? defaults.fps)
     payload.use_turbo_lora = Boolean(form.use_turbo_lora)
-    payload.lora_strength = Number(form.lora_strength ?? 1.0)
+    payload.lora_strength = Number(form.lora_strength ?? defaults.lora_strength)
     const rawSteps = String(form.steps ?? '').trim()
     if (rawSteps !== '') payload.steps = Number(rawSteps)
-    payload.sampler_name = form.sampler_name || 'res_multistep'
-    payload.scheduler = form.scheduler || 'simple'
-    payload.denoise = Number(form.denoise ?? 1.0)
+    payload.sampler_name = form.sampler_name || defaults.sampler_name
+    payload.scheduler = form.scheduler || defaults.scheduler
+    payload.denoise = Number(form.denoise ?? defaults.denoise)
     const rawSeed = String(form.seed ?? '').trim()
     if (rawSeed !== '') payload.seed = Number(rawSeed)
     payload.enable_audio = Boolean(form.enable_audio)
-    payload.output_format = form.output_format || 'mp4'
+    payload.output_format = form.output_format || defaults.output_format
     const isH3Sync = Boolean(form.sync)
     payload.sync = isH3Sync
 
@@ -1356,23 +1370,23 @@ export function buildInferenceSubmission(
     payload.prompt = String(form.prompt || '').trim()
     if (form.custom_size) {
       const [w, h] = resolveFlux3Size(
-        String(form.aspect_ratio || '1:1'),
-        String(form.resolution || '1K'),
+        String(form.aspect_ratio || defaults.aspect_ratio),
+        String(form.resolution || defaults.resolution),
         true,
-        Number(form.width || 1024),
-        Number(form.height || 1024),
+        Number(form.width || defaults.width),
+        Number(form.height || defaults.height),
       )
       payload.width = w
       payload.height = h
     } else {
-      payload.aspect_ratio = form.aspect_ratio || '1:1'
-      payload.resolution = form.resolution || '1K'
+      payload.aspect_ratio = form.aspect_ratio || defaults.aspect_ratio
+      payload.resolution = form.resolution || defaults.resolution
     }
-    payload.num_images = Number(form.num_images ?? 1)
-    payload.output_format = form.output_format || 'png'
-    payload.num_inference_steps = Number(form.num_inference_steps ?? 16)
-    payload.max_sequence_length = Number(form.max_sequence_length ?? 512)
-    payload.output_quality = Number(form.output_quality ?? 95)
+    payload.num_images = Number(form.num_images ?? defaults.num_images)
+    payload.output_format = form.output_format || defaults.output_format
+    payload.num_inference_steps = Number(form.num_inference_steps ?? defaults.num_inference_steps)
+    payload.max_sequence_length = Number(form.max_sequence_length ?? defaults.max_sequence_length)
+    payload.output_quality = Number(form.output_quality ?? defaults.output_quality)
     const rawSeed = String(form.seed ?? '').trim()
     if (rawSeed !== '') payload.seed = Number(rawSeed)
 
@@ -1416,30 +1430,30 @@ export function buildInferenceSubmission(
       payload.text = rawText
     }
     if (form.source_lang) payload.source_lang = form.source_lang
-    payload.target_lang = form.target_lang || 'Chinese'
-    payload.format_type = form.format_type || 'plain'
+    payload.target_lang = form.target_lang || defaults.target_lang
+    payload.format_type = form.format_type || defaults.format_type
     const glossary = parseGlossaryText(String(form.glossary_raw || ''))
     if (glossary) payload.glossary = glossary
     const ctx = String(form.context || '').trim()
     if (ctx) payload.context = ctx
-    payload.temperature = Number(form.temperature ?? 0.2)
-    payload.top_p = Number(form.top_p ?? 0.6)
-    payload.top_k = Number(form.top_k ?? 20)
-    payload.repetition_penalty = Number(form.repetition_penalty ?? 1.05)
-    payload.max_new_tokens = Number(form.max_new_tokens ?? 1024)
+    payload.temperature = Number(form.temperature ?? defaults.temperature)
+    payload.top_p = Number(form.top_p ?? defaults.top_p)
+    payload.top_k = Number(form.top_k ?? defaults.top_k)
+    payload.repetition_penalty = Number(form.repetition_penalty ?? defaults.repetition_penalty)
+    payload.max_new_tokens = Number(form.max_new_tokens ?? defaults.max_new_tokens)
     const isSync = Boolean(form.sync)
     payload.sync = isSync
     return { payload, formData: null, fileHints: [], isAsync: !isSync }
   }
 
   if (modelId === 'qwen3_asr') {
-    payload.language = form.language || 'auto'
-    payload.response_format = form.response_format || 'json'
+    payload.language = form.language || defaults.language
+    payload.response_format = form.response_format || defaults.response_format
     payload.with_timestamps = Boolean(form.with_timestamps)
     const ctx = String(form.context || '').trim()
     if (ctx) payload.context = ctx
-    payload.max_new_tokens = Number(form.max_new_tokens ?? 1024)
-    payload.max_inference_batch_size = Number(form.max_inference_batch_size ?? 32)
+    payload.max_new_tokens = Number(form.max_new_tokens ?? defaults.max_new_tokens)
+    payload.max_inference_batch_size = Number(form.max_inference_batch_size ?? defaults.max_inference_batch_size)
     const isSync = Boolean(form.sync)
     payload.sync = isSync
 
@@ -1465,9 +1479,9 @@ export function buildInferenceSubmission(
 
   if (modelId === 'qwen3_aligner') {
     payload.text = String(form.text || '').trim()
-    payload.language = form.language || 'Chinese'
-    payload.granularity = form.granularity || 'word'
-    payload.response_format = form.response_format || 'json'
+    payload.language = form.language || defaults.language
+    payload.granularity = form.granularity || defaults.granularity
+    payload.response_format = form.response_format || defaults.response_format
     const isSync = Boolean(form.sync)
     payload.sync = isSync
 
@@ -1492,23 +1506,23 @@ export function buildInferenceSubmission(
   }
 
   // bs_roformer
-  payload.output_format = form.output_format || 'wav'
+  payload.output_format = form.output_format || defaults.output_format
   if (form.output_single_stem && form.output_single_stem !== 'both') {
     payload.output_single_stem = form.output_single_stem
   }
-  payload.sample_rate = Number(form.sample_rate ?? 44100)
-  payload.bitrate = String(form.bitrate || '320k')
-  payload.normalization_threshold = Number(form.normalization_threshold ?? 0.9)
-  payload.amplification_threshold = Number(form.amplification_threshold ?? 0.0)
+  payload.sample_rate = Number(form.sample_rate ?? defaults.sample_rate)
+  payload.bitrate = String(form.bitrate || defaults.bitrate)
+  payload.normalization_threshold = Number(form.normalization_threshold ?? defaults.normalization_threshold)
+  payload.amplification_threshold = Number(form.amplification_threshold ?? defaults.amplification_threshold)
   payload.use_autocast = Boolean(form.use_autocast)
   payload.use_soundfile = Boolean(form.use_soundfile)
   payload.invert_using_spec = Boolean(form.invert_using_spec)
   payload.mdxc_params = {
-    overlap: Number(form.overlap ?? 8),
-    segment_size: Number(form.segment_size ?? 256),
+    overlap: Number(form.overlap ?? defaults.overlap),
+    segment_size: Number(form.segment_size ?? defaults.segment_size),
     override_model_segment_size: Boolean(form.override_model_segment_size),
-    batch_size: Number(form.batch_size ?? 1),
-    pitch_shift: Number(form.pitch_shift ?? 0),
+    batch_size: Number(form.batch_size ?? defaults.batch_size),
+    pitch_shift: Number(form.pitch_shift ?? defaults.pitch_shift),
   }
   const isSync = Boolean(form.sync)
   payload.sync = isSync

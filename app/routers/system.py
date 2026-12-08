@@ -22,7 +22,7 @@ from app.auth import (
 )
 from app.config import settings
 from app.core.model_cache import disk_sync_manager
-from app.core.task_manager import task_manager
+from app.core.task_manager import idempotency_key, task_manager
 from app.core.vram_manager import vram_manager
 from app.errors import GatewayError
 from app.schemas.common import (
@@ -66,7 +66,7 @@ async def system_health(
 ) -> Dict[str, Any]:
     """查询 GPU 显存、系统内存（RAM）、驻留模型、后台装卸进度与任务队列实时状态。"""
     snap = await run_in_threadpool(vram_manager.get_status_snapshot, refresh)
-    q = task_manager.queue_metrics()
+    q = await run_in_threadpool(task_manager.queue_metrics)
     return {
         "status": "ok",
         "version": APP_VERSION,
@@ -301,6 +301,15 @@ async def list_tasks(
     }
 
 
+@router.get("/tasks/by-key", dependencies=[Depends(verify_api_key)], response_model=Optional[TaskInfoResponse])
+async def get_task_by_key(request: Request):
+    """同步提交完成前，用本次请求的幂等键定位任务。尚未入队时返回 null。"""
+    key = idempotency_key(request)
+    if not key:
+        raise GatewayError("missing_idempotency_key", "需要本次提交的 Idempotency-Key", status_code=400)
+    return await run_in_threadpool(task_manager.get_by_key, key, build_base_url(request))
+
+
 @router.get(
     "/tasks/{task_id}",
     response_model=TaskInfoResponse,
@@ -309,7 +318,7 @@ async def list_tasks(
 async def get_task(task_id: str, request: Request) -> Dict[str, Any]:
     """查询单个异步任务的实时状态与执行结果。"""
     base_url = build_base_url(request)
-    task = task_manager.get(task_id, base_url=base_url)
+    task = await run_in_threadpool(task_manager.get, task_id, base_url=base_url)
     if (expiry := getattr(request.state, "scope_expires", None)) is not None:
         task["poll_url"] = scoped_url(base_url, "tasks", task_id, expiry)
         if not task.get("has_ephemeral_media") or task.get("media_available"):
@@ -327,7 +336,7 @@ async def get_task(task_id: str, request: Request) -> Dict[str, Any]:
 async def cancel_task(task_id: str, request: Request) -> Dict[str, Any]:
     """手动停止排队中或运行中的任务。"""
     base_url = build_base_url(request)
-    return task_manager.cancel(task_id, base_url=base_url)
+    return await run_in_threadpool(task_manager.cancel, task_id, base_url=base_url)
 
 
 @router.delete("/tasks/{task_id}", dependencies=[Depends(verify_api_key)])
@@ -336,7 +345,7 @@ async def delete_task(
     delete_files: bool = Query(default=False, description="是否同时删除该任务生成的输出文件"),
 ) -> Dict[str, Any]:
     """清理已完成或失败的任务记录。"""
-    return task_manager.delete(task_id, delete_files=delete_files)
+    return await run_in_threadpool(task_manager.delete, task_id, delete_files=delete_files)
 
 
 @router.head("/files/{filename}", include_in_schema=False, dependencies=[Depends(verify_read)])
@@ -350,7 +359,7 @@ async def download_file(filename: str) -> FileResponse:
     file_path = settings.output_dir / safe_name
     if (
         task_manager.is_publishing(safe_name)
-        or not task_manager.is_file_servable_in_current_session(safe_name)
+        or not await run_in_threadpool(task_manager.is_file_servable_in_current_session, safe_name)
         or file_path.is_symlink()
         or not file_path.is_file()
     ):

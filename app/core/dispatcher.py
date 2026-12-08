@@ -28,7 +28,8 @@ class InferencePlan:
 
 async def ensure_model_ready_unless_idempotent(request: Request, model_id: str) -> None:
     """在接收与落盘大型媒体载荷前先校验幂等键或显存驻留态，未就绪立即返回 409。"""
-    if not task_manager.known_key(idempotency_key(request)):
+    key = idempotency_key(request)
+    if not key or not await run_in_threadpool(task_manager.known_key, key):
         await run_in_threadpool(vram_manager.require_ready, model_id)
 
 

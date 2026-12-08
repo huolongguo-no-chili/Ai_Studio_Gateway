@@ -469,7 +469,7 @@ class QueueTests(unittest.TestCase):
         )
         other = TaskManager()
         try:
-            other.open_ledger(self.root / "ledger")
+            other.open_ledger(self.root / "ledger", previous_boot_id=self.m.boot_id)
             self.assertEqual(other.get("lost")["error"]["code"], "gateway_restarted")
             self.assertEqual(other.get(rec["task_id"])["status"], "succeeded")
         finally:
@@ -494,7 +494,7 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(exc.exception.code, "cleanup_pending")
         other = TaskManager()
         try:
-            other.open_ledger(self.root / "ledger")
+            other.open_ledger(self.root / "ledger", previous_boot_id=self.m.boot_id)
             self.assertFalse(other.is_cleanup_pending(tid))
             self.assertFalse((settings.tmp_dir / "tasks" / tid).exists())
         finally:
@@ -892,6 +892,7 @@ class ReviewerRegressionTests(unittest.TestCase):
         marker = b64_str[40:120]
 
         indented_b64 = "\n  ".join(b64_str[i : i + 76] for i in range(0, len(b64_str), 76))
+        spaced_b64 = " ".join(b64_str[i : i + 64] for i in range(0, len(b64_str), 64))
         short_b64 = base64.b64encode(b"RIFF____WAVEfmt_short_clip_data_payload").decode("ascii")
 
         tm = TaskManager()
@@ -907,6 +908,8 @@ class ReviewerRegressionTests(unittest.TestCase):
                 request_details={
                     "audio_data_uri": f"data:audio/wav;rate=16000;channels=1;base64,{b64_str}",
                     "audio_wrapped": indented_b64,
+                    "clip_as_text": spaced_b64,
+                    "short_wraps": "\n".join(b64_str[i : i + 16] for i in range(0, len(b64_str), 16)),
                     "audio_base64": short_b64,
                     "reference_url": "https://cdn.example.com/clean_sample.wav",
                 },
@@ -919,9 +922,63 @@ class ReviewerRegressionTests(unittest.TestCase):
         )
         self.assertNotIn(marker, dumped)
         self.assertNotIn(short_b64, dumped)
+        self.assertNotIn(b64_str[64:128], dumped)
+        self.assertTrue(row.request_details["short_wraps"].startswith("<base64 "))
         self.assertIn("<data-uri ", dumped)
         self.assertIn("<base64 ", dumped)
         self.assertEqual(row.request_details["reference_url"], "https://cdn.example.com/clean_sample.wav")
+
+    def test_html_media_and_normal_english_survive_archiving_correctly(self):
+        import base64
+
+        media = base64.b64encode(bytes(range(256)) * 32).decode()
+        transcript = ("international cooperation improves telecommunications interoperability and standardization "
+                      "while preserving environmental accountability transparency and organizational responsibilities")
+        spaced = " \n\t ".join(media[i : i + 64] for i in range(0, len(media), 64))
+        html = (f'<article><p>{transcript}</p><audio src="data:audio/wav;base64,{media}"></audio>'
+                f'<audio src="data:audio/wav;base64,{spaced}"></audio><p>End of recording.</p></article>')
+        manager = TaskManager()
+        self.addCleanup(manager.shutdown)
+        with patch.object(vram_manager, "require_ready", return_value=["hy_mt3"]):
+            result = manager.record_sync("hy_mt3", lambda _: {"translated_text": html, "text": transcript},
+                                         request_details={"text": html})
+        self.assertEqual(result["translated_text"], html)
+        row = manager.list_tasks(limit=1)[0]
+        for archived in (row["request_details"]["text"], row["result"]["translated_text"]):
+            self.assertIn(transcript, archived)
+            self.assertIn("</audio><p>End of recording.</p></article>", archived)
+            self.assertNotIn(media[:60], archived)
+            self.assertNotIn(media[64:128], archived)
+        self.assertEqual(row["result"]["text"], transcript)
+
+    def test_normalized_sqlite_import_keeps_task_node_media_and_events_once(self):
+        from app.db.models import GatewayNode
+
+        source = settings.tmp_dir / "tasks.sqlite3"
+        local = TaskManager()
+        self.addCleanup(local.shutdown)
+        local.open_ledger(source, boot_id="old-instance")
+        repo = local._ensure_repo()
+        repo.create_task(task_id="old-image", node_boot_id="old-instance", model_id="flux3_klein",
+                         mode="sync", endpoint="/images", created_at=10, params_summary={}, request_details={},
+                         idempotency_key="old-key", request_fingerprint="test")
+        repo.mark_succeeded(task_id="old-image", finished_at=12, created_at=10, started_at=11,
+                            result={"images": [{"filename": "old-image.png", "url": "/api/v1/files/old-image.png"}]},
+                            media_files=["old-image.png"], after_snapshot={}, seq=3)
+        local.shutdown()
+        target = TaskManager()
+        self.addCleanup(target.shutdown)
+        target.open_ledger(self.root / "destination.sqlite3", boot_id="new-instance")
+        archived = target.get("old-image")
+        self.assertEqual(archived["node_boot_id"], "old-instance")
+        self.assertFalse(archived["media_available"])
+        self.assertEqual(archived["media_files"], ["old-image.png"])
+        self.assertFalse(archived["result"]["images"][0].get("url"))
+        dest = target._ensure_repo()
+        self.assertEqual(dest.migrate_legacy_sqlite(source), 0)
+        self.assertEqual([e.seq for e in dest.find_by_idempotency_key("old-key").events], [1, 3])
+        with dest._session_factory() as session:
+            self.assertEqual(session.get(GatewayNode, "old-instance").status, "offline")
 
     def test_03_legacy_sqlite_tasks_migrated_automatically_with_sanitization(self):
         import base64
@@ -1004,12 +1061,19 @@ class ReviewerRegressionTests(unittest.TestCase):
             TestClient(app, base_url="https://fixture.test") as client,
         ):
             headers = {**self.headers, "Idempotency-Key": "same-idem-audio-json"}
+            lookup = "/api/v1/tasks/by-key"
+            self.assertIsNone(client.get(lookup, headers=headers).json())
             r1 = client.post(
                 "/api/v1/qwen3-asr/transcriptions",
                 headers=headers,
                 json={"audio": f"data:audio/wav;base64,{audio_a}", "sync": True},
             )
             self.assertEqual(r1.status_code, 200, r1.text)
+
+            saved = client.get(lookup, headers=headers)
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertEqual(saved.json()["status"], "succeeded")
+            self.assertEqual(saved.json()["model"], "qwen3_asr")
 
             # 换不同音频但复用同一幂等键 -> 必须 409 idempotency_conflict
             r2 = client.post(
@@ -1038,6 +1102,36 @@ class ReviewerRegressionTests(unittest.TestCase):
             )
             self.assertEqual(u2.status_code, 409, u2.text)
             self.assertEqual(u2.json()["error"]["code"], "idempotency_conflict")
+
+    def test_two_gateways_claim_one_idempotent_task_before_execution(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        managers = [TaskManager(), TaskManager()]
+        barrier = threading.Barrier(2)
+        executed = []
+
+        def worker(manager):
+            token = request_resources.set({"key": "same-client-retry", "uploads": []})
+            try:
+                return manager.submit("hy_mt3", lambda tid: executed.append(tid) or {"text": "ok"},
+                                      endpoint="/translations", request_details={"text": "hello"})["task_id"]
+            finally:
+                request_resources.reset(token)
+
+        for manager in managers:
+            self.addCleanup(manager.shutdown)
+            manager.open_ledger(self.root / "shared.sqlite3")
+            repo = manager._ensure_repo()
+            def meet_before_insert(*args, original=repo.create_task, **kwargs):
+                barrier.wait(timeout=5)
+                return original(*args, **kwargs)
+            self.enterContext(patch.object(repo, "create_task", side_effect=meet_before_insert))
+        with patch.object(vram_manager, "require_ready", return_value=["hy_mt3"]), ThreadPoolExecutor(2) as pool:
+            ids = list(pool.map(worker, managers))
+            wait_for(lambda: managers[0].get(ids[0])["status"] == "succeeded")
+        self.assertEqual(ids[0], ids[1])
+        self.assertEqual(executed, [ids[0]])
+        self.assertEqual(managers[0].queue_metrics()["total"], 1)
 
     def test_06_gateway_restart_does_not_fail_other_online_node_tasks(self):
         shared_db = self.root / "shared_cluster.sqlite3"
@@ -1094,6 +1188,13 @@ class ReviewerRegressionTests(unittest.TestCase):
                 idempotency_key=None,
                 request_fingerprint=None,
             )
+
+        from datetime import datetime, timezone
+        from app.db.models import GatewayNode
+
+        with repo_a._session_factory() as session:
+            session.get(GatewayNode, "node_a_online").last_heartbeat_at = datetime(2020, 1, 1, tzinfo=timezone.utc)
+            session.commit()
 
         # 节点 C 启动并执行崩溃恢复：绝不能误杀在线节点 A 的任务
         node_c = TaskManager()

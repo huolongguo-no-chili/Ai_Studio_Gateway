@@ -2,25 +2,41 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from contextlib import closing
+from datetime import datetime, timezone
+from itertools import islice
 import json
 import logging
 from pathlib import Path
 import re
 import sqlite3
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
-from sqlalchemy import func, select, tuple_
+from sqlalchemy import func, or_, select, text, tuple_
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, selectinload, sessionmaker
 
 from app.db.models import GatewayNode, InferenceTask, TaskTimelineEvent
 
 logger = logging.getLogger("gateway.db.repo")
 
-# 兼容带任意参数（如 ;rate=16000;charset=utf-8）或空白的 Data-URI Base64
-_DATA_URI_RE = re.compile(r"^\s*data:([^,]{0,160}?);base64\s*,(.*)$", re.DOTALL | re.IGNORECASE)
-_RAW_B64_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
+# Data URIs can occur anywhere inside HTML, Markdown, JSON strings or diagnostic text.
+_DATA_URI_PREFIX = r"data:([\w.+/-]*)(?:;[^;,\s<>\"']+)*;base64\s*,"
+# A quoted attribute or a standalone value gives a definite boundary for whitespace-wrapped media.
+_DELIMITED_DATA_URI_RE = re.compile(
+    r"""(?:(?<=["'])|\A)""" + _DATA_URI_PREFIX + r"""([A-Za-z0-9+/_=\s-]*)(?=["']|\Z)""",
+    re.IGNORECASE,
+)
+_DATA_URI_RE = re.compile(
+    _DATA_URI_PREFIX + r"[ \t]*([A-Za-z0-9+/_=-]*(?:\r?\n[ \t]*[A-Za-z0-9+/_=-]+)*)",
+    re.IGNORECASE,
+)
+_RAW_B64_TOKEN = re.compile(r"[A-Za-z0-9+/_=-]{128,}")
+_WRAPPED_B64 = re.compile(
+    r"(?:[A-Za-z0-9+/_=-]+[ \t]*\r?\n[ \t]*|[A-Za-z0-9+/_=-]{32,}[ \t]+)+[A-Za-z0-9+/_=-]+"
+)
 
 # 语义上用于承载音视频/图像输入的字段名：凡非 http(s):// 或 /api/ URL 的字符串一律按内联媒体脱敏
 _MEDIA_FIELD_KEYS = frozenset(
@@ -53,14 +69,34 @@ def ts_from_dt(dt: Optional[datetime]) -> Optional[float]:
     return round(dt.timestamp(), 3)
 
 
-def _looks_like_raw_base64(val: str) -> bool:
-    compact = re.sub(r"\s+", "", val)
-    if len(compact) < 128:
-        return False
-    # 自然语言句子含大量空格或标点；若空白占比极低且全为 Base64 字符集则判定为 Base64 载荷
-    if len(compact) < len(val) * 0.9:
-        return False
-    return bool(_RAW_B64_RE.fullmatch(compact))
+def _media_tag(kind: str, encoded: str) -> str:
+    size = len("".join(encoded.split())) * 3 / 4 / 1024
+    return f"<{kind} · 约 {size:.1f} KB>"
+
+
+def _redact_data_uri(match: re.Match[str]) -> str:
+    return _media_tag("data-uri " + (match[1] or "base64"), match[2])
+
+
+def _sanitize_text(value: str, key: str = "", *, strip_urls: bool = False) -> str:
+    value = _DELIMITED_DATA_URI_RE.sub(_redact_data_uri, value)
+    value = _DATA_URI_RE.sub(_redact_data_uri, value)
+    trimmed = value.strip()
+    is_url = trimmed.startswith(("http://", "https://", "/api/"))
+    if key in _MEDIA_FIELD_KEYS and trimmed and not is_url and not trimmed.startswith(("<data-uri ", "<base64 ")):
+        return _media_tag("base64 媒体载荷", trimmed)
+    if not strip_urls and is_url and "?" in trimmed:
+        try:
+            parsed = urlsplit(trimmed)
+            value = urlunsplit((parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path, "[redacted]", ""))
+        except ValueError:
+            value = "<无效 URL>"
+    if len(trimmed) >= 128 and _WRAPPED_B64.fullmatch(trimmed):
+        return _media_tag("base64 载荷", trimmed)
+    value = _RAW_B64_TOKEN.sub(lambda m: _media_tag("base64 载荷", m[0]), value)
+    if len(value) > 16000:
+        return f"{value[:12000]}...（共 {len(value)} 字符，超出单字段上限已截断）"
+    return value
 
 
 def sanitize_structured_payload(
@@ -76,52 +112,18 @@ def sanitize_structured_payload(
     - strip_urls=True 时将临时文件 URL 归一化为无签名相对路径（出库时仅对同会话有效文件动态现签）。
     """
     if _depth > 8:
-        return str(obj)[:200]
+        return "<嵌套过深，未归档>"
     if obj is None or isinstance(obj, (bool, int, float)):
         return obj
     if isinstance(obj, (bytes, bytearray, memoryview)):
         kb = round(len(obj) / 1024, 1)
         return f"<ephemeral-binary · 约 {kb} KB>"
     if isinstance(obj, str):
-        m = _DATA_URI_RE.match(obj)
-        if m:
-            mime = m.group(1).strip() or "application/octet-stream"
-            raw_b64 = re.sub(r"\s+", "", m.group(2))
-            approx_kb = round(len(raw_b64) * 3 / 4 / 1024, 1)
-            return f"<data-uri {mime} · base64 约 {approx_kb} KB>"
-
-        low_head = obj[:220].lower()
-        if ";base64," in low_head:
-            idx = low_head.find(";base64,")
-            raw_b64 = re.sub(r"\s+", "", obj[idx + 8 :])
-            approx_kb = round(len(raw_b64) * 3 / 4 / 1024, 1)
-            return f"<data-uri base64 · 约 {approx_kb} KB>"
-
-        trimmed = obj.strip()
-        is_url_like = trimmed.startswith(("http://", "https://", "/api/"))
-        is_already_tag = trimmed.startswith("<") and trimmed.endswith(">")
-
-        if _key in _MEDIA_FIELD_KEYS and trimmed and not is_url_like and not is_already_tag:
-            compact = re.sub(r"\s+", "", trimmed)
-            approx_kb = round(len(compact) * 3 / 4 / 1024, 2)
-            return f"<base64 媒体载荷 · 约 {approx_kb} KB>"
-
-        if not is_url_like and _looks_like_raw_base64(trimmed):
-            compact = re.sub(r"\s+", "", trimmed)
-            approx_kb = round(len(compact) * 3 / 4 / 1024, 1)
-            return f"<base64 载荷 · 约 {approx_kb} KB>"
-
-        if not strip_urls and is_url_like and "?" in trimmed:
-            parsed = urlsplit(trimmed)
-            return urlunsplit((parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path, "[redacted]", ""))
-
-        if len(obj) > 16000:
-            return f"{obj[:12000]}...（共 {len(obj)} 字符，超出单字段上限已截断）"
-        return obj
+        return _sanitize_text(obj, _key, strip_urls=strip_urls)
 
     if isinstance(obj, dict):
         cleaned = {
-            str(k): sanitize_structured_payload(
+            _sanitize_text(str(k)): sanitize_structured_payload(
                 v,
                 strip_urls=strip_urls,
                 _key=str(k).lower(),
@@ -146,7 +148,7 @@ def sanitize_structured_payload(
             items.append(f"...（其余 {len(obj) - limit} 项已省略）")
         return items
 
-    return str(obj)[:300]
+    return _sanitize_text(str(obj))[:300]
 
 
 def _json_utf8_len(obj: Any) -> int:
@@ -203,6 +205,51 @@ def enforce_json_byte_budget(obj: Any, max_bytes: int, *, is_result: bool = Fals
     return {"_storage_compacted": True, "summary_preview": preview}
 
 
+def output_filenames(result: Optional[Dict[str, Any]]) -> List[str]:
+    """收集任务生成的临时媒体输出文件名（用于归属校验与会话内即时下载检测）。"""
+    if not isinstance(result, dict):
+        return []
+    files: List[str] = []
+    if isinstance(result.get("filename"), str):
+        files.append(result["filename"])
+    for key in ("images", "stems"):
+        items = result.get(key)
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict) and isinstance(item.get("filename"), str):
+                    files.append(item["filename"])
+    return files
+
+
+def _legacy_history(conn: sqlite3.Connection, table: str) -> Iterator[tuple[str, dict]]:
+    for row_id, raw in conn.execute(f"SELECT id, data FROM {table} ORDER BY rowid"):
+        try:
+            rec = json.loads(raw)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(rec, dict):
+            yield str(rec.get("task_id") or row_id), rec
+
+
+def _normalized_history(conn: sqlite3.Connection) -> Iterator[tuple[str, dict]]:
+    for row in conn.execute("SELECT * FROM inference_tasks ORDER BY created_at, task_id"):
+        rec = dict(row)
+        for key in ("request_details", "params_summary", "result_payload", "media_files", "vram_snapshot", "error_details"):
+            if rec[key] is not None:
+                rec[key] = json.loads(rec[key])
+        rec.update(
+            model=rec["model_id"], result=rec["result_payload"], request_key=rec["idempotency_key"],
+            fingerprint=rec["request_fingerprint"], output_files=rec["media_files"],
+            error={"code": rec["error_code"], "message": rec["error_message"], "details": rec["error_details"]},
+        )
+        for key in ("created_at", "started_at", "finished_at", "cancel_requested_at"):
+            if rec[key]:
+                rec[key] = ts_from_dt(datetime.fromisoformat(rec[key]))
+        events = conn.execute("SELECT * FROM task_timeline_events WHERE task_id=? ORDER BY seq", (row["task_id"],))
+        rec["timeline"] = [dict(ev, ts=ts_from_dt(datetime.fromisoformat(ev["created_at"]))) for ev in events]
+        yield row["task_id"], rec
+
+
 class TaskRepository:
     """封装面向 PostgreSQL / SQLite 的规范化任务持久化访问。"""
 
@@ -219,25 +266,17 @@ class TaskRepository:
         """幂等确保指定 boot_id 在 gateway_nodes 表中存在，保障外键引用完整。"""
         if not boot_id:
             return
-        now = datetime.now(timezone.utc)
         with self._session_factory() as session:
-            node = session.get(GatewayNode, boot_id)
-            if node is None:
-                session.add(
-                    GatewayNode(
-                        boot_id=boot_id,
-                        gpu_name="legacy" if status == "offline" else "initializing",
-                        vram_total_gb=0.0,
-                        ram_total_gb=0.0,
-                        public_origin=None,
-                        app_version=app_version,
-                        git_commit=None,
-                        status=status,
-                        started_at=now,
-                        last_heartbeat_at=now,
-                    )
-                )
-                session.commit()
+            self._insert_node_if_missing(session, {
+                "boot_id": boot_id, "gpu_name": "legacy" if status == "offline" else "initializing",
+                "app_version": app_version, "status": status,
+            })
+            session.commit()
+
+    @staticmethod
+    def _insert_node_if_missing(session: Session, values: dict) -> None:
+        insert = pg_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
+        session.execute(insert(GatewayNode).values(**values).on_conflict_do_nothing(index_elements=["boot_id"]))
 
     def register_node(
         self,
@@ -278,16 +317,6 @@ class TaskRepository:
                 node.last_heartbeat_at = now
             session.commit()
 
-    def touch_node_heartbeat(self, boot_id: str) -> None:
-        if not boot_id:
-            return
-        now = datetime.now(timezone.utc)
-        with self._session_factory() as session:
-            node = session.get(GatewayNode, boot_id)
-            if node is not None and node.status == "online":
-                node.last_heartbeat_at = now
-                session.commit()
-
     def mark_node_offline(self, boot_id: str) -> None:
         now = datetime.now(timezone.utc)
         with self._session_factory() as session:
@@ -301,48 +330,29 @@ class TaskRepository:
         self,
         current_boot_id: Optional[str] = None,
         *,
-        heartbeat_ttl_sec: int = 90,
+        previous_boot_id: Optional[str] = None,
     ) -> List[str]:
-        """
-        将崩溃或已下线节点的未结束任务收敛为 gateway_restarted 终态；
-        绝不误杀其他已正式上线且心跳鲜活的活跃网关节点的任务。
-        """
+        """只恢复本实例和已确认下线的实例。连接池延迟或长时间空闲不能证明其他实例已退出。"""
         now = datetime.now(timezone.utc)
-        stale_cutoff = now - timedelta(seconds=max(10, heartbeat_ttl_sec))
         recovered_ids: List[str] = []
         with self._session_factory() as session:
+            if previous_boot_id and previous_boot_id != current_boot_id:
+                previous = session.get(GatewayNode, previous_boot_id)
+                if previous is not None:
+                    previous.status = "offline"
+                    previous.last_heartbeat_at = now
+
+            local_boots = [bid for bid in (current_boot_id, previous_boot_id) if bid]
+            offline_boots = select(GatewayNode.boot_id).where(GatewayNode.status == "offline")
             stmt = (
-                select(InferenceTask)
-                .options(selectinload(InferenceTask.events))
-                .where(InferenceTask.status.in_(("queued", "running")))
+                select(InferenceTask).options(selectinload(InferenceTask.events))
+                .where(InferenceTask.status.in_(("queued", "running")), or_(
+                    InferenceTask.node_boot_id.is_(None), InferenceTask.node_boot_id.in_(local_boots),
+                    InferenceTask.node_boot_id.in_(offline_boots),
+                ))
+                .order_by(InferenceTask.task_id).with_for_update()
             )
-            candidates = list(session.scalars(stmt).all())
-            if not candidates:
-                return []
-
-            node_ids = {t.node_boot_id for t in candidates if t.node_boot_id}
-            nodes_by_id: Dict[str, GatewayNode] = {}
-            if node_ids:
-                for n in session.scalars(select(GatewayNode).where(GatewayNode.boot_id.in_(node_ids))).all():
-                    nodes_by_id[n.boot_id] = n
-
-            for task in candidates:
-                nb = task.node_boot_id
-                if nb and current_boot_id and nb != current_boot_id:
-                    owner = nodes_by_id.get(nb)
-                    if (
-                        owner is not None
-                        and owner.status == "online"
-                        and owner.gpu_name != "initializing"
-                    ):
-                        hb = owner.last_heartbeat_at
-                        if hb is not None:
-                            hb_utc = hb if hb.tzinfo is not None else hb.replace(tzinfo=timezone.utc)
-                            if hb_utc >= stale_cutoff:
-                                # 另一个在线实例心跳鲜活，仍在活跃运行该任务，严禁跨节点误标失败
-                                continue
-                        owner.status = "offline"
-
+            for task in session.scalars(stmt):
                 recovered_ids.append(task.task_id)
                 task.status = "failed"
                 task.phase = "failed"
@@ -362,53 +372,51 @@ class TaskRepository:
                         created_at=now,
                     )
                 )
-            if recovered_ids:
-                session.commit()
+            session.commit()
         return recovered_ids
 
     def migrate_legacy_sqlite(self, legacy_db_path: Path) -> int:
-        """
-        自动将旧版 SQLite 单表 JSON 账本（tasks(id, data)）幂等清洗并迁入新版规范化三表：
-        - 自动剥离旧记录中可能残留的 Base64 / 二进制载荷；
-        - 拆分 timeline 写入 task_timeline_events；
-        - 迁入完成后将旧表重命名为 tasks_migrated_v5，避免重复扫描并保留备份。
-        """
+        """迁入 JSON 旧表和已经规范化的 SQLite 历史。每批提交后都可安全重试。"""
         if not legacy_db_path.is_file():
             return 0
-        try:
-            conn = sqlite3.connect(str(legacy_db_path), timeout=10)
-        except sqlite3.Error:
-            return 0
+        with self._session_factory() as session:
+            url = session.get_bind().engine.url
+        in_place = url.get_backend_name() == "sqlite" and url.database and Path(url.database).resolve() == legacy_db_path.resolve()
+        imported = 0
+        with closing(sqlite3.connect(legacy_db_path, timeout=10)) as conn:
+            conn.row_factory = sqlite3.Row
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not in_place and "inference_tasks" in tables:
+                with self._session_factory() as session:
+                    for node in conn.execute("SELECT * FROM gateway_nodes"):
+                        values = dict(node)
+                        for key in ("started_at", "last_heartbeat_at"):
+                            values[key] = datetime.fromisoformat(values[key])
+                        values["status"] = "offline"
+                        self._insert_node_if_missing(session, values)
+                    session.commit()
+                imported += self._import_history(_normalized_history(conn))
 
-        raw_rows: List[Tuple[str, str]] = []
-        try:
-            cur = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='tasks'"
-            )
-            if cur.fetchone() is None:
-                conn.close()
-                return 0
-            col_names = {row[1] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}
-            if not {"id", "data"}.issubset(col_names):
-                conn.close()
-                return 0
-            raw_rows = list(conn.execute("SELECT id, data FROM tasks ORDER BY rowid").fetchall())
-        except sqlite3.Error:
-            conn.close()
-            return 0
+            for name in ("tasks", "tasks_migrated_v5"):
+                if name not in tables or (name == "tasks_migrated_v5" and in_place):
+                    continue
+                columns = {r["name"] for r in conn.execute(f"PRAGMA table_info({name})")}
+                if not {"id", "data"} <= columns:
+                    continue
+                imported += self._import_history(_legacy_history(conn, name))
+                if name == "tasks" and "tasks_migrated_v5" not in tables:
+                    with conn:
+                        conn.execute("ALTER TABLE tasks RENAME TO tasks_migrated_v5")
+        return imported
 
-        if not raw_rows:
-            try:
-                conn.execute("ALTER TABLE tasks RENAME TO tasks_migrated_v5")
-                conn.commit()
-            except sqlite3.Error:
-                pass
-            conn.close()
-            return 0
+    def _import_history(self, records: Iterator[tuple[str, dict]]) -> int:
+        imported = 0
+        while batch := list(islice(records, 250)):
+            imported += self._import_history_batch(batch)
+        return imported
 
+    def _import_history_batch(self, raw_rows: list[tuple[str, dict]]) -> int:
         legacy_boot_id = "legacy_sqlite_archive"
-        self.ensure_node_exists(legacy_boot_id, status="offline")
-
         valid_models = {
             "minimax_h3",
             "flux3_klein",
@@ -421,6 +429,12 @@ class TaskRepository:
         now_dt = datetime.now(timezone.utc)
 
         with self._session_factory() as session:
+            if session.get_bind().dialect.name == "postgresql":
+                # 两台网关可能同时从同一份历史备份启动。
+                session.execute(select(func.pg_advisory_xact_lock(471902317)))
+            if any(not rec.get("node_boot_id") for _, rec in raw_rows):
+                self._insert_node_if_missing(session, {"boot_id": legacy_boot_id, "gpu_name": "legacy",
+                                                       "status": "offline", "app_version": "5.0.0"})
             existing_ids = set(
                 session.scalars(
                     select(InferenceTask.task_id).where(
@@ -429,13 +443,7 @@ class TaskRepository:
                 ).all()
             )
 
-            for row_id, raw_json in raw_rows:
-                try:
-                    rec = json.loads(raw_json)
-                except (ValueError, TypeError):
-                    continue
-                if not isinstance(rec, dict):
-                    continue
+            for row_id, rec in raw_rows:
                 tid = str(rec.get("task_id") or row_id or "").strip()
                 model_id = str(rec.get("model") or "").strip()
                 if not tid or tid in existing_ids or model_id not in valid_models:
@@ -457,7 +465,7 @@ class TaskRepository:
                 finished_dt = dt_from_ts(rec.get("finished_at")) or (now_dt if interrupted else None)
                 cancel_dt = dt_from_ts(rec.get("cancel_requested_at"))
 
-                elapsed_sec: Optional[float] = None
+                elapsed_sec: Optional[float] = rec.get("elapsed_sec")
                 if started_dt is not None and finished_dt is not None:
                     elapsed_sec = round(max(0.0, (finished_dt - started_dt).total_seconds()), 2)
 
@@ -479,7 +487,7 @@ class TaskRepository:
                     )
 
                 media_files = [
-                    str(f) for f in (rec.get("output_files") or []) if isinstance(f, str) and f
+                    f for f in (rec.get("output_files") or output_filenames(clean_res)) if isinstance(f, str) and f
                 ]
                 err_dict = rec.get("error") if isinstance(rec.get("error"), dict) else {}
                 err_code = "gateway_restarted" if interrupted else err_dict.get("code")
@@ -495,24 +503,27 @@ class TaskRepository:
                 )
                 clean_snap = sanitize_structured_payload(rec.get("vram_snapshot") or {})
 
+                key = rec.get("request_key") or None
+                if key and session.scalar(select(InferenceTask.task_id).where(InferenceTask.idempotency_key == key).limit(1)):
+                    key = None  # 保留历史任务，重试仍指向目标库原有记录。
                 task_obj = InferenceTask(
                     task_id=tid,
-                    node_boot_id=legacy_boot_id,
+                    node_boot_id=rec.get("node_boot_id") or legacy_boot_id,
                     model_id=model_id,
                     mode=mode,
                     endpoint=str(rec.get("endpoint") or ""),
                     status=st,
                     phase=phase,
-                    idempotency_key=rec.get("request_key") or None,
+                    idempotency_key=key,
                     request_fingerprint=rec.get("fingerprint") or None,
                     params_summary=clean_summary if isinstance(clean_summary, dict) else {},
                     request_details=clean_req,
                     result_payload=clean_res,
-                    has_ephemeral_media=bool(media_files),
+                    has_ephemeral_media=bool(media_files or rec.get("has_ephemeral_media")),
                     media_files=media_files,
                     vram_snapshot=clean_snap if isinstance(clean_snap, dict) else {},
                     error_code=str(err_code) if err_code else None,
-                    error_message=str(err_msg) if err_msg else None,
+                    error_message=_sanitize_text(str(err_msg)) if err_msg else None,
                     error_details=err_details,
                     created_at=created_dt,
                     started_at=started_dt,
@@ -528,7 +539,7 @@ class TaskRepository:
                 for ev in raw_tl:
                     if not isinstance(ev, dict):
                         continue
-                    seq_num += 1
+                    seq_num = max(seq_num + 1, int(ev.get("seq") or 0))
                     ev_status = str(ev.get("status") or "info")
                     if ev_status not in ("info", "ok", "warn", "err"):
                         ev_status = "info"
@@ -536,9 +547,9 @@ class TaskRepository:
                         TaskTimelineEvent(
                             task_id=tid,
                             seq=seq_num,
-                            stage=str(ev.get("stage") or "历史记录"),
+                            stage=_sanitize_text(str(ev.get("stage") or "历史记录")),
                             status=ev_status,
-                            message=str(ev.get("message") or ""),
+                            message=_sanitize_text(str(ev.get("message") or "")),
                             elapsed_sec=round(max(0.0, float(ev.get("elapsed_sec") or 0.0)), 2),
                             created_at=dt_from_ts(ev.get("ts")) or created_dt,
                         )
@@ -551,7 +562,7 @@ class TaskRepository:
                             seq=seq_num,
                             stage="执行中断",
                             status="err",
-                            message=str(err_msg),
+                            message=_sanitize_text(str(err_msg)),
                             elapsed_sec=0.0,
                             created_at=now_dt,
                         )
@@ -562,31 +573,20 @@ class TaskRepository:
 
             session.commit()
 
-        try:
-            conn.execute("DROP TABLE IF EXISTS tasks_migrated_v5")
-            conn.execute("ALTER TABLE tasks RENAME TO tasks_migrated_v5")
-            conn.commit()
-        except sqlite3.Error:
-            logger.warning("重命名已迁移旧 SQLite 表失败 %s", legacy_db_path, exc_info=True)
-        finally:
-            conn.close()
-
-        if migrated_count:
-            logger.info("已从旧版 SQLite 账本无缝迁入 %d 条历史任务至新数据库", migrated_count)
         return migrated_count
 
+    @staticmethod
+    def _find_by_key(session: Session, key: str) -> Optional[InferenceTask]:
+        stmt = (
+            select(InferenceTask).options(selectinload(InferenceTask.events))
+            .where(InferenceTask.idempotency_key == key)
+            .order_by(InferenceTask.created_at.desc(), InferenceTask.task_id.desc()).limit(1)
+        )
+        return session.scalars(stmt).first()
+
     def find_by_idempotency_key(self, key: str) -> Optional[InferenceTask]:
-        if not key:
-            return None
         with self._session_factory() as session:
-            stmt = (
-                select(InferenceTask)
-                .options(selectinload(InferenceTask.events))
-                .where(InferenceTask.idempotency_key == key)
-                .order_by(InferenceTask.created_at.desc())
-                .limit(1)
-            )
-            return session.scalars(stmt).first()
+            return self._find_by_key(session, key)
 
     def create_task(
         self,
@@ -603,7 +603,7 @@ class TaskRepository:
         request_fingerprint: Optional[str],
         initial_stage: str = "等待调度",
         initial_message: str = "等待单卡执行权",
-    ) -> None:
+    ) -> Optional[InferenceTask]:
         created_dt = dt_from_ts(created_at) or datetime.now(timezone.utc)
         clean_summary = sanitize_structured_payload(params_summary or {})
         raw_clean_details = sanitize_structured_payload(request_details or {})
@@ -613,6 +613,15 @@ class TaskRepository:
             is_result=False,
         )
         with self._session_factory() as session:
+            if idempotency_key:
+                # 领取与创建在同一事务内。事务锁适配 Supavisor，也保护只有普通索引的旧库。
+                if session.get_bind().dialect.name == "postgresql":
+                    session.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(idempotency_key, 0))))
+                else:
+                    session.execute(text("BEGIN IMMEDIATE"))
+                existing = self._find_by_key(session, idempotency_key)
+                if existing is not None:
+                    return existing
             task = InferenceTask(
                 task_id=task_id,
                 node_boot_id=node_boot_id,
@@ -638,12 +647,13 @@ class TaskRepository:
                     seq=1,
                     stage=initial_stage,
                     status="info",
-                    message=initial_message,
+                    message=_sanitize_text(initial_message),
                     elapsed_sec=0.0,
                     created_at=created_dt,
                 )
             )
             session.commit()
+            return None
 
     def mark_running(
         self,
@@ -671,9 +681,9 @@ class TaskRepository:
                 TaskTimelineEvent(
                     task_id=task_id,
                     seq=seq,
-                    stage=stage,
+                    stage=_sanitize_text(stage),
                     status="info",
-                    message=message,
+                    message=_sanitize_text(message),
                     elapsed_sec=round(max(0.0, started_at - created_at), 2),
                     created_at=started_dt,
                 )
@@ -698,9 +708,9 @@ class TaskRepository:
                 TaskTimelineEvent(
                     task_id=task_id,
                     seq=seq,
-                    stage=stage,
+                    stage=_sanitize_text(stage),
                     status=status,
-                    message=message,
+                    message=_sanitize_text(message),
                     elapsed_sec=round(max(0.0, elapsed_sec), 2),
                     created_at=dt_from_ts(ts) or datetime.now(timezone.utc),
                 )
@@ -823,7 +833,7 @@ class TaskRepository:
                 round(max(0.0, finished_at - started_at), 2) if started_at is not None else 0.0
             )
             task.error_code = error_code
-            task.error_message = error_message
+            task.error_message = _sanitize_text(error_message)
             task.error_details = (
                 sanitize_structured_payload(error_details) if error_details is not None else None
             )
@@ -833,7 +843,7 @@ class TaskRepository:
                     seq=seq,
                     stage="执行结束",
                     status="warn" if stopped else "err",
-                    message=error_message,
+                    message=task.error_message,
                     elapsed_sec=round(max(0.0, finished_at - created_at), 2),
                     created_at=fin_dt,
                 )

@@ -470,28 +470,6 @@ function openSwaggerDocs(): void {
   text-overflow: ellipsis;
 }
 
-@media (max-width: 640px) {
-  .nav-rail {
-    width: 54px;
-    padding: 6px 3px;
-  }
-
-  .rail-item {
-    width: 48px;
-    padding: 4px 2px;
-  }
-
-  .rail-icon-pill {
-    width: 38px;
-    height: 26px;
-  }
-
-  .rail-label {
-    font-size: 9.5px;
-    max-width: 46px;
-  }
-}
-
 .shell-main {
   flex: 1;
   min-width: 0;

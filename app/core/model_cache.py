@@ -444,6 +444,7 @@ class ModelDiskSyncManager:
     def _transfer(self, mid, op, event, root):
         proc = None
         streams = 0
+        verified = False
 
         def publish_state(**kwargs):
             with self._lock:
@@ -564,14 +565,7 @@ class ModelDiskSyncManager:
             sync_dir(target)
             _remove(root, backup.name)
             _remove(root, stage.name)
-            publish_state(
-                status="succeeded",
-                phase="complete",
-                progress_pct=100,
-                eta_sec=0,
-                speed_mb_s=0,
-                message="本地 SSD 已验证",
-            )
+            verified = True
             with self._lock:
                 self._manifest_cache.pop(mid, None)
                 self._sources[mid] = {"disk_ready": True, "missing_files": []}
@@ -603,7 +597,10 @@ class ModelDiskSyncManager:
                         pipe.close()
             with self._condition:
                 state = self._sync_states[mid]
-                if state["status"] == "running":
+                if verified:
+                    state.update(status="succeeded", phase="complete", progress_pct=100,
+                                 eta_sec=0, speed_mb_s=0, message="本地 SSD 已验证")
+                else:
                     state.update(
                         status="cancelled" if event.is_set() else "failed",
                         phase="complete",

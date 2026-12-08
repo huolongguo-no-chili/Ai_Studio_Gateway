@@ -402,6 +402,12 @@ test("All 6 workspaces strictly follow top ResultViewport + bottom ComposerDock,
 
   const page = await openVueApp(t, state, "/models/minimax_h3");
 
+  // 模拟本标签页先前提交的任务。重新载入后恢复它的进度和停止按钮。
+  await page.evaluate(() => {
+    sessionStorage.setItem("workspace-task:http://gateway.test:flux3_klein", "my-flux-request");
+    sessionStorage.setItem("workspace-task:http://gateway.test:flux3_klein:id", "live_flux_38");
+  });
+
   for (const id of MODEL_IDS) {
     await page.goto(`http://gateway.test/models/${id}`);
     await page.locator('[data-testid="workspace-topbar"]').waitFor();
@@ -523,22 +529,32 @@ test("Reviewer #9: Double-clicking disk sync button submits strictly once with i
   const h3DiskBtn = page.locator('.model-card[data-model-id="minimax_h3"] .slot-disk');
   await h3DiskBtn.waitFor({ state: "visible" });
 
+  let releasePoll, pollStarted;
+  const held = new Promise((resolve) => { releasePoll = resolve; });
+  const polling = new Promise((resolve) => { pollStarted = resolve; });
+  await page.route("**/api/v1/system/health", async (route) => {
+    const snapshot = structuredClone(state.health);
+    pollStarted();
+    await held;
+    await route.fulfill({ json: snapshot });
+  });
   let diskSyncPostCount = 0;
   await page.route("**/api/v1/system/disk/sync", async (route) => {
-    diskSyncPostCount += 1;
-    await new Promise((r) => setTimeout(r, 180));
-    await route.fulfill({ status: 202, json: { accepted: true, status: "running" } });
+    diskSyncPostCount++;
+    const sync = { status: "running", op_id: "new-transfer", progress_pct: 41, seq: 1 };
+    state.health.disk_ops.minimax_h3 = sync;
+    await route.fulfill({ status: 202, json: { accepted: true, model: "minimax_h3", sync } });
   });
+  await polling;
+  await h3DiskBtn.evaluate((btn) => { btn.click(); btn.click(); });
+  await page.getByText(/已启动本地 SSD 拉取/).waitFor();
+  assert.equal(await h3DiskBtn.isDisabled(), true);
+  await h3DiskBtn.evaluate((btn) => btn.click());
+  releasePoll();
+  await h3DiskBtn.filter({ hasText: "41%" }).waitFor();
+  assert.equal(await h3DiskBtn.isDisabled(), true);
+  assert.equal(diskSyncPostCount, 1);
 
-  // 在同一个微任务/事件帧内连续触发两次原生 click()，模拟极速连点
-  await h3DiskBtn.evaluate((btn) => {
-    btn.click();
-    btn.click();
-  });
-
-  assert.equal(await h3DiskBtn.isDisabled(), true, "首次点击瞬间按钮必须同步进入 disabled 防重锁定");
-  await new Promise((r) => setTimeout(r, 240));
-  assert.equal(diskSyncPostCount, 1, "极速双击拉取磁盘只能向后端发送严格 1 次请求");
 });
 
 test("Reviewer #10: At 390px mobile width, settings button on ALL 6 workspaces stays strictly inside viewport", async (t) => {
@@ -555,6 +571,9 @@ test("Reviewer #10: At 390px mobile width, settings button on ALL 6 workspaces s
       const topbar = document.querySelector('[data-testid="workspace-topbar"]').getBoundingClientRect();
       const capsules = document.querySelector(".ws-top-capsules").getBoundingClientRect();
       return {
+        railWidth: document.querySelector(".nav-rail").getBoundingClientRect().width,
+        headerHeight: topbar.height,
+        capsuleWidth: document.querySelector(".ws-topbar .slot-disk").getBoundingClientRect().width,
         btnLeft: Math.round(btn.left),
         btnRight: Math.round(btn.right),
         btnWidth: Math.round(btn.width),
@@ -565,11 +584,22 @@ test("Reviewer #10: At 390px mobile width, settings button on ALL 6 workspaces s
       };
     });
 
+    assert.equal(audit.railWidth, 92);
+    assert.equal(audit.headerHeight, 60);
+    assert.ok(audit.capsuleWidth >= 88);
     assert.ok(audit.btnWidth > 20, `${id} 参数面板按钮不可见`);
     assert.ok(audit.btnLeft >= 0 && audit.btnRight <= 390, `${id} 参数面板按钮越出 390px 屏幕: right=${audit.btnRight}`);
     assert.ok(audit.capsulesRight <= 390, `${id} 资源胶囊越出 390px 屏幕: right=${audit.capsulesRight}`);
     assert.equal(audit.scrollHeight, 844, `${id} 在 390x844 下出现外层纵向溢出`);
     assert.ok(audit.scrollWidth <= 390, `${id} 在 390x844 下出现外层横向溢出: ${audit.scrollWidth}`);
+
+    for (const slot of await page.locator(".ws-topbar .res-capsule").all()) {
+      await slot.scrollIntoViewIfNeeded();
+      assert.ok(await slot.evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+      }), id + " 窄屏资源按钮必须能滚入并命中");
+    }
 
     await toggleBtn.click();
     const settingsCol = page.locator('[data-testid="workspace-settings-col"]');
@@ -583,14 +613,25 @@ test("Reviewer #11: Clicking Stop on a sync=true pending task cancels backend ta
   state.models.hy_mt3.in_ram = true;
   state.models.hy_mt3.in_vram = true;
 
+  state.activeTasks = [{ task_id: "other-tab", model: "hy_mt3", status: "running" }];
   const page = await openVueApp(t, state, "/models/hy_mt3");
+  await page.locator('[data-testid="primary-run-btn"]').filter({ hasText: "开始翻译" }).waitFor();
   await page.locator('[data-testid="secondary-params-toggle"]').click();
   await page.locator('[data-testid="secondary-params-body"]').getByText("同步阻塞等待响应").click();
 
   let cancelCalledForId = null;
+  let submittedKey;
+  let lookups = 0;
+  await page.route("**/api/v1/tasks/by-key", async (route) => {
+    assert.equal(route.request().headers()["idempotency-key"], submittedKey);
+    // 用户在入队前点了停止。第一次查询尚未找到，下一次才返回本页任务。
+    await route.fulfill({ contentType: "application/json", json: ++lookups > 1 ? state.activeTasks[1] : null });
+  });
   await page.route("**/api/v1/hy-mt3/translations", async (route) => {
     // 模拟后端已登记运行中同步任务并正在执行推理
+    submittedKey = route.request().headers()["idempotency-key"];
     state.activeTasks = [
+      { task_id: "other-tab", model: "hy_mt3", status: "running" },
       {
         task_id: "sync_mt3_running_77",
         model: "hy_mt3",
@@ -712,6 +753,25 @@ test("Reviewer #12: Rapidly switching task detail modals never overwrites newer 
   assert.doesNotMatch(modalText, /task_slow_first_AAAA/);
 });
 
+test("Slow task details finish polling and render scalar JSON with its original quotes", async (t) => {
+  const state = buildDefaultState();
+  const page = await openVueApp(t, state, "/tasks");
+  let requests = 0;
+  await page.route("**/api/v1/tasks/task_page1_ephemeral_01", async (route) => {
+    const first = ++requests === 1;
+    if (!first) await new Promise((resolve) => setTimeout(resolve, 2350));
+    const task = { task_id: "task_page1_ephemeral_01", model: "hy_mt3", mode: "sync",
+      status: first ? "running" : "succeeded", seq: requests, created_at: 1,
+      request_details: { format_type: "json" }, params_summary: {}, timeline: [], vram_snapshot: {},
+      result: first ? null : { translated_text: '"归档完成"' } };
+    await route.fulfill({ json: task });
+  });
+  await page.locator('[data-testid="open-task-detail-btn"]').first().click();
+  const preview = page.locator('.modal-body .md-code-block pre').filter({ hasText: /^"归档完成"$/ });
+  await preview.waitFor({ timeout: 8000 });
+  assert.equal(requests, 2);
+});
+
 test("Reviewer #1, #13, #14: JSON translation uses .md-code-block, FLUX output_quality min is 1, and H3 exposes sync switch", async (t) => {
   const state = buildDefaultState();
   state.models.hy_mt3.local_disk_ready = true;
@@ -751,6 +811,16 @@ test("Reviewer #1, #13, #14: JSON translation uses .md-code-block, FLUX output_q
   await stageJsonBlock.waitFor({ state: "visible" });
   assert.match(await stageJsonBlock.innerText(), /"世界"/);
 
+  for (const scalar of ['"译文"', 'false', 'null']) {
+    const id = 'scalar-' + scalar.length;
+    await page.route("**/api/v1/hy-mt3/translations", (route) => route.fulfill({ json: {
+      task_id: id, model: "hy_mt3", status: "succeeded", request_details: { format_type: "json" },
+      result: { translated_text: scalar },
+    } }));
+    await page.locator('[data-testid="primary-run-btn"]').click();
+    await stageJsonBlock.locator('pre').getByText(scalar, { exact: true }).waitFor();
+  }
+
   // 2) FLUX.3 画质压缩质量下限必须为 1（与 Schema / API 文档 1~100 完全对齐）
   await page.goto("http://gateway.test/models/flux3_klein");
   await page.locator('[data-testid="secondary-params-toggle"]').click();
@@ -764,6 +834,10 @@ test("Reviewer #1, #13, #14: JSON translation uses .md-code-block, FLUX output_q
     { type: "number", min: "1", max: "100" },
     { type: "range", min: "1", max: "100" },
   ]);
+
+  await page.getByRole("button", { name: "API 文档", exact: true }).click();
+  const qualityDoc = page.locator(".doc-table tr").filter({ has: page.getByText("output_quality", { exact: true }) });
+  assert.match(await qualityDoc.innerText(), /1\.\.100/);
 
   // 3) MiniMax-H3 次要参数支持 sync 同步等待开关
   await page.goto("http://gateway.test/models/minimax_h3");

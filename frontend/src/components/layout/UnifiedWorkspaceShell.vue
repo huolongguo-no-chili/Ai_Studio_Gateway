@@ -34,20 +34,19 @@ watch(
 
 <template>
   <div class="workspace-shell">
-    <!-- 工作台固定头栏 (桌面端固定 60px，窄屏/390px 自动优雅双层排列确保参数按钮 100% 在屏内) -->
+    <!-- 顶栏始终单行；窄屏资源区支持独立横向滚动。 -->
     <header class="ws-topbar" data-testid="workspace-topbar">
-      <div class="ws-brand">
-        <img :src="spec.logo" :alt="spec.shortName" class="ws-logo" />
-        <div class="ws-titles">
-          <div class="ws-name-row">
-            <h1 class="ws-name">{{ spec.shortName }}</h1>
-            <span class="ws-tag">{{ spec.tag }}</span>
-          </div>
-          <div class="ws-repo" :title="spec.summary">{{ spec.summary }}</div>
-        </div>
-      </div>
-
       <div class="ws-top-capsules">
+        <div class="ws-brand">
+          <img :src="spec.logo" :alt="spec.shortName" class="ws-logo" />
+          <div class="ws-titles">
+            <div class="ws-name-row">
+              <h1 class="ws-name">{{ spec.shortName }}</h1>
+              <span class="ws-tag">{{ spec.tag }}</span>
+            </div>
+            <div class="ws-repo" :title="spec.summary">{{ spec.summary }}</div>
+          </div>
+        </div>
         <ResourceCapsuleGroup :model-id="modelId" compact />
       </div>
 
@@ -220,7 +219,9 @@ watch(
 .ws-top-capsules {
   display: flex;
   align-items: center;
-  flex-shrink: 0;
+  flex: 1;
+  min-width: 0;
+  gap: 12px;
 }
 
 .ws-top-actions {
@@ -339,7 +340,7 @@ watch(
     top: 0;
     right: 0;
     bottom: 0;
-    width: min(340px, 90vw);
+    width: min(340px, 100%);
     z-index: 40;
     box-shadow: -12px 0 32px rgba(15, 23, 42, 0.14);
     transform: translateX(100%);
@@ -359,59 +360,22 @@ watch(
   }
 }
 
-/* 超窄屏 / 390px 手机视口自适应：顶栏规整为两行 Grid，确保「参数面板」按钮 100% 处于屏内右侧不溢出 */
 @media (max-width: 900px) {
-  .ws-topbar {
-    height: auto;
-    padding: 8px 10px;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-rows: auto auto;
-    gap: 6px 8px;
-  }
+  .ws-topbar { gap: 6px; padding: 0 6px; }
+  .ws-repo, .ws-tag { display: none; }
+  .ws-name { font-size: 13.5px; }
+  .ws-top-actions { gap: 4px; }
+  .seg-btn, .drawer-toggle-btn { padding: 0 8px; }
+}
 
-  .ws-brand {
-    grid-column: 1;
-    grid-row: 1;
-  }
-
-  .ws-repo,
-  .ws-tag {
-    display: none;
-  }
-
-  .ws-name {
-    font-size: 13.5px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .ws-top-actions {
-    grid-column: 2;
-    grid-row: 1;
-    gap: 6px;
-  }
-
-  .seg-btn {
-    height: 26px;
-    padding: 0 8px;
-    font-size: 11px;
-  }
-
-  .drawer-toggle-btn {
-    height: 28px;
-    padding: 0 9px;
-    font-size: 11.5px;
-  }
-
+@media (max-width: 700px) {
+  .ws-brand { flex: none; }
   .ws-top-capsules {
-    grid-column: 1 / -1;
-    grid-row: 2;
-    width: 100%;
+    gap: 8px;
+    overflow-x: auto;
+    scrollbar-width: thin;
   }
-
-  .ws-top-capsules :deep(.capsule-group.compact) {
-    width: 100%;
-  }
+  .ws-top-capsules :deep(.capsule-group.compact) { width: 276px; }
+  .view-seg .seg-btn.active { display: none; }
 }
 </style>

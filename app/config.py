@@ -92,7 +92,6 @@ class Settings:
         self.asr_daemon_script: Path = Path(__file__).resolve().parent / "workers" / "asr_daemon.py"
         self.api_key: str = os.environ.get("API_KEY", "").strip()
         self.max_upload_mb: int = int(os.environ.get("MAX_UPLOAD_MB", "512"))
-        self.max_tasks_history: int = int(os.environ.get("MAX_TASKS_HISTORY", "200"))
         self.request_download_timeout: int = int(os.environ.get("DOWNLOAD_TIMEOUT_SEC", "120"))
         self.minimax_timeout_sec: int = int(os.environ.get("MINIMAX_TIMEOUT_SEC", "1800"))
 

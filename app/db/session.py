@@ -8,7 +8,7 @@ from typing import Any, Dict, Union
 
 from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import QueuePool
 
 from app.config import normalize_db_url
 from app.db.models import Base
@@ -25,7 +25,9 @@ def build_engine_and_session(target: Union[str, Path]) -> tuple[Engine, sessionm
         engine = create_engine(
             "sqlite+pysqlite:///:memory:",
             connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
+            poolclass=QueuePool,
+            pool_size=1,
+            max_overflow=0,
             future=True,
         )
 

@@ -5,6 +5,7 @@ import {
   MODEL_SPECS,
   buildInferenceSubmission,
   generateCodeSnippet,
+  requestParameterRows,
 } from '@/specs/models'
 import { useConnectionStore } from '@/stores/connection'
 import { useWorkspaceStore } from '@/stores/workspace'
@@ -19,6 +20,8 @@ const ws = useWorkspaceStore()
 const codeLang = ref<'curl' | 'python' | 'typescript'>('curl')
 
 const spec = computed(() => MODEL_SPECS[props.modelId])
+
+const requestRows = computed(() => requestParameterRows(spec.value))
 
 const liveSubmission = computed(() => {
   try {
@@ -110,7 +113,7 @@ const snippetText = computed(() =>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="row in spec.reqParams" :key="row[0]">
+              <tr v-for="row in requestRows" :key="row[0]">
                 <td><code>{{ row[0] }}</code></td>
                 <td>
                   <span class="tier-tag" :class="{ primary: row[1] === '主要' }">{{ row[1] }}</span>

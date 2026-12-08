@@ -73,6 +73,9 @@ defineProps<{
           v-else
           :id="`fld_${modelId}_${ctrl.key}`"
           v-model="form[ctrl.key] as string"
+          :min="ctrl.min"
+          :max="ctrl.max"
+          :step="ctrl.step"
           :type="ctrl.numeric ? 'number' : 'text'"
           class="m3-input"
           :placeholder="ctrl.placeholder || ''"

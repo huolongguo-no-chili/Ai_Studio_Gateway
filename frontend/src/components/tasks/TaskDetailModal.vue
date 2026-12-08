@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { translationJsonText } from '@/components/stage/translation'
 import { fetchTaskDetail } from '@/api/tasks'
 import MarkdownJsonBlock from '@/components/common/MarkdownJsonBlock.vue'
 import EphemeralMediaNotice from '@/components/stage/EphemeralMediaNotice.vue'
@@ -18,35 +19,24 @@ let detailAbort: AbortController | null = null
 const isOpen = computed(() => Boolean(ws.detailTaskId))
 const modelSpec = computed(() => (task.value ? MODEL_SPECS[task.value.model] : null))
 
-const previewJsonTranslation = computed<unknown | null>(() => {
-  const t = task.value
-  if (!t || !t.result) return null
-  const raw = String(t.result.translated_text || '')
-  const trimmed = raw.trim()
-  if (!trimmed) return null
-  const isJsonFmt = t.request_details?.format_type === 'json'
-  const looksJson =
-    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
-    (trimmed.startsWith('[') && trimmed.endsWith(']'))
-  if (!isJsonFmt && !looksJson) return null
-  try {
-    const parsed = JSON.parse(trimmed)
-    if (parsed && typeof parsed === 'object') return parsed
-  } catch {
-    if (isJsonFmt) return raw
-  }
-  return null
+const previewJsonTranslation = computed(() => {
+  const result = task.value?.result
+  if (!result) return null
+  const lines = Array.isArray(result.translations) && result.translations.length
+    ? result.translations.map(String)
+    : typeof result.translated_text === 'string' ? [result.translated_text] : []
+  return translationJsonText(lines, task.value?.request_details?.format_type)
 })
 
 function stopLivePoll(): void {
   if (pollTimer !== null) {
-    window.clearInterval(pollTimer)
+    window.clearTimeout(pollTimer)
     pollTimer = null
   }
 }
 
 async function loadDetail(taskId: string, resetScroll: boolean, seq = activeReqSeq): Promise<void> {
-  detailAbort?.abort()
+  if (detailAbort) return
   const controller = new AbortController()
   detailAbort = controller
   if (resetScroll) loading.value = true
@@ -59,22 +49,15 @@ async function loadDetail(taskId: string, resetScroll: boolean, seq = activeReqS
       await nextTick()
       if (scrollBody.value) scrollBody.value.scrollTop = 0
     }
-    if (data.status === 'queued' || data.status === 'running') {
-      if (pollTimer === null) {
-        pollTimer = window.setInterval(() => {
-          if (ws.detailTaskId === taskId && seq === activeReqSeq) {
-            void loadDetail(taskId, false, seq)
-          }
-        }, 2000)
-      }
-    } else {
-      stopLivePoll()
-    }
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') return
+  } catch {
+    // 网络暂时不可用时保留最后一份详情并继续刷新。
   } finally {
-    if (seq === activeReqSeq) {
+    if (seq === activeReqSeq && ws.detailTaskId === taskId && !controller.signal.aborted) {
+      detailAbort = null
       loading.value = false
+      if (!task.value || task.value.status === 'queued' || task.value.status === 'running') {
+        pollTimer = window.setTimeout(() => loadDetail(taskId, false, seq), 2000)
+      }
     }
   }
 }
