@@ -951,6 +951,55 @@ class ReviewerRegressionTests(unittest.TestCase):
             self.assertNotIn(media[64:128], archived)
         self.assertEqual(row["result"]["text"], transcript)
 
+        # 验证超长路径合法直链、多行英文术语表与多行英文标识符列表绝不被误伤
+        long_url = (
+            "https://cdn.example.com/storage/v1/object/public/ai-studio-media-archive/"
+            + "segment_" * 18
+            + "sample_clip.wav"
+        )
+        glossary_lines = "\n".join(
+            [
+                "VRAM=Video_Memory",
+                "SSD=Solid_State_Drive",
+                "ASR=Automatic_Speech_Recognition",
+                "LLM=Large_Language_Model",
+                "RLS=Row_Level_Security",
+                "API=Application_Programming_Interface",
+            ]
+        )
+        identifier_lines = "\n".join(
+            [
+                "authentication_service",
+                "database_connection_pool",
+                "inference_task_scheduler",
+                "model_resource_capsule",
+                "translation_stage_view",
+                "ephemeral_media_notice",
+            ]
+        )
+        html_with_long_link = f'<p><a href="{long_url}">Download</a></p>'
+        with patch.object(vram_manager, "require_ready", return_value=["hy_mt3"]):
+            manager.record_sync(
+                "hy_mt3",
+                lambda _: {
+                    "translated_text": glossary_lines,
+                    "identifiers": identifier_lines,
+                    "html_link": html_with_long_link,
+                },
+                request_details={
+                    "reference_url": long_url,
+                    "glossary_raw": glossary_lines,
+                    "identifiers": identifier_lines,
+                },
+            )
+        latest = manager.list_tasks(limit=1)[0]
+        self.assertEqual(latest["request_details"]["reference_url"], long_url)
+        self.assertEqual(latest["request_details"]["glossary_raw"], glossary_lines)
+        self.assertEqual(latest["request_details"]["identifiers"], identifier_lines)
+        self.assertEqual(latest["result"]["translated_text"], glossary_lines)
+        self.assertEqual(latest["result"]["identifiers"], identifier_lines)
+        self.assertEqual(latest["result"]["html_link"], html_with_long_link)
+
     def test_normalized_sqlite_import_keeps_task_node_media_and_events_once(self):
         from app.db.models import GatewayNode
 
