@@ -236,21 +236,23 @@ async def list_tasks(
     status: Optional[str] = Query(default=None, description="按任务状态过滤"),
     mode: Optional[str] = Query(default=None, description="按执行模式过滤 (sync / async)"),
     active: bool = False,
-    page: Optional[int] = Query(default=None, ge=1, description="页码（从 1 开始，传入则启用标准分页）"),
-    page_size: int = Query(default=20, ge=1, le=100, description="每页条数（1..100）"),
+    page: Optional[int] = Query(default=None, ge=1, description="页码（默认第 1 页）"),
+    page_size: int = Query(default=20, ge=1, le=100, description="每页条数（默认 20，最大 100）"),
     cursor: Optional[str] = None,
-    limit: Optional[int] = Query(default=None, ge=1, le=200, description="最大返回条数（游标模式兼容）"),
+    limit: Optional[int] = Query(default=None, ge=1, le=200, description="最大返回条数（显式游标模式兼容）"),
 ) -> Dict[str, Any]:
-    """查询全量持久化推理任务列表（支持服务端过滤、标准页码分页与游标查询）。"""
+    """查询全量持久化推理任务列表（默认返回第 1 页 20 条；active=true 且未分页时返回全部活跃任务）。"""
     base_url = build_base_url(request)
-    if page is not None:
+    # 方案 4.1 契约：未指定 active / cursor / limit 时，默认启用标准分页 page=1, page_size=20
+    if page is not None or (not active and cursor is None and limit is None):
+        effective_page = page if page is not None else 1
         items, total = await run_in_threadpool(
             lambda: task_manager.query_tasks(
                 model=model,
                 status=status,
                 mode=mode,
                 active=active,
-                page=page,
+                page=effective_page,
                 page_size=page_size,
                 base_url=base_url,
             )
@@ -260,7 +262,7 @@ async def list_tasks(
             "tasks": items,
             "count": len(items),
             "total": total,
-            "page": page,
+            "page": effective_page,
             "page_size": page_size,
             "next_cursor": None,
         }
@@ -272,8 +274,8 @@ async def list_tasks(
             position = (float(ts), tid)
         except ValueError as exc:
             raise GatewayError("invalid_cursor", "无效游标", status_code=400) from exc
-    if limit is None and (not active or cursor):
-        limit = 50
+    if limit is None and cursor is not None:
+        limit = 20
     items, total = await run_in_threadpool(
         lambda: task_manager.query_tasks(
             model=model,
@@ -310,7 +312,8 @@ async def get_task(task_id: str, request: Request) -> Dict[str, Any]:
     task = task_manager.get(task_id, base_url=base_url)
     if (expiry := getattr(request.state, "scope_expires", None)) is not None:
         task["poll_url"] = scoped_url(base_url, "tasks", task_id, expiry)
-        task["result"] = refresh_result_urls(task.get("result"), base_url, expiry)
+        if not task.get("has_ephemeral_media") or task.get("media_available"):
+            task["result"] = refresh_result_urls(task.get("result"), base_url, expiry)
     if task["status"] == "running":
         task["progress"] = vram_manager.get_task_progress(task_id)
     return task
@@ -345,8 +348,13 @@ async def download_file(filename: str) -> FileResponse:
         raise GatewayError("invalid_filename", "非法文件名", status_code=400)
     settings.ensure_runtime_dirs()
     file_path = settings.output_dir / safe_name
-    if task_manager.is_publishing(safe_name) or file_path.is_symlink() or not file_path.is_file():
-        raise GatewayError("file_not_found", f"文件不存在: {safe_name}", status_code=404)
+    if (
+        task_manager.is_publishing(safe_name)
+        or not task_manager.is_file_servable_in_current_session(safe_name)
+        or file_path.is_symlink()
+        or not file_path.is_file()
+    ):
+        raise GatewayError("file_not_found", f"文件不存在或原算力会话已释放: {safe_name}", status_code=404)
     media_type, _ = mimetypes.guess_type(str(file_path))
     return FileResponse(
         path=str(file_path),

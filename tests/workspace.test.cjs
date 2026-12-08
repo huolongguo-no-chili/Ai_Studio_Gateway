@@ -516,3 +516,257 @@ test("Tasks center pagination, detail modal, ephemeral media notice, and XSS-saf
   await page.keyboard.press("Escape");
   await modal.waitFor({ state: "hidden" });
 });
+
+test("Reviewer #9: Double-clicking disk sync button submits strictly once with immediate optimistic lock", async (t) => {
+  const state = buildDefaultState();
+  const page = await openVueApp(t, state, "/");
+  const h3DiskBtn = page.locator('.model-card[data-model-id="minimax_h3"] .slot-disk');
+  await h3DiskBtn.waitFor({ state: "visible" });
+
+  let diskSyncPostCount = 0;
+  await page.route("**/api/v1/system/disk/sync", async (route) => {
+    diskSyncPostCount += 1;
+    await new Promise((r) => setTimeout(r, 180));
+    await route.fulfill({ status: 202, json: { accepted: true, status: "running" } });
+  });
+
+  // 在同一个微任务/事件帧内连续触发两次原生 click()，模拟极速连点
+  await h3DiskBtn.evaluate((btn) => {
+    btn.click();
+    btn.click();
+  });
+
+  assert.equal(await h3DiskBtn.isDisabled(), true, "首次点击瞬间按钮必须同步进入 disabled 防重锁定");
+  await new Promise((r) => setTimeout(r, 240));
+  assert.equal(diskSyncPostCount, 1, "极速双击拉取磁盘只能向后端发送严格 1 次请求");
+});
+
+test("Reviewer #10: At 390px mobile width, settings button on ALL 6 workspaces stays strictly inside viewport", async (t) => {
+  const state = buildDefaultState();
+  const page = await openVueApp(t, state, "/models/minimax_h3", { width: 390, height: 844 });
+
+  for (const id of MODEL_IDS) {
+    await page.goto(`http://gateway.test/models/${id}`);
+    const toggleBtn = page.locator('[data-testid="workspace-drawer-toggle"]');
+    await toggleBtn.waitFor({ state: "visible" });
+
+    const audit = await page.evaluate(() => {
+      const btn = document.querySelector('[data-testid="workspace-drawer-toggle"]').getBoundingClientRect();
+      const topbar = document.querySelector('[data-testid="workspace-topbar"]').getBoundingClientRect();
+      const capsules = document.querySelector(".ws-top-capsules").getBoundingClientRect();
+      return {
+        btnLeft: Math.round(btn.left),
+        btnRight: Math.round(btn.right),
+        btnWidth: Math.round(btn.width),
+        topbarRight: Math.round(topbar.right),
+        capsulesRight: Math.round(capsules.right),
+        scrollHeight: document.scrollingElement.scrollHeight,
+        scrollWidth: document.scrollingElement.scrollWidth,
+      };
+    });
+
+    assert.ok(audit.btnWidth > 20, `${id} 参数面板按钮不可见`);
+    assert.ok(audit.btnLeft >= 0 && audit.btnRight <= 390, `${id} 参数面板按钮越出 390px 屏幕: right=${audit.btnRight}`);
+    assert.ok(audit.capsulesRight <= 390, `${id} 资源胶囊越出 390px 屏幕: right=${audit.capsulesRight}`);
+    assert.equal(audit.scrollHeight, 844, `${id} 在 390x844 下出现外层纵向溢出`);
+    assert.ok(audit.scrollWidth <= 390, `${id} 在 390x844 下出现外层横向溢出: ${audit.scrollWidth}`);
+
+    await toggleBtn.click();
+    const settingsCol = page.locator('[data-testid="workspace-settings-col"]');
+    assert.match(await settingsCol.getAttribute("class"), /drawer-open/);
+  }
+});
+
+test("Reviewer #11: Clicking Stop on a sync=true pending task cancels backend task and aborts fetch", async (t) => {
+  const state = buildDefaultState();
+  state.models.hy_mt3.local_disk_ready = true;
+  state.models.hy_mt3.in_ram = true;
+  state.models.hy_mt3.in_vram = true;
+
+  const page = await openVueApp(t, state, "/models/hy_mt3");
+  await page.locator('[data-testid="secondary-params-toggle"]').click();
+  await page.locator('[data-testid="secondary-params-body"]').getByText("同步阻塞等待响应").click();
+
+  let cancelCalledForId = null;
+  await page.route("**/api/v1/hy-mt3/translations", async (route) => {
+    // 模拟后端已登记运行中同步任务并正在执行推理
+    state.activeTasks = [
+      {
+        task_id: "sync_mt3_running_77",
+        model: "hy_mt3",
+        mode: "sync",
+        status: "running",
+        seq: 2,
+        created_at: Date.now() / 1000,
+        elapsed_sec: 1.2,
+        progress: { stage: "同步生成中", progress_pct: 50 },
+        params_summary: {},
+        request_details: {},
+        timeline: [],
+        vram_snapshot: {},
+        has_ephemeral_media: false,
+      },
+    ];
+    // 模拟长耗时同步请求
+    await new Promise((r) => setTimeout(r, 2500));
+    await route.fulfill({ status: 499, json: { error: { code: "task_cancelled", message: "已停止" } } }).catch(() => {});
+  });
+
+  await page.route("**/api/v1/tasks/*/cancel", async (route) => {
+    const parts = new URL(route.request().url()).pathname.split("/");
+    cancelCalledForId = parts[parts.length - 2];
+    state.activeTasks = [];
+    await route.fulfill({ status: 200, json: { task_id: cancelCalledForId, status: "cancelled" } });
+  });
+
+  await page.locator('[data-testid="composer-dock"] textarea').fill("Hello world sync cancellation test");
+  const runBtn = page.locator('[data-testid="primary-run-btn"]');
+  await runBtn.click();
+
+  await runBtn.filter({ hasText: /停止任务/ }).waitFor();
+  await runBtn.click();
+
+  await runBtn.filter({ hasText: /开始翻译/ }).waitFor({ timeout: 3000 });
+  assert.equal(cancelCalledForId, "sync_mt3_running_77", "停止同步任务必须调用后端 /api/v1/tasks/{id}/cancel");
+});
+
+test("Reviewer #12: Rapidly switching task detail modals never overwrites newer task with slower previous response", async (t) => {
+  const state = buildDefaultState();
+  const page = await openVueApp(t, state, "/tasks");
+
+  const twoItems = [
+    {
+      task_id: "task_slow_first_AAAA",
+      node_boot_id: "boot_test_node",
+      model: "hy_mt3",
+      mode: "async",
+      endpoint: "POST /api/v1/hy-mt3/translations",
+      status: "succeeded",
+      seq: 2,
+      created_at: 1733620100,
+      elapsed_sec: 1.2,
+      params_summary: { text: "SLOW_TASK" },
+      request_details: {},
+      timeline: [],
+      vram_snapshot: {},
+      has_ephemeral_media: false,
+      media_available: false,
+      media_files: [],
+      result: { translated_text: "慢响应任务A" },
+    },
+    {
+      task_id: "task_fast_second_BBBB",
+      node_boot_id: "boot_test_node",
+      model: "flux3_klein",
+      mode: "async",
+      endpoint: "POST /api/v1/flux3-klein/generations",
+      status: "succeeded",
+      seq: 2,
+      created_at: 1733620200,
+      elapsed_sec: 2.5,
+      params_summary: { prompt: "FAST_TASK" },
+      request_details: {},
+      timeline: [],
+      vram_snapshot: {},
+      has_ephemeral_media: false,
+      media_available: false,
+      media_files: [],
+      result: { seed: 8888 },
+    },
+  ];
+
+  await page.route("**/api/v1/tasks?*", async (route) => {
+    const u = new URL(route.request().url());
+    if (u.searchParams.get("active") === "true") {
+      return route.fulfill({ json: { items: [], tasks: [], count: 0, total: 0, page: 1, page_size: 20, next_cursor: null } });
+    }
+    return route.fulfill({
+      json: { items: twoItems, tasks: twoItems, count: 2, total: 2, page: 1, page_size: 20, next_cursor: null },
+    });
+  });
+
+  await page.route("**/api/v1/tasks/task_slow_first_AAAA", async (route) => {
+    await new Promise((r) => setTimeout(r, 350));
+    await route.fulfill({ json: twoItems[0] }).catch(() => {});
+  });
+  await page.route("**/api/v1/tasks/task_fast_second_BBBB", async (route) => {
+    await new Promise((r) => setTimeout(r, 25));
+    await route.fulfill({ json: twoItems[1] });
+  });
+
+  await page.getByRole("button", { name: "刷新列表" }).click();
+  const detailBtns = page.locator('[data-testid="open-task-detail-btn"]');
+  await assert.doesNotReject(() => detailBtns.nth(1).waitFor({ state: "visible" }));
+
+  // 先点开慢响应的 A，不等它返回，立刻关闭并点开快响应的 B
+  await detailBtns.nth(0).click();
+  await page.keyboard.press("Escape");
+  await detailBtns.nth(1).click();
+
+  const modal = page.locator('[data-testid="task-detail-modal"]');
+  await modal.getByText("task_fast_second_BBBB").waitFor();
+  // 等待超过慢请求 A 的 350ms 延迟，确认弹窗绝不会被 A 覆盖回退
+  await new Promise((r) => setTimeout(r, 450));
+  const modalText = await modal.innerText();
+  assert.match(modalText, /task_fast_second_BBBB/);
+  assert.doesNotMatch(modalText, /task_slow_first_AAAA/);
+});
+
+test("Reviewer #1, #13, #14: JSON translation uses .md-code-block, FLUX output_quality min is 1, and H3 exposes sync switch", async (t) => {
+  const state = buildDefaultState();
+  state.models.hy_mt3.local_disk_ready = true;
+  state.models.hy_mt3.in_ram = true;
+  state.models.hy_mt3.in_vram = true;
+
+  const page = await openVueApp(t, state, "/models/hy_mt3");
+
+  // 1) Hy-MT3 选择 JSON 格式锁定并完成翻译 -> 舞台与详情均采用 .md-code-block 渲染
+  await page.route("**/api/v1/hy-mt3/translations", async (route) => {
+    const completed = {
+      task_id: "mt3_json_task_01",
+      model: "hy_mt3",
+      mode: "async",
+      status: "succeeded",
+      seq: 2,
+      created_at: Date.now() / 1000,
+      elapsed_sec: 0.6,
+      params_summary: { format_type: "json" },
+      request_details: { format_type: "json", text: '{"hello":"world"}' },
+      timeline: [],
+      vram_snapshot: {},
+      has_ephemeral_media: false,
+      media_available: false,
+      media_files: [],
+      result: { translated_text: '{"hello":"世界","count":2}' },
+    };
+    state.activeTasks = [completed];
+    await route.fulfill({ status: 202, json: { task_id: "mt3_json_task_01", status: "queued" } });
+  });
+
+  await page.getByRole("button", { name: "JSON", exact: true }).click();
+  await page.locator('[data-testid="composer-dock"] textarea').fill('{"hello":"world","count":2}');
+  await page.locator('[data-testid="primary-run-btn"]').click();
+
+  const stageJsonBlock = page.locator('[data-testid="result-viewport"] .md-code-block');
+  await stageJsonBlock.waitFor({ state: "visible" });
+  assert.match(await stageJsonBlock.innerText(), /"世界"/);
+
+  // 2) FLUX.3 画质压缩质量下限必须为 1（与 Schema / API 文档 1~100 完全对齐）
+  await page.goto("http://gateway.test/models/flux3_klein");
+  await page.locator('[data-testid="secondary-params-toggle"]').click();
+  const fluxQualityMin = await page.locator('[data-testid="secondary-params-body"]').evaluate((body) => {
+    const fields = Array.from(body.querySelectorAll(".param-field"));
+    const qField = fields.find((f) => f.textContent.includes("图像压缩质量"));
+    const inputs = Array.from(qField.querySelectorAll("input"));
+    return inputs.map((inp) => ({ type: inp.type, min: inp.min, max: inp.max }));
+  });
+  assert.deepEqual(fluxQualityMin, [
+    { type: "number", min: "1", max: "100" },
+    { type: "range", min: "1", max: "100" },
+  ]);
+
+  // 3) MiniMax-H3 次要参数支持 sync 同步等待开关
+  await page.goto("http://gateway.test/models/minimax_h3");
+  await page.locator('[data-testid="secondary-params-toggle"]').click();
+  await page.locator('[data-testid="secondary-params-body"]').getByText("同步阻塞等待响应").waitFor({ state: "visible" });
+});

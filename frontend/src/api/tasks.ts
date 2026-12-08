@@ -28,8 +28,8 @@ export async function fetchTasksPage(query: TasksQuery = {}): Promise<TasksPageR
   }
 }
 
-export function fetchTaskDetail(taskId: string): Promise<TaskRecord> {
-  return apiRequest<TaskRecord>(`/api/v1/tasks/${encodeURIComponent(taskId)}`)
+export function fetchTaskDetail(taskId: string, signal?: AbortSignal): Promise<TaskRecord> {
+  return apiRequest<TaskRecord>(`/api/v1/tasks/${encodeURIComponent(taskId)}`, { signal })
 }
 
 export function cancelInferenceTask(taskId: string): Promise<TaskRecord> {
@@ -51,9 +51,24 @@ export function submitModelInference(
   endpoint: string,
   payload: Record<string, unknown>,
   formData?: FormData | null,
+  options?: { signal?: AbortSignal; idempotencyKey?: string },
 ): Promise<TaskRecord | Record<string, unknown> | string> {
-  if (formData) {
-    return apiRequest(endpoint, { method: 'POST', formData })
+  const extraHeaders: Record<string, string> = {}
+  if (options?.idempotencyKey) {
+    extraHeaders['Idempotency-Key'] = options.idempotencyKey
   }
-  return apiRequest(endpoint, { method: 'POST', json: payload })
+  if (formData) {
+    return apiRequest(endpoint, {
+      method: 'POST',
+      formData,
+      signal: options?.signal,
+      headers: extraHeaders,
+    })
+  }
+  return apiRequest(endpoint, {
+    method: 'POST',
+    json: payload,
+    signal: options?.signal,
+    headers: extraHeaders,
+  })
 }

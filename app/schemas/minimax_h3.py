@@ -100,6 +100,7 @@ class MiniMaxH3Request(BaseModel):
     )
     enable_audio: bool = Field(default=True, description="是否解码并封装原生双声道音频")
     output_format: Literal["mp4", "webm"] = Field(default="mp4", description="输出视频封装格式")
+    sync: bool = Field(default=False, description="是否同步等待结果返回（默认 false 走 202 异步队列）")
 
     def resolved_width(self) -> int:
         if self.width is not None:

@@ -24,6 +24,7 @@ export const useResourcesStore = defineStore('resources', () => {
   const health = ref<SystemHealthResponse | null>(null)
   const modelsMap = ref<Record<string, ModelStatusItem>>({})
   const scanningDrive = ref<boolean>(false)
+  const startingDiskModel = ref<Record<string, boolean>>({})
   const clearingModel = ref<Record<string, boolean>>({})
   const submittingResourceModel = ref<string | null>(null)
   let pollTimer: number | null = null
@@ -42,6 +43,7 @@ export const useResourcesStore = defineStore('resources', () => {
   }
 
   function isDiskSyncRunning(modelId: ModelId): boolean {
+    if (startingDiskModel.value[modelId]) return true
     const sync = getDiskSync(modelId)
     return sync?.status === 'running'
   }
@@ -113,13 +115,19 @@ export const useResourcesStore = defineStore('resources', () => {
   }
 
   async function syncDisk(modelId: ModelId): Promise<void> {
+    if (isDiskSyncRunning(modelId) || clearingModel.value[modelId]) return
     const conn = useConnectionStore()
+    startingDiskModel.value = { ...startingDiskModel.value, [modelId]: true }
     try {
       await startDiskSync(modelId)
       conn.notify(`已启动本地 SSD 拉取 (${modelId})，拉取期间锁定直至完成`, 'info')
       await refreshAll(false)
     } catch (err) {
       conn.notify(err instanceof Error ? err.message : '启动磁盘拉取失败', 'err')
+    } finally {
+      const copy = { ...startingDiskModel.value }
+      delete copy[modelId]
+      startingDiskModel.value = copy
     }
   }
 
@@ -142,6 +150,7 @@ export const useResourcesStore = defineStore('resources', () => {
   }
 
   async function loadRam(modelId: ModelId): Promise<void> {
+    if (isAnyResourceOpRunning()) return
     const conn = useConnectionStore()
     submittingResourceModel.value = modelId
     try {
@@ -155,6 +164,7 @@ export const useResourcesStore = defineStore('resources', () => {
   }
 
   async function unloadRam(modelId?: ModelId | null): Promise<void> {
+    if (isAnyResourceOpRunning()) return
     const conn = useConnectionStore()
     submittingResourceModel.value = modelId || 'all'
     try {
@@ -168,6 +178,7 @@ export const useResourcesStore = defineStore('resources', () => {
   }
 
   async function loadVram(modelId: ModelId): Promise<void> {
+    if (isAnyResourceOpRunning()) return
     const conn = useConnectionStore()
     submittingResourceModel.value = modelId
     try {
@@ -181,6 +192,7 @@ export const useResourcesStore = defineStore('resources', () => {
   }
 
   async function unloadVram(modelId?: ModelId | null, keepInRam = true): Promise<void> {
+    if (isAnyResourceOpRunning()) return
     const conn = useConnectionStore()
     submittingResourceModel.value = modelId || 'all'
     try {

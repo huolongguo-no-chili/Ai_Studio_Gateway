@@ -289,6 +289,20 @@ function openSwaggerDocs(): void {
   }
 }
 
+@media (max-width: 520px) {
+  .global-topbar {
+    padding: 0 10px;
+  }
+
+  .conn-host {
+    display: none;
+  }
+
+  .brand-title {
+    font-size: 13.5px;
+  }
+}
+
 .pill-strong {
   font-weight: 700;
   color: var(--text-main);
@@ -454,6 +468,28 @@ function openSwaggerDocs(): void {
   max-width: 74px;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+@media (max-width: 640px) {
+  .nav-rail {
+    width: 54px;
+    padding: 6px 3px;
+  }
+
+  .rail-item {
+    width: 48px;
+    padding: 4px 2px;
+  }
+
+  .rail-icon-pill {
+    width: 38px;
+    height: 26px;
+  }
+
+  .rail-label {
+    font-size: 9.5px;
+    max-width: 46px;
+  }
 }
 
 .shell-main {

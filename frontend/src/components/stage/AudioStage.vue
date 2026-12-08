@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import MarkdownJsonBlock from '@/components/common/MarkdownJsonBlock.vue'
 import MediaPicker from '@/components/common/MediaPicker.vue'
 import EphemeralMediaNotice from '@/components/stage/EphemeralMediaNotice.vue'
 import { MODEL_SPECS } from '@/specs/models'
@@ -18,7 +19,7 @@ const conn = useConnectionStore()
 const resStore = useResourcesStore()
 const ws = useWorkspaceStore()
 
-const resultTab = ref<'text' | 'tokens' | 'srt' | 'vtt'>('text')
+const resultTab = ref<'text' | 'tokens' | 'srt' | 'vtt' | 'json'>('text')
 
 const spec = computed(() => MODEL_SPECS[props.modelId])
 const form = computed(() => ws.forms[props.modelId])
@@ -47,6 +48,23 @@ const stemsList = computed(() => {
     ? (stems as Array<{ stem: string; filename: string; url?: string | null; format: string }>)
     : []
 })
+
+watch(
+  () => [task.value?.task_id, task.value?.status] as const,
+  ([, status]) => {
+    if (status !== 'succeeded' || props.modelId === 'bs_roformer') return
+    const fmt = String(form.value.response_format || 'json')
+    if (fmt === 'srt' && srtText.value) {
+      resultTab.value = 'srt'
+    } else if (fmt === 'vtt' && vttText.value) {
+      resultTab.value = 'vtt'
+    } else if (fmt === 'json') {
+      resultTab.value = 'json'
+    } else {
+      resultTab.value = 'text'
+    }
+  },
+)
 
 function onPickedAudio(entries: LocalMediaEntry[]): void {
   if (entries[0]) {
@@ -136,6 +154,14 @@ function handleAction(): void {
             @click="resultTab = 'vtt'"
           >
             VTT 字幕
+          </button>
+          <button
+            type="button"
+            class="tab-pill"
+            :class="{ active: resultTab === 'json' }"
+            @click="resultTab = 'json'"
+          >
+            JSON 结构
           </button>
         </div>
         <div v-else class="stem-head-title">
@@ -231,7 +257,8 @@ function handleAction(): void {
             </div>
           </div>
           <pre v-else-if="resultTab === 'srt'" class="text-out">{{ srtText || '（未生成 SRT 字幕）' }}</pre>
-          <pre v-else class="text-out">{{ vttText || '（未生成 VTT 字幕）' }}</pre>
+          <pre v-else-if="resultTab === 'vtt'" class="text-out">{{ vttText || '（未生成 VTT 字幕）' }}</pre>
+          <MarkdownJsonBlock v-else :value="task.result" lang="json" />
         </template>
 
         <!-- 失败态 -->

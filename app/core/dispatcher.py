@@ -81,13 +81,15 @@ async def dispatch_inference(
     base_url = build_base_url(request)
     if plan.is_sync:
         result = await run_in_threadpool(
-            task_manager.record_sync,
-            model_id,
-            lambda tid: plan.runner(tid, base_url),
-            plan.summary,
-            endpoint,
-            plan.request_details,
-            base_url,
+            lambda: task_manager.record_sync(
+                model_id,
+                lambda tid: plan.runner(tid, base_url),
+                plan.summary,
+                endpoint,
+                plan.request_details,
+                base_url,
+                explicit_uploads=all_temp_files,
+            )
         )
         if plan.format_sync_response is not None:
             return plan.format_sync_response(result)
@@ -96,11 +98,13 @@ async def dispatch_inference(
     if response is not None:
         response.status_code = status.HTTP_202_ACCEPTED
     return await run_in_threadpool(
-        task_manager.submit,
-        model=model_id,
-        fn=lambda tid: plan.runner(tid, base_url),
-        params_summary=plan.summary,
-        base_url=base_url,
-        endpoint=endpoint,
-        request_details=plan.request_details,
+        lambda: task_manager.submit(
+            model=model_id,
+            fn=lambda tid: plan.runner(tid, base_url),
+            params_summary=plan.summary,
+            base_url=base_url,
+            endpoint=endpoint,
+            request_details=plan.request_details,
+            explicit_uploads=all_temp_files,
+        )
     )

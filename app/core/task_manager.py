@@ -23,6 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from app.config import settings
 from app.db.repository import (
     TaskRepository,
+    _strip_expired_media_urls,
     sanitize_structured_payload,
     serialize_task_row,
 )
@@ -132,6 +133,8 @@ class TaskManager:
         self._repo: Optional[TaskRepository] = None
         self._is_postgres: bool = False
         self._active: Dict[str, ActiveTaskRuntime] = {}
+        self._hb_stop = threading.Event()
+        self._hb_thread: Optional[threading.Thread] = None
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="gpu-worker")
 
     @property
@@ -152,8 +155,36 @@ class TaskManager:
                 self._repo.ensure_node_exists(self._boot_id)
             return self._repo
 
+    def _stop_heartbeat_thread(self) -> None:
+        self._hb_stop.set()
+        t = self._hb_thread
+        self._hb_thread = None
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=1.5)
+
+    def _start_heartbeat_thread(self) -> None:
+        self._stop_heartbeat_thread()
+        self._hb_stop = threading.Event()
+        stop_ev = self._hb_stop
+
+        def _loop() -> None:
+            while not stop_ev.wait(25.0):
+                with self._lock:
+                    repo = self._repo
+                    bid = self._boot_id
+                if repo is None or stop_ev.is_set():
+                    break
+                try:
+                    repo.touch_node_heartbeat(bid)
+                except Exception:
+                    pass
+
+        self._hb_thread = threading.Thread(target=_loop, name="gateway-node-hb", daemon=True)
+        self._hb_thread.start()
+
     def open_ledger(self, target: Union[str, Path], boot_id: Optional[str] = None) -> None:
         """打开数据库账本（传入 PostgreSQL URL 或本地 SQLite 文件路径），恢复中断任务并清理本地孤儿暂存。"""
+        self._stop_heartbeat_thread()
         with self._lock:
             if self._closed:
                 self._executor = ThreadPoolExecutor(
@@ -174,7 +205,20 @@ class TaskManager:
             self._is_postgres = is_pg
 
         self._repo.ensure_node_exists(self._boot_id)
-        self._repo.recover_interrupted_tasks()
+        # 自动检测并幂等迁入旧版 SQLite 单表 JSON 历史记录（支持原地文件升级或切换至 PostgreSQL）
+        legacy_candidates: List[Path] = []
+        if isinstance(target, Path) or (isinstance(target, str) and "://" not in str(target)):
+            legacy_candidates.append(Path(target).resolve())
+        default_legacy = (settings.tmp_dir / "tasks.sqlite3").resolve()
+        if default_legacy not in legacy_candidates:
+            legacy_candidates.append(default_legacy)
+        for cand in legacy_candidates:
+            try:
+                self._repo.migrate_legacy_sqlite(cand)
+            except Exception:
+                logger.warning("尝试迁移旧 SQLite 账本失败 %s", cand, exc_info=True)
+
+        self._repo.recover_interrupted_tasks(self._boot_id)
         self._sweep_local_staging()
 
     def register_current_node(
@@ -201,6 +245,7 @@ class TaskManager:
             app_version=app_version,
             git_commit=git_commit,
         )
+        self._start_heartbeat_thread()
 
     def _sweep_local_staging(self) -> None:
         """网关启动时清理上一次进程遗留的本地临时暂存目录与未完成发布的 .part 文件。"""
@@ -429,6 +474,7 @@ class TaskManager:
         endpoint: Optional[str],
         details: Optional[Dict[str, Any]],
         mode: str,
+        explicit_uploads: Optional[List[str]] = None,
     ) -> Tuple[Optional[ActiveTaskRuntime], Any]:
         from app.core.vram_manager import vram_manager
 
@@ -437,11 +483,19 @@ class TaskManager:
         clean_details = sanitize_request_details(raw_details)
         bag = request_resources.get() or {}
         key = bag.get("key")
-        uploads = list(bag.get("uploads", []))
+
+        seen_paths: List[str] = []
+        for p in list(explicit_uploads or []) + list(bag.get("uploads", [])):
+            sp = str(p)
+            if sp and sp not in seen_paths:
+                seen_paths.append(sp)
+        uploads = seen_paths
+
         fingerprint: Optional[str] = None
         if key:
+            # 必须对未脱敏的原始请求载荷 + 全部上传文件字节计算 SHA-256，防止不同 Base64/签名 URL 脱敏后摘要碰撞串任务
             digest = hashlib.sha256(
-                json.dumps([endpoint or "", clean_details], sort_keys=True, default=str).encode("utf-8")
+                json.dumps([endpoint or "", raw_details], sort_keys=True, default=str).encode("utf-8")
             )
             for name in uploads:
                 with open(name, "rb") as stream:
@@ -520,8 +574,17 @@ class TaskManager:
         base_url: Optional[str] = None,
         endpoint: Optional[str] = None,
         request_details: Optional[Dict[str, Any]] = None,
+        explicit_uploads: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        _, row = self._admit(model, fn, params_summary, endpoint, request_details, "async")
+        _, row = self._admit(
+            model,
+            fn,
+            params_summary,
+            endpoint,
+            request_details,
+            "async",
+            explicit_uploads=explicit_uploads,
+        )
         return self._serialize(row, include_timeline=True, base_url=base_url)
 
     def record_sync(
@@ -532,11 +595,24 @@ class TaskManager:
         endpoint: Optional[str] = None,
         request_details: Optional[Dict[str, Any]] = None,
         base_url: Optional[str] = None,
+        explicit_uploads: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        rt, existing_row = self._admit(model, fn, params_summary, endpoint, request_details, "sync")
+        rt, existing_row = self._admit(
+            model,
+            fn,
+            params_summary,
+            endpoint,
+            request_details,
+            "sync",
+            explicit_uploads=explicit_uploads,
+        )
         if rt is None and existing_row is not None:
-            # 幂等键命中已结束的历史任务
+            # 幂等键命中已结束的历史任务：若属于旧会话临时媒体，严禁重新签发失效下载链接
             if existing_row.status == "succeeded":
+                has_media = bool(existing_row.has_ephemeral_media or existing_row.media_files)
+                same_node = bool(existing_row.node_boot_id) and existing_row.node_boot_id == self._boot_id
+                if has_media and (not same_node or not self._check_media_files_exist(list(existing_row.media_files or []))):
+                    return _strip_expired_media_urls(existing_row.result_payload)
                 from app.auth import refresh_result_urls
 
                 return refresh_result_urls(existing_row.result_payload, base_url)
@@ -760,6 +836,20 @@ class TaskManager:
         with self._lock:
             return any(name in rt.publishing for rt in self._active.values())
 
+    def is_file_servable_in_current_session(self, filename: str) -> bool:
+        """校验产物文件是否归属于当前在线算力会话（若归属旧会话则禁止跨会话下载残留文件）。"""
+        import re
+
+        m = re.search(r"([0-9a-f]{32})", filename)
+        if not m:
+            return True
+        tid = m.group(1)
+        repo = self._ensure_repo()
+        row = repo.get_task(tid, include_events=False)
+        if row is None:
+            return True
+        return bool(row.node_boot_id and row.node_boot_id == self._boot_id)
+
     def is_cleanup_pending(self, task_id: str) -> bool:
         with self._lock:
             rt = self._active.get(task_id)
@@ -881,6 +971,7 @@ class TaskManager:
         return repo.queue_metrics()
 
     def shutdown(self) -> None:
+        self._stop_heartbeat_thread()
         with self._lock:
             active_ids = [
                 tid for tid, rt in self._active.items() if rt.status in ("queued", "running")

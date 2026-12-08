@@ -29,8 +29,7 @@ uv pip install --python "${ASR_VENV}/bin/python" -q qwen-asr==0.0.6 soundfile
 
 echo "[5/6] 构建 Vue 3 + TypeScript 前端静态包 (frontend/dist)..."
 if command -v npm >/dev/null 2>&1; then
-  PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm --prefix "${APP_DIR}/frontend" install --no-audit --no-fund --silent
-  npm --prefix "${APP_DIR}/frontend" run build
+  python3 "${APP_DIR}/scripts/ensure_frontend.py"
 fi
 
 if [ -n "${DATABASE_DIRECT_URL:-}${DATABASE_URL:-}" ]; then
