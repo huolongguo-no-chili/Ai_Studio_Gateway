@@ -8,10 +8,9 @@ defineProps<{
   <div class="ephemeral-notice">
     <div class="notice-badge">临时媒体会话已释放</div>
     <p class="notice-desc">
-      根据规范化数据持久化架构，AI 生成的视频、图像与分离音轨等非结构化二进制媒体<strong>不存入 PostgreSQL 数据库</strong>（仅在生成当次算力会话内供在线预览与及时下载）。当前任务的结构化参数、种子、分辨率与执行时间线已在数据库永久保留。
+      当前媒体仅在当次算力会话内提供预览与下载，任务参数与执行记录已永久保留。
     </p>
     <div v-if="mediaFiles && mediaFiles.length" class="notice-files">
-      <span>原会话产物文件名：</span>
       <code v-for="f in mediaFiles" :key="f" class="file-chip">{{ f }}</code>
     </div>
   </div>

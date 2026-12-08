@@ -122,7 +122,7 @@ function handleAction(): void {
     <!-- 1. 上方结果视窗 ResultViewport（与视觉/翻译完全统一的纯白居中画布） -->
     <div class="result-viewport" data-testid="result-viewport">
       <div class="viewport-inner">
-        <div class="result-head">
+        <div v-if="task?.status === 'succeeded'" class="result-head">
           <div v-if="modelId !== 'bs_roformer'" class="tab-group">
             <button
               type="button"
@@ -130,7 +130,7 @@ function handleAction(): void {
               :class="{ active: resultTab === 'text' }"
               @click="resultTab = 'text'"
             >
-              识别正文
+              正文
             </button>
             <button
               type="button"
@@ -138,7 +138,7 @@ function handleAction(): void {
               :class="{ active: resultTab === 'tokens' }"
               @click="resultTab = 'tokens'"
             >
-              词级时间轴 ({{ tokenChips.length }})
+              时间轴 ({{ tokenChips.length }})
             </button>
             <button
               type="button"
@@ -146,7 +146,7 @@ function handleAction(): void {
               :class="{ active: resultTab === 'srt' }"
               @click="resultTab = 'srt'"
             >
-              SRT 字幕
+              SRT
             </button>
             <button
               type="button"
@@ -154,7 +154,7 @@ function handleAction(): void {
               :class="{ active: resultTab === 'vtt' }"
               @click="resultTab = 'vtt'"
             >
-              VTT 字幕
+              VTT
             </button>
             <button
               type="button"
@@ -162,15 +162,15 @@ function handleAction(): void {
               :class="{ active: resultTab === 'json' }"
               @click="resultTab = 'json'"
             >
-              JSON 结构
+              JSON
             </button>
           </div>
           <div v-else class="stem-head-title">
-            双轨音频分离在线试听与及时下载
+            <span class="status-badge succeeded">已完成 · {{ task.elapsed_sec ?? 0 }}s</span>
           </div>
 
           <div class="result-actions">
-            <template v-if="task?.status === 'succeeded' && modelId !== 'bs_roformer'">
+            <template v-if="modelId !== 'bs_roformer'">
               <button
                 v-if="srtText"
                 type="button"
@@ -193,7 +193,7 @@ function handleAction(): void {
                 class="btn-pill"
                 @click="sendAsrToAligner"
               >
-                送入强制对齐
+                强制对齐
               </button>
             </template>
             <button
@@ -202,7 +202,7 @@ function handleAction(): void {
               class="btn-pill"
               @click="ws.openTaskDetail(task.task_id)"
             >
-              任务详情
+              详情
             </button>
           </div>
         </div>
@@ -213,7 +213,7 @@ function handleAction(): void {
               <img :src="spec.logo" :alt="spec.shortName" class="empty-icon" />
             </div>
             <div class="gemini-loader-bar"></div>
-            <div class="state-title">{{ task?.progress?.stage || '正在处理音频推理...' }}</div>
+            <div class="state-title">{{ task?.progress?.stage || '正在处理音频...' }}</div>
           </div>
 
           <!-- BS-RoFormer 双轨音轨结果 -->
@@ -223,9 +223,6 @@ function handleAction(): void {
               :media-files="task.media_files"
             />
             <div v-else class="stems-grid">
-              <div class="ephemeral-banner">
-                提示：分离出的音轨文件不写入 PostgreSQL 数据库，请在当前算力会话有效期内及时下载。
-              </div>
               <div v-for="stem in stemsList" :key="stem.filename" class="stem-item">
                 <div class="stem-top">
                   <div class="stem-meta">
@@ -240,7 +237,7 @@ function handleAction(): void {
                     target="_blank"
                     rel="noopener"
                   >
-                    及时下载音轨
+                    下载音轨
                   </a>
                 </div>
                 <audio v-if="stem.url" class="stem-player" :src="stem.url" controls></audio>
@@ -253,7 +250,7 @@ function handleAction(): void {
             <pre v-if="resultTab === 'text'" class="text-out">{{ asrText || '（无正文输出）' }}</pre>
             <div v-else-if="resultTab === 'tokens'" class="tokens-cloud">
               <div v-if="!tokenChips.length" class="muted-empty">
-                本次请求未启用时间戳（可在右侧开启 with_timestamps 或选择 SRT/VTT 格式）。
+                本次未启用时间戳，可在右侧开启后重新识别。
               </div>
               <div v-for="(tok, idx) in tokenChips" :key="idx" class="token-chip">
                 <span class="tok-word">{{ tok.text }}</span>
@@ -278,7 +275,7 @@ function handleAction(): void {
             <div class="empty-logo-ring">
               <img :src="spec.logo" :alt="spec.shortName" class="empty-icon" />
             </div>
-            <h3 class="empty-title">{{ spec.shortName }} · {{ spec.tag }}</h3>
+            <h3 class="empty-title">{{ spec.shortName }}</h3>
             <p class="empty-hint">{{ spec.emptyHint }}</p>
           </div>
         </div>
@@ -344,14 +341,14 @@ function handleAction(): void {
         <div v-if="modelId === 'qwen3_aligner'" class="aligner-exec-row">
           <div class="aligner-input-wrap">
             <div class="script-head">
-              <span>已知台词 / 歌词原文（严守原词不改写）</span>
+              <span>对应台词 / 歌词原文</span>
               <button
                 v-if="spec.starters.length"
                 type="button"
                 class="mini-link"
                 @click="form.text = spec.starters[0].text"
               >
-                填入示例台词
+                填入示例
               </button>
             </div>
             <textarea

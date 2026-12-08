@@ -60,7 +60,7 @@ function ratioFrameStyle(ar: string): Record<string, string> {
   <div class="res-picker">
     <div class="res-head">
       <span class="field-label">画面规格</span>
-      <span class="px-badge">{{ resolvedPx[0] }} × {{ resolvedPx[1] }} px</span>
+      <span class="px-val">{{ resolvedPx[0] }} × {{ resolvedPx[1] }}</span>
     </div>
 
     <div class="tier-row">
@@ -83,7 +83,7 @@ function ratioFrameStyle(ar: string): Record<string, string> {
         :class="{ active: Boolean(form.custom_size) }"
         @click="toggleCustom"
       >
-        自定义像素
+        自定义
       </button>
     </div>
 
@@ -150,15 +150,12 @@ function ratioFrameStyle(ar: string): Record<string, string> {
   color: var(--text-main);
 }
 
-.px-badge {
+.px-val {
   font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 500;
   color: var(--primary);
-  background: var(--primary-soft-bg);
-  padding: 2px 10px;
-  border-radius: var(--radius-pill);
 }
 
 .tier-row {

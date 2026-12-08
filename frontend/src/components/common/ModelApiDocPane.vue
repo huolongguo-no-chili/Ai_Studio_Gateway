@@ -64,7 +64,7 @@ const snippetText = computed(() =>
 
       <section class="doc-card padded">
         <div class="section-head">
-          <h3>实时调用示例（与右侧参数面板实时联动）</h3>
+          <h3>调用示例</h3>
           <div class="lang-tabs">
             <button
               type="button"
@@ -100,7 +100,7 @@ const snippetText = computed(() =>
       </section>
 
       <section class="doc-card">
-        <div class="doc-card-head">请求参数契约</div>
+        <div class="doc-card-head">请求参数</div>
         <div class="table-wrap">
           <table class="doc-table">
             <thead>
@@ -156,7 +156,7 @@ const snippetText = computed(() =>
       </section>
 
       <section class="doc-card padded">
-        <h3 class="card-sub-title">标准 JSON 响应结构示例</h3>
+        <h3 class="card-sub-title">响应示例</h3>
         <MarkdownJsonBlock :value="spec.sampleResponse" lang="json" :max-height="360" />
       </section>
     </div>

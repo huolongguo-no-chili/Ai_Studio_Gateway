@@ -72,35 +72,35 @@ function openSwaggerDocs(): void {
         >
           <span class="dot" :class="healthDotClass"></span>
           <template v-if="health">
-            <span class="pill-strong">{{ health.gpu_name || 'CPU 模式' }}</span>
+            <span class="pill-strong">{{ (health.gpu_name || '本地模式').replace(/^NVIDIA\s+/i, '') }}</span>
             <span class="pill-sep">·</span>
-            <span>VRAM {{ (health.vram_used_gb ?? 0).toFixed(1) }}/{{ (health.vram_total_gb ?? 0).toFixed(1) }}G</span>
+            <span>显存 {{ (health.vram_used_gb ?? 0).toFixed(1) }}/{{ (health.vram_total_gb ?? 0).toFixed(0) }}G</span>
             <span class="pill-sep">·</span>
-            <span>RAM {{ (health.ram_used_gb ?? 0).toFixed(1) }}/{{ (health.ram_total_gb ?? 0).toFixed(1) }}G</span>
+            <span>内存 {{ (health.ram_used_gb ?? 0).toFixed(1) }}/{{ (health.ram_total_gb ?? 0).toFixed(0) }}G</span>
           </template>
           <template v-else-if="conn.authError">
-            <span class="pill-warn">等待验证管理密钥</span>
+            <span class="pill-warn">需验证密钥</span>
           </template>
           <template v-else>
             <span class="pill-muted">连接中...</span>
           </template>
         </button>
 
-        <!-- API Key / 网关连接轻锁胶囊 -->
+        <!-- API Key 极简轻锁胶囊（悬停查看完整网关地址） -->
         <button
           type="button"
           class="conn-pill"
           :class="{ 'is-unauth': conn.authError }"
           data-testid="topbar-auth-pill"
+          :title="`当前网关：${hostLabel}（点击配置 API Key 或切换网关）`"
           @click="conn.showAuthModal = true"
         >
           <svg class="lock-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <rect x="3" y="11" width="18" height="11" rx="2" />
             <path d="M7 11V7a5 5 0 0 1 10 0v4" />
           </svg>
-          <span class="conn-host">{{ hostLabel }}</span>
           <span class="conn-status">
-            {{ conn.authError ? '需配密钥' : conn.apiKey ? '密钥已配' : '连接设置' }}
+            {{ conn.authError ? '需配密钥' : conn.apiKey ? '密钥已配' : 'API Key' }}
           </span>
         </button>
       </div>
