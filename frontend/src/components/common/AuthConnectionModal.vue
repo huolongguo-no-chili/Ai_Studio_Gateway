@@ -38,7 +38,7 @@ async function submit(): Promise<void> {
       <div class="auth-dialog" role="dialog" aria-modal="true">
         <h3>网关连接与 API Key 配置</h3>
         <p class="auth-desc">
-          支持直连本地网关或远端 Colab Cloudflare Tunnel 地址。凭证仅保存在当前浏览器本地。
+          支持直连本地网关或远端 Colab Cloudflare Tunnel 地址。凭证仅保存在当前浏览器同源存储中。
         </p>
 
         <label class="auth-field">
@@ -47,7 +47,7 @@ async function submit(): Promise<void> {
             v-model="draftKey"
             type="password"
             class="m3-input"
-            placeholder="粘贴网关启动输出的 API_KEY（未设鉴权可留空）"
+            placeholder="粘贴网关启动输出的 API_KEY（清空可移除已存密钥）"
             @keydown.enter.prevent="submit"
           />
         </label>

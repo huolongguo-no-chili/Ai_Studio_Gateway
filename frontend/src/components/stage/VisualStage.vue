@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import EphemeralMediaNotice from '@/components/EphemeralMediaNotice.vue'
-import MediaPicker from '@/components/MediaPicker.vue'
+import MediaPicker from '@/components/common/MediaPicker.vue'
+import EphemeralMediaNotice from '@/components/stage/EphemeralMediaNotice.vue'
 import { MODEL_SPECS } from '@/specs/models'
 import { useConnectionStore } from '@/stores/connection'
 import { useResourcesStore } from '@/stores/resources'
 import { useWorkspaceStore } from '@/stores/workspace'
-import type { LocalMediaEntry, ModelId } from '@/types/gateway'
+import type { LocalMediaEntry } from '@/types/gateway'
 
 const props = defineProps<{
   modelId: 'minimax_h3' | 'flux3_klein'
@@ -92,9 +92,9 @@ function handlePrimaryAction(): void {
 </script>
 
 <template>
-  <div class="visual-stage-layout">
-    <!-- 上部：单屏自适应结果预览区 (ResultViewport: object-fit: contain，零外溢) -->
-    <div class="result-viewport">
+  <div class="stage-shell">
+    <!-- 1. 上方结果视窗 ResultViewport (flex: 1, min-height: 0, object-fit: contain 一屏看全) -->
+    <div class="result-viewport" data-testid="result-viewport">
       <!-- 运行 / 排队态 -->
       <div v-if="task && (task.status === 'queued' || task.status === 'running')" class="state-box">
         <div class="pulse-ring"></div>
@@ -117,7 +117,6 @@ function handlePrimaryAction(): void {
 
       <!-- 成功态 -->
       <div v-else-if="task && task.status === 'succeeded' && task.result" class="media-canvas-wrap">
-        <!-- 顶部即时下载与元数据工具栏 -->
         <div class="media-toolbar">
           <div class="meta-pills">
             <span class="status-badge succeeded">已完成 · {{ task.elapsed_sec ?? 0 }}s</span>
@@ -126,6 +125,9 @@ function handlePrimaryAction(): void {
             </span>
             <span v-else-if="currentFluxImage" class="info-chip">
               {{ currentFluxImage.width }}×{{ currentFluxImage.height }} · Seed {{ currentFluxImage.seed }}
+            </span>
+            <span v-if="task.media_available !== false" class="ephemeral-tip">
+              临时媒体不入库，请及时下载保存
             </span>
           </div>
 
@@ -139,7 +141,7 @@ function handlePrimaryAction(): void {
                 target="_blank"
                 rel="noopener"
               >
-                立即下载视频
+                及时下载视频
               </a>
               <template v-else-if="currentFluxImage && typeof currentFluxImage.url === 'string'">
                 <button
@@ -163,7 +165,7 @@ function handlePrimaryAction(): void {
                   target="_blank"
                   rel="noopener"
                 >
-                  立即下载原图
+                  及时下载原图
                 </a>
               </template>
             </template>
@@ -178,7 +180,6 @@ function handlePrimaryAction(): void {
           </div>
         </div>
 
-        <!-- 媒体主体或会话过期通知 -->
         <div class="media-frame">
           <EphemeralMediaNotice
             v-if="task.media_available === false"
@@ -200,7 +201,6 @@ function handlePrimaryAction(): void {
           />
         </div>
 
-        <!-- 多图缩略切换条 -->
         <div v-if="fluxImages.length > 1 && task.media_available !== false" class="thumb-strip">
           <button
             v-for="(img, idx) in fluxImages"
@@ -245,48 +245,36 @@ function handlePrimaryAction(): void {
       </div>
     </div>
 
-    <!-- 下部：固定贴底操作坞 (ComposerDock) -->
-    <div class="composer-dock">
-      <!-- 媒体参考附件条 -->
+    <!-- 2. 下方固定吸底输入坞 ComposerDock (永远钉在底部同一位置) -->
+    <div class="composer-dock" data-testid="composer-dock">
       <div v-if="modelId === 'minimax_h3'" class="attach-strip">
         <div class="frame-slot">
           <MediaPicker
-            compact
             :accept-mime="{ 'image/*': ['.png', '.jpg', '.jpeg', '.webp'] }"
-            :label="mBag.firstFrame ? `首帧: ${mBag.firstFrame.name}` : '附加首帧图 (可选)'"
+            :label="mBag.firstFrame ? `首帧: ${mBag.firstFrame.name}` : '首帧图 (可选)'"
             @picked="onPickFirstFrame"
           />
-          <button
-            v-if="mBag.firstFrame"
-            type="button"
-            class="clear-tag"
-            @click="mBag.firstFrame = null"
-          >
-            移除首帧
-          </button>
+          <span v-if="mBag.firstFrame" class="chip-preview">
+            <img v-if="mBag.firstFrame.previewUrl" :src="mBag.firstFrame.previewUrl" alt="" class="chip-thumb" />
+            <button type="button" class="clear-tag" @click="mBag.firstFrame = null">移除</button>
+          </span>
         </div>
 
         <div class="frame-slot">
           <MediaPicker
-            compact
             :accept-mime="{ 'image/*': ['.png', '.jpg', '.jpeg', '.webp'] }"
-            :label="mBag.lastFrame ? `尾帧: ${mBag.lastFrame.name}` : '附加尾帧图 (可选)'"
+            :label="mBag.lastFrame ? `尾帧: ${mBag.lastFrame.name}` : '尾帧图 (可选)'"
             @picked="onPickLastFrame"
           />
-          <button
-            v-if="mBag.lastFrame"
-            type="button"
-            class="clear-tag"
-            @click="mBag.lastFrame = null"
-          >
-            移除尾帧
-          </button>
+          <span v-if="mBag.lastFrame" class="chip-preview">
+            <img v-if="mBag.lastFrame.previewUrl" :src="mBag.lastFrame.previewUrl" alt="" class="chip-thumb" />
+            <button type="button" class="clear-tag" @click="mBag.lastFrame = null">移除</button>
+          </span>
         </div>
       </div>
 
       <div v-else class="attach-strip">
         <MediaPicker
-          compact
           multiple
           :accept-mime="{ 'image/*': ['.png', '.jpg', '.jpeg', '.webp'] }"
           :label="`添加参考图 (${mBag.referenceImages.length}/10)`"
@@ -297,13 +285,13 @@ function handlePrimaryAction(): void {
           :key="refItem.id"
           class="ref-pill"
         >
+          <img v-if="refItem.previewUrl" :src="refItem.previewUrl" alt="" class="chip-thumb" />
           <span class="ref-tag">&lt;ref_image_{{ idx }}&gt;</span>
           <span class="ref-name">{{ refItem.name }}</span>
           <button type="button" class="ref-del" @click="removeRef(refItem.id)">移除</button>
         </div>
       </div>
 
-      <!-- 提示词与主执行原位按钮 -->
       <div class="prompt-row">
         <textarea
           v-model="form.prompt as string"
@@ -319,17 +307,15 @@ function handlePrimaryAction(): void {
 
         <button
           type="button"
-          class="run-btn"
+          class="primary-exec-btn"
           :class="{
-            stop: isRunning,
-            unready: !isRunning && !modelStatus?.in_vram,
+            'is-stop': isRunning,
+            'is-unready': !isRunning && !modelStatus?.in_vram,
           }"
           data-testid="primary-run-btn"
           @click="handlePrimaryAction"
         >
-          <template v-if="isRunning">停止任务</template>
-          <template v-else-if="!modelStatus?.in_vram">需先加载显存</template>
-          <template v-else>{{ spec.actionLabel }}</template>
+          {{ ws.getRunButtonLabel(modelId, Boolean(modelStatus?.in_vram)) }}
         </button>
       </div>
     </div>
@@ -337,7 +323,7 @@ function handlePrimaryAction(): void {
 </template>
 
 <style scoped>
-.visual-stage-layout {
+.stage-shell {
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -371,7 +357,7 @@ function handlePrimaryAction(): void {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 10px 14px;
+  padding: 9px 14px;
   border-bottom: 1px solid var(--border-light);
   background: var(--bg-subtle);
   flex-shrink: 0;
@@ -392,6 +378,12 @@ function handlePrimaryAction(): void {
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--text-secondary);
+}
+
+.ephemeral-tip {
+  font-size: 11.5px;
+  color: var(--warn);
+  font-weight: 600;
 }
 
 .media-frame {
@@ -496,8 +488,8 @@ function handlePrimaryAction(): void {
 }
 
 .pulse-ring {
-  width: 36px;
-  height: 36px;
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
   border: 3px solid var(--primary-soft);
   border-top-color: var(--primary);
@@ -568,10 +560,19 @@ function handlePrimaryAction(): void {
   gap: 8px;
 }
 
-.frame-slot {
+.frame-slot,
+.chip-preview {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+
+.chip-thumb {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  object-fit: cover;
+  border: 1px solid var(--border-light);
 }
 
 .clear-tag,
@@ -612,17 +613,21 @@ function handlePrimaryAction(): void {
 
 .prompt-row {
   display: flex;
-  align-items: stretch;
+  align-items: flex-end;
   gap: 10px;
 }
 
+/* 方案 3.1：限高 max-height: 132px 内部滚动，禁拖拽撑爆页面 */
 .prompt-input {
   flex: 1;
   min-width: 0;
+  min-height: 54px;
+  max-height: 132px;
+  overflow-y: auto;
+  resize: none;
   border: 1px solid var(--border-light);
   border-radius: var(--radius-md);
   padding: 8px 11px;
-  resize: none;
   font-size: 13px;
   line-height: 1.45;
   background: var(--bg-subtle);
@@ -632,33 +637,5 @@ function handlePrimaryAction(): void {
   outline: none;
   background: var(--bg-surface);
   border-color: var(--primary);
-}
-
-.run-btn {
-  width: 146px;
-  flex-shrink: 0;
-  border-radius: var(--radius-md);
-  background: var(--primary);
-  color: #ffffff;
-  font-size: 13px;
-  font-weight: 700;
-  transition: background-color 0.16s ease;
-}
-
-.run-btn:hover {
-  background: var(--primary-hover);
-}
-
-.run-btn.stop {
-  background: var(--danger);
-}
-
-.run-btn.stop:hover {
-  background: var(--danger-hover);
-}
-
-.run-btn.unready {
-  background: #dbe4f3;
-  color: #3f5270;
 }
 </style>

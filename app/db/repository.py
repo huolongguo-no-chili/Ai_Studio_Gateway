@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 import logging
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -59,8 +60,8 @@ def sanitize_structured_payload(obj: Any, *, strip_urls: bool = False, _depth: i
         if not strip_urls and obj.startswith(("http://", "https://", "/api/")) and "?" in obj:
             parsed = urlsplit(obj)
             return urlunsplit((parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path, "[redacted]", ""))
-        if len(obj) > 60000:
-            return f"{obj[:50000]}...（共 {len(obj)} 字符，超出单字段上限已截断）"
+        if len(obj) > 16000:
+            return f"{obj[:12000]}...（共 {len(obj)} 字符，超出单字段上限已截断）"
         return obj
     if isinstance(obj, dict):
         cleaned = {
@@ -80,6 +81,67 @@ def sanitize_structured_payload(obj: Any, *, strip_urls: bool = False, _depth: i
             items.append(f"...（其余 {len(obj) - limit} 项已省略）")
         return items
     return str(obj)[:300]
+
+
+def _json_utf8_len(obj: Any) -> int:
+    return len(json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8"))
+
+
+def _truncate_utf8_str(val: str, max_bytes: int) -> str:
+    encoded = val.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return val
+    prefix = encoded[: max(64, max_bytes - 96)].decode("utf-8", errors="ignore")
+    return f"{prefix}...（共 {len(val)} 字符，按入库字节上限已折叠）"
+
+
+def enforce_json_byte_budget(obj: Any, max_bytes: int, *, is_result: bool = False) -> Dict[str, Any]:
+    """
+    严格确保写入 PostgreSQL JSONB 字段的 UTF-8 体积低于表级 pg_column_size CHECK 约束：
+    - request_details 约束 <= 65536 字节（预算控制在 46000 字节内）；
+    - result_payload  约束 <= 262144 字节（预算控制在 210000 字节内）。
+    """
+    data: Dict[str, Any] = dict(obj) if isinstance(obj, dict) else {"value": obj}
+    if _json_utf8_len(data) <= max_bytes:
+        return data
+
+    # 第 1 级：优先裁剪大体积逐词时间轴列表（保留核心正文与断句）
+    if is_result:
+        for list_key in ("timestamps", "alignments", "segments", "translations"):
+            arr = data.get(list_key)
+            if isinstance(arr, list) and len(arr) > 40:
+                total_len = len(arr)
+                keep = max(20, min(150, int(len(arr) * max_bytes / max(1, _json_utf8_len(data)) * 0.6)))
+                data[list_key] = arr[:keep]
+                data[f"_{list_key}_truncated"] = f"原共 {total_len} 项，数据库仅归档前 {keep} 项摘要"
+                if _json_utf8_len(data) <= max_bytes:
+                    return data
+
+    # 第 2 级：折叠超长字符串与大数组（如 20000 汉字台词或大批量 texts）
+    per_str_budget = max(1024, max_bytes // max(2, len(data) + 1))
+    compacted: Dict[str, Any] = {}
+    for k, v in data.items():
+        if isinstance(v, str):
+            compacted[k] = _truncate_utf8_str(v, per_str_budget)
+        elif isinstance(v, list):
+            slice_limit = 30 if not is_result else 80
+            trimmed = [
+                _truncate_utf8_str(item, 512) if isinstance(item, str) else item
+                for item in v[:slice_limit]
+            ]
+            if len(v) > slice_limit:
+                trimmed.append(f"...（其余 {len(v) - slice_limit} 项已折叠）")
+            compacted[k] = trimmed
+        else:
+            compacted[k] = v
+
+    if _json_utf8_len(compacted) <= max_bytes:
+        compacted["_storage_compacted"] = True
+        return compacted
+
+    # 第 3 级兜底：确保任何极端嵌套结构 100% 不会触发 PostgreSQL CheckViolation
+    preview = _truncate_utf8_str(json.dumps(compacted, ensure_ascii=False, default=str), max_bytes - 256)
+    return {"_storage_compacted": True, "summary_preview": preview}
 
 
 class TaskRepository:
@@ -230,7 +292,12 @@ class TaskRepository:
     ) -> None:
         created_dt = dt_from_ts(created_at) or datetime.now(timezone.utc)
         clean_summary = sanitize_structured_payload(params_summary or {})
-        clean_details = sanitize_structured_payload(request_details or {})
+        raw_clean_details = sanitize_structured_payload(request_details or {})
+        clean_details = enforce_json_byte_budget(
+            raw_clean_details if isinstance(raw_clean_details, dict) else {},
+            46000,
+            is_result=False,
+        )
         with self._session_factory() as session:
             task = InferenceTask(
                 task_id=task_id,
@@ -379,7 +446,12 @@ class TaskRepository:
         seq: int,
     ) -> None:
         fin_dt = dt_from_ts(finished_at) or datetime.now(timezone.utc)
-        clean_result = sanitize_structured_payload(result, strip_urls=True)
+        raw_clean_result = sanitize_structured_payload(result, strip_urls=True)
+        clean_result = enforce_json_byte_budget(
+            raw_clean_result if isinstance(raw_clean_result, dict) else {"value": raw_clean_result},
+            210000,
+            is_result=True,
+        )
         with self._session_factory() as session:
             task = session.get(InferenceTask, task_id)
             if task is None:

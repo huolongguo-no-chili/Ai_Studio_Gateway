@@ -1437,6 +1437,8 @@ export function buildInferenceSubmission(
     if (media.audioEntry?.file) {
       hasBinaryFile = true
       fileHints.push({ field: 'file', filename: media.audioEntry.name })
+    } else if (media.audioEntry?.urlRef) {
+      payload.audio = media.audioEntry.urlRef
     } else if (media.audioUrlInput.trim()) {
       payload.audio = media.audioUrlInput.trim()
     }
@@ -1463,6 +1465,8 @@ export function buildInferenceSubmission(
     if (media.audioEntry?.file) {
       hasBinaryFile = true
       fileHints.push({ field: 'file', filename: media.audioEntry.name })
+    } else if (media.audioEntry?.urlRef) {
+      payload.audio = media.audioEntry.urlRef
     } else if (media.audioUrlInput.trim()) {
       payload.audio = media.audioUrlInput.trim()
     }
@@ -1503,6 +1507,8 @@ export function buildInferenceSubmission(
   if (media.audioEntry?.file) {
     hasBinaryFile = true
     fileHints.push({ field: 'file', filename: media.audioEntry.name })
+  } else if (media.audioEntry?.urlRef) {
+    payload.audio = media.audioEntry.urlRef
   } else if (media.audioUrlInput.trim()) {
     payload.audio = media.audioUrlInput.trim()
   }

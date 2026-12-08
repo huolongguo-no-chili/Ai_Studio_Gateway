@@ -69,6 +69,26 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return Boolean(t && (t.status === 'queued' || t.status === 'running'))
   }
 
+  function getRunButtonLabel(modelId: ModelId, inVram: boolean): string {
+    if (isModelTaskActive(modelId)) {
+      const pct = currentTasks[modelId]?.progress?.progress_pct
+      if (typeof pct === 'number' && pct >= 0) {
+        return `停止任务 · ${Math.round(pct)}%`
+      }
+      return '停止任务'
+    }
+    if (!inVram) return '需先加载显存'
+    return MODEL_SPECS[modelId].actionLabel
+  }
+
+  function clearDeletedTaskReference(taskId: string): void {
+    for (const mid of MODEL_ORDER) {
+      if (currentTasks[mid]?.task_id === taskId) {
+        currentTasks[mid] = null
+      }
+    }
+  }
+
   function watchTaskUntilSettled(taskId: string, modelId: ModelId): void {
     if (watchers.has(taskId)) return
     const timer = window.setInterval(async () => {
@@ -140,9 +160,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (
       (modelId === 'qwen3_asr' || modelId === 'qwen3_aligner' || modelId === 'bs_roformer') &&
       !mBag.audioEntry?.file &&
+      !mBag.audioEntry?.urlRef &&
       !mBag.audioUrlInput.trim()
     ) {
-      conn.notify('请先选择音视频文件或填入音频 URL', 'warn')
+      conn.notify('请先选择音视频文件或填入音频 URL / Base64', 'warn')
       return
     }
 
@@ -259,6 +280,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     detailTaskId,
     resetForm,
     isModelTaskActive,
+    getRunButtonLabel,
+    clearDeletedTaskReference,
     recoverActiveTasks,
     runModel,
     stopActiveTask,

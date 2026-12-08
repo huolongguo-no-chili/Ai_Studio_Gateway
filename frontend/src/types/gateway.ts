@@ -164,6 +164,7 @@ export interface TaskRecord {
 }
 
 export interface TasksPageResponse {
+  items?: TaskRecord[]
   tasks: TaskRecord[]
   count: number
   total: number

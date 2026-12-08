@@ -71,6 +71,7 @@ async function handleStop(tid: string): Promise<void> {
 async function handleDelete(t: TaskRecord): Promise<void> {
   try {
     await deleteInferenceTask(t.task_id, true)
+    ws.clearDeletedTaskReference(t.task_id)
     conn.notify('已从数据库删除该任务记录', 'ok')
     if (tasks.value.length === 1 && page.value > 1) {
       page.value -= 1
@@ -262,6 +263,7 @@ onBeforeUnmount(() => {
         >
           <option :value="20">每页 20 条</option>
           <option :value="50">每页 50 条</option>
+          <option :value="100">每页 100 条</option>
         </select>
 
         <button
@@ -305,7 +307,8 @@ onBeforeUnmount(() => {
 .tasks-page {
   display: flex;
   flex-direction: column;
-  height: 100dvh;
+  height: 100%;
+  min-height: 0;
   overflow: hidden;
 }
 

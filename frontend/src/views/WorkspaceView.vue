@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
-import AudioStage from '@/components/stages/AudioStage.vue'
-import TranslateStage from '@/components/stages/TranslateStage.vue'
-import VisualStage from '@/components/stages/VisualStage.vue'
-import UnifiedWorkspaceShell from '@/layouts/UnifiedWorkspaceShell.vue'
+import UnifiedWorkspaceShell from '@/components/layout/UnifiedWorkspaceShell.vue'
+import AudioStage from '@/components/stage/AudioStage.vue'
+import TranslateStage from '@/components/stage/TranslateStage.vue'
+import VisualStage from '@/components/stage/VisualStage.vue'
 import { MODEL_SPECS } from '@/specs/models'
 import type { ModelId } from '@/types/gateway'
 

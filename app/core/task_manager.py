@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from sqlalchemy import Engine
+from sqlalchemy.exc import IntegrityError
 
 from app.config import settings
 from app.db.repository import (
@@ -485,18 +486,24 @@ class TaskManager:
                 generations=vram_manager.generations(mids),
                 sync_waiters=1 if mode == "sync" else 0,
             )
-            repo.create_task(
-                task_id=tid,
-                node_boot_id=self._boot_id,
-                model_id=model,
-                mode=mode,
-                endpoint=endpoint or "",
-                created_at=now,
-                params_summary=summary or {},
-                request_details=rt.request_details,
-                idempotency_key=key,
-                request_fingerprint=fingerprint,
-            )
+            try:
+                repo.create_task(
+                    task_id=tid,
+                    node_boot_id=self._boot_id,
+                    model_id=model,
+                    mode=mode,
+                    endpoint=endpoint or "",
+                    created_at=now,
+                    params_summary=summary or {},
+                    request_details=rt.request_details,
+                    idempotency_key=key,
+                    request_fingerprint=fingerprint,
+                )
+            except IntegrityError:
+                existing_row = check_existing()
+                if existing_row is not None:
+                    return self._active.get(existing_row.task_id), existing_row
+                raise
             self._active[tid] = rt
             rt.future = self._executor.submit(self._run, rt, fn, mids)
             if "uploads" in bag:

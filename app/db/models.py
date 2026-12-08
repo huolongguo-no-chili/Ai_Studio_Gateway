@@ -98,6 +98,7 @@ class InferenceTask(Base):
         Index("inference_tasks_created_task_idx", created_at.desc(), task_id.desc()),
         Index("inference_tasks_model_created_idx", "model_id", created_at.desc(), task_id.desc()),
         Index("inference_tasks_status_created_idx", "status", created_at.desc(), task_id.desc()),
+        Index("inference_tasks_idempotency_idx", "idempotency_key"),
     )
 
 

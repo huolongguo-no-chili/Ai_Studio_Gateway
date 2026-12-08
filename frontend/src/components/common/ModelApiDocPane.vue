@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import MarkdownJsonBlock from '@/components/MarkdownJsonBlock.vue'
+import MarkdownJsonBlock from '@/components/common/MarkdownJsonBlock.vue'
 import {
   MODEL_SPECS,
   buildInferenceSubmission,
@@ -49,7 +49,6 @@ const snippetText = computed(() =>
 <template>
   <div class="api-doc-scroll">
     <div class="doc-container">
-      <!-- 接口概览条 -->
       <section class="doc-card">
         <div class="endpoint-bar">
           <span class="method-pill">POST</span>
@@ -60,7 +59,6 @@ const snippetText = computed(() =>
         <p class="doc-summary">{{ spec.summary }}</p>
       </section>
 
-      <!-- 实时联动代码生成器 -->
       <section class="doc-card">
         <div class="section-head">
           <h3>实时调用示例（与右侧参数面板实时联动）</h3>
@@ -98,7 +96,6 @@ const snippetText = computed(() =>
         />
       </section>
 
-      <!-- 请求参数表 -->
       <section class="doc-card">
         <h3>请求参数契约</h3>
         <div class="table-wrap">
@@ -127,7 +124,6 @@ const snippetText = computed(() =>
         </div>
       </section>
 
-      <!-- 能力矩阵与标准响应示例 -->
       <section v-for="cap in spec.capabilities" :key="cap.title" class="doc-card">
         <h3>{{ cap.title }}</h3>
         <div v-if="cap.type === 'matrix' && cap.columns && cap.rows" class="table-wrap">
