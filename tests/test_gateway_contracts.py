@@ -14,7 +14,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 from app.auth import scoped_url
 from app.config import settings
-from app.core import model_cache
+from app.core import model_cache, mountinfo
 from app.core.model_cache import ModelDiskSyncManager
 from app.core.task_manager import TaskManager, request_resources
 from app.core.vram_manager import VRAMManager, vram_manager
@@ -118,6 +118,110 @@ class DiskTests(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "interrupted"):
             transfer.transfer(cfg, self.src, stop, lambda _: None)
+
+    def test_overlay_publication_failure_reuses_receipts_after_restart(self):
+        cfg = self.transfer_fixture()
+        local, stage = Path(cfg["local"]), Path(cfg["stage"])
+        (self.src / "tokenizer").mkdir()
+        (self.src / "tokenizer" / "vocab.txt").write_bytes(b"model vocabulary")
+
+        def old_mount_check(path):
+            return path.is_relative_to(local) and path.is_file()
+
+        with (
+            patch.object(mountinfo, "read_mounts", return_value=None),
+            patch.object(Path, "is_mount", old_mount_check),
+            self.assertRaisesRegex(ValueError, "挂载点"),
+        ):
+            transfer.transfer(cfg, self.src, lambda _: None, lambda _: None)
+        self.assertTrue((local / "model.safetensors.part.meta").is_file())
+        self.assertFalse((stage / transfer.MANIFEST).exists())
+        transfer.atomic_json(stage / "progress.json", {"progress_pct": 99.9})
+        (self.cache / ".gateway.lock").touch()
+
+        mounts = {self.root: ("0:47", Path("/"), "overlay")}
+        with (
+            patch.object(mountinfo, "read_mounts", return_value=mounts),
+            patch.object(Path, "is_mount", return_value=True),
+            self.manager.exclusive_runtime(),
+        ):
+            self.manager.recover()
+            state = self.sync()
+            self.assertEqual((state["status"], state["received_bytes"]), ("succeeded", 0), state)
+            self.assertEqual(self.manager.resolve_local_model_dir(self.mid), local)
+            self.assertEqual((local / "model.safetensors").read_bytes(), b"original")
+            self.manager.clear_local_cache(self.mid, state["op_id"])
+        self.assertFalse(local.exists())
+
+    def test_file_and_directory_bind_mounts_block_scan_and_clear(self):
+        local = self.cache / self.mid
+        folder = local / "mounted folder"
+        folder.mkdir(parents=True)
+        payload = folder / "weights.bin"
+        payload.write_bytes(b"retained")
+        for point in (folder, payload):
+            mounts = {point: ("0:47", Path("/source"), "ext4")}
+            with (
+                self.subTest(point=point),
+                patch.object(mountinfo, "read_mounts", return_value=mounts),
+                patch.object(Path, "is_mount", return_value=False),
+            ):
+                with self.assertRaisesRegex(ValueError, "挂载点"):
+                    list(transfer.walk_files(local))
+                with self.assertRaisesRegex(ValueError, "挂载点"):
+                    transfer.inventory(local, [payload.relative_to(local).as_posix()])
+                with self.assertRaises(GatewayError) as err:
+                    model_cache._remove(self.cache, self.mid)
+                self.assertEqual(err.exception.code, "unsafe_cache_root")
+                self.assertEqual(payload.read_bytes(), b"retained")
+
+    def test_selected_drive_files_allow_source_mount_and_ignore_unselected_subtrees(self):
+        mounts = {
+            self.src: ("0:58", Path("/"), "fuse.drive"),
+            self.src / "unselected": ("0:47", Path("/other"), "ext4"),
+        }
+        with patch.object(mountinfo, "read_mounts", return_value=mounts) as read_mounts:
+            files = transfer.inventory(self.src, ["config.json", "model.safetensors"])
+        self.assertEqual(set(files), {"config.json", "model.safetensors"})
+        read_mounts.assert_called_once()
+
+    def test_symlinked_directory_is_blocked_before_scan_and_clear(self):
+        local = self.cache / self.mid
+        local.mkdir(parents=True)
+        try:
+            (local / "linked").symlink_to(self.src, target_is_directory=True)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Windows 未授予创建符号链接权限")
+            raise
+        with patch.object(mountinfo, "read_mounts", return_value={}):
+            with self.assertRaisesRegex(ValueError, "软链接"):
+                list(transfer.walk_files(local))
+            with self.assertRaisesRegex(GatewayError, "链接"):
+                model_cache._remove(self.cache, self.mid)
+        self.assertEqual((self.src / "model.safetensors").read_bytes(), b"original")
+
+    def test_read_mountinfo_preserves_escaped_paths_and_bind_roots(self):
+        table = self.root / "mountinfo"
+        table.write_bytes(
+            b"47 1 0:47 / / rw - overlay overlay rw\n"
+            rb"59 47 0:47 /source\040dir /content/model\040cache/weights\0111 rw shared:3 - ext4 /dev/sda1 rw"
+            b"\n"
+        )
+        with patch.object(mountinfo, "_MOUNTINFO", table), patch.object(mountinfo.sys, "platform", "linux"):
+            mounts = mountinfo.read_mounts()
+            self.assertEqual(
+                mounts[Path("/content/model cache/weights\t1")], ("0:47", Path("/source dir"), "ext4")
+            )
+            table.unlink()
+            with self.assertRaises(FileNotFoundError):
+                mountinfo.read_mounts()
+
+    def test_non_linux_uses_native_mount_check(self):
+        with patch.object(mountinfo.sys, "platform", "darwin"), patch.object(Path, "is_mount", return_value=True):
+            self.assertIsNone(mountinfo.read_mounts())
+            with self.assertRaisesRegex(ValueError, "挂载点"):
+                list(transfer.walk_files(self.src))
 
     def test_durable_offset_resumes_without_scanning_source_payload_or_copying_finished_files(self):
         cfg = self.transfer_fixture()

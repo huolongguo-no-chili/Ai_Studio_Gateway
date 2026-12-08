@@ -13,6 +13,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
+from app.core import mountinfo
 
 CHUNK = 16 * 1024**2
 CHECKPOINT_BYTES = 256 * 1024**2
@@ -76,6 +77,11 @@ def read_json(path):
         return {}
 
 
+def _check_mount(path, mounts):
+    if mountinfo.has_mount(path, mounts):
+        raise ValueError(f"模型目录含挂载点 {path}")
+
+
 def walk_files(root):
     if not root.is_dir() or root.is_symlink():
         raise ValueError(f"模型目录不可读 {root}")
@@ -83,22 +89,33 @@ def walk_files(root):
     def fail(error):
         raise error
 
+    mounts = mountinfo.read_mounts()
     for directory, dirs, files in os.walk(root, onerror=fail):
+        folder = Path(directory)
         for name in dirs + files:
-            if (Path(directory) / name).is_symlink() or (Path(directory) / name).is_mount():
+            path = folder / name
+            if path.is_symlink():
                 raise ValueError(f"模型目录含软链接 {name}")
+            _check_mount(path, mounts)
         for name in files:
-            path = Path(directory) / name
+            path = folder / name
             if not path.is_file():
                 raise ValueError(f"非法模型文件 {path}")
             yield path.relative_to(root).as_posix(), path
 
 
 def inventory(root, selected=None, observe=None):
+    mounts = mountinfo.read_mounts() if selected else None
     pairs = ((name, root / name) for name in selected) if selected else walk_files(root)
     files = {}
     for name, path in pairs:
-        if path.resolve() != root / safe_relative(name) or not path.is_file():
+        relative = safe_relative(name)
+        if selected:
+            entry = root
+            for part in relative.parts:
+                entry = entry / part
+                _check_mount(entry, mounts)
+        if path.resolve() != root / relative or not path.is_file():
             raise ValueError(f"模型文件缺失或链接越界 {name}")
         if observe:
             observe(name, len(files))
