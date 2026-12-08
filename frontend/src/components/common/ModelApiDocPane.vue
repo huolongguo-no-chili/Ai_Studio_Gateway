@@ -52,7 +52,7 @@ const snippetText = computed(() =>
 <template>
   <div class="api-doc-scroll">
     <div class="doc-container">
-      <section class="doc-card">
+      <section class="endpoint-banner">
         <div class="endpoint-bar">
           <span class="method-pill">POST</span>
           <code class="endpoint-code">{{ spec.endpoint }}</code>
@@ -62,7 +62,7 @@ const snippetText = computed(() =>
         <p class="doc-summary">{{ spec.summary }}</p>
       </section>
 
-      <section class="doc-card">
+      <section class="doc-card padded">
         <div class="section-head">
           <h3>实时调用示例（与右侧参数面板实时联动）</h3>
           <div class="lang-tabs">
@@ -95,12 +95,12 @@ const snippetText = computed(() =>
         <MarkdownJsonBlock
           :value="snippetText"
           :lang="codeLang === 'curl' ? 'bash' : codeLang"
-          :max-height="320"
+          :max-height="340"
         />
       </section>
 
       <section class="doc-card">
-        <h3>请求参数契约</h3>
+        <div class="doc-card-head">请求参数契约</div>
         <div class="table-wrap">
           <table class="doc-table">
             <thead>
@@ -114,12 +114,12 @@ const snippetText = computed(() =>
             </thead>
             <tbody>
               <tr v-for="row in requestRows" :key="row[0]">
-                <td><code>{{ row[0] }}</code></td>
+                <td><code class="code-field">{{ row[0] }}</code></td>
                 <td>
                   <span class="tier-tag" :class="{ primary: row[1] === '主要' }">{{ row[1] }}</span>
                 </td>
-                <td><code>{{ row[2] }}</code></td>
-                <td><code>{{ row[3] }}</code></td>
+                <td><code class="code-meta">{{ row[2] }}</code></td>
+                <td><code class="code-meta">{{ row[3] }}</code></td>
                 <td>{{ row[4] }}</td>
               </tr>
             </tbody>
@@ -128,7 +128,7 @@ const snippetText = computed(() =>
       </section>
 
       <section v-for="cap in spec.capabilities" :key="cap.title" class="doc-card">
-        <h3>{{ cap.title }}</h3>
+        <div class="doc-card-head">{{ cap.title }}</div>
         <div v-if="cap.type === 'matrix' && cap.columns && cap.rows" class="table-wrap">
           <table class="doc-table">
             <thead>
@@ -143,17 +143,21 @@ const snippetText = computed(() =>
             </tbody>
           </table>
         </div>
-        <div v-else-if="cap.type === 'tags' && cap.items" class="tag-cloud">
-          <span v-for="t in cap.items" :key="t" class="enum-chip">{{ t }}</span>
+        <div v-else-if="cap.type === 'tags' && cap.items" class="cap-body">
+          <div class="tag-cloud">
+            <span v-for="t in cap.items" :key="t" class="enum-chip">{{ t }}</span>
+          </div>
         </div>
-        <ul v-else-if="cap.type === 'notes' && cap.items" class="notes-list">
-          <li v-for="n in cap.items" :key="n">{{ n }}</li>
-        </ul>
+        <div v-else-if="cap.type === 'notes' && cap.items" class="cap-body">
+          <ul class="notes-list">
+            <li v-for="n in cap.items" :key="n">{{ n }}</li>
+          </ul>
+        </div>
       </section>
 
-      <section class="doc-card">
-        <h3>标准 JSON 响应结构示例</h3>
-        <MarkdownJsonBlock :value="spec.sampleResponse" lang="json" :max-height="340" />
+      <section class="doc-card padded">
+        <h3 class="card-sub-title">标准 JSON 响应结构示例</h3>
+        <MarkdownJsonBlock :value="spec.sampleResponse" lang="json" :max-height="360" />
       </section>
     </div>
   </div>
@@ -165,7 +169,8 @@ const snippetText = computed(() =>
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 18px 22px 32px;
+  padding: 28px 36px 40px;
+  background: var(--bg-page);
 }
 
 .doc-container {
@@ -173,61 +178,83 @@ const snippetText = computed(() =>
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 20px;
+}
+
+.endpoint-banner {
+  padding: 16px 20px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-panel);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .doc-card {
-  background: var(--bg-surface);
-  border: 1px solid var(--border-light);
+  background: var(--bg-page);
+  border: 1px solid var(--border-soft);
   border-radius: var(--radius-lg);
-  padding: 16px 18px;
-  box-shadow: var(--shadow-card);
+  overflow: hidden;
 }
 
-.doc-card h3 {
+.doc-card.padded {
+  padding: 18px 20px;
+}
+
+.doc-card-head {
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--bg-subtle);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.card-sub-title {
   margin: 0 0 12px;
   font-size: 14px;
-  font-weight: 700;
+  font-weight: 600;
+  color: var(--text-main);
 }
 
 .endpoint-bar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
+  gap: 10px;
 }
 
 .method-pill {
-  padding: 3px 9px;
-  border-radius: 6px;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
   background: var(--primary);
   color: #ffffff;
   font-family: var(--font-mono);
-  font-size: 11.5px;
-  font-weight: 700;
+  font-size: 12px;
+  font-weight: 600;
 }
 
 .endpoint-code {
   font-family: var(--font-mono);
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 14px;
+  font-weight: 500;
   color: var(--text-main);
+  word-break: break-all;
 }
 
 .meta-tag {
-  padding: 2px 9px;
+  padding: 3px 10px;
   border-radius: var(--radius-pill);
-  background: var(--bg-tint);
+  background: var(--bg-page);
   color: var(--text-secondary);
-  font-size: 11.5px;
-  font-weight: 600;
+  font-size: 12px;
+  font-weight: 500;
 }
 
 .doc-summary {
   margin: 0;
   color: var(--text-secondary);
-  font-size: 13px;
+  font-size: 13.5px;
 }
 
 .section-head {
@@ -236,11 +263,13 @@ const snippetText = computed(() =>
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin-bottom: 12px;
+  margin-bottom: 14px;
 }
 
 .section-head h3 {
   margin: 0;
+  font-size: 14px;
+  font-weight: 600;
 }
 
 .lang-tabs {
@@ -248,22 +277,23 @@ const snippetText = computed(() =>
   gap: 4px;
   padding: 3px;
   border-radius: var(--radius-pill);
-  background: var(--bg-tint);
+  background: var(--bg-panel);
 }
 
 .lang-btn {
-  height: 26px;
-  padding: 0 12px;
+  height: 28px;
+  padding: 0 13px;
   border-radius: var(--radius-pill);
-  font-size: 12px;
-  font-weight: 600;
+  font-size: 12.5px;
+  font-weight: 500;
   color: var(--text-secondary);
+  transition: background-color 0.14s ease, color 0.14s ease;
 }
 
 .lang-btn.active {
-  background: var(--bg-surface);
+  background: var(--bg-page);
   color: var(--primary);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
 }
 
 .table-wrap {
@@ -273,36 +303,60 @@ const snippetText = computed(() =>
 .doc-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12.5px;
+  font-size: 13.5px;
 }
 
 .doc-table th,
 .doc-table td {
-  padding: 8px 10px;
-  border-bottom: 1px solid var(--border-light);
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-soft);
   text-align: left;
   vertical-align: top;
 }
 
 .doc-table th {
   background: var(--bg-subtle);
-  font-weight: 700;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.doc-table tr:last-child td {
+  border-bottom: none;
+}
+
+.code-field {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-main);
+}
+
+.code-meta {
+  font-family: var(--font-mono);
+  font-size: 12px;
   color: var(--text-secondary);
 }
 
 .tier-tag {
-  display: inline-block;
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-  background: var(--bg-tint);
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  background: var(--bg-panel);
   color: var(--text-muted);
 }
 
 .tier-tag.primary {
   background: var(--primary-soft-bg);
   color: var(--primary);
+}
+
+.cap-body {
+  padding: 16px 18px;
 }
 
 .tag-cloud {
@@ -313,17 +367,25 @@ const snippetText = computed(() =>
 
 .enum-chip {
   padding: 3px 9px;
-  border-radius: 6px;
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-light);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-soft);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
+  color: var(--text-secondary);
 }
 
 .notes-list {
   margin: 0;
   padding-left: 18px;
   color: var(--text-secondary);
-  line-height: 1.7;
+  font-size: 13.5px;
+  line-height: 1.75;
+}
+
+@media (max-width: 760px) {
+  .api-doc-scroll {
+    padding: 18px 16px 28px;
+  }
 }
 </style>

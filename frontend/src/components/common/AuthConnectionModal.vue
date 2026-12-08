@@ -81,7 +81,9 @@ async function submit(): Promise<void> {
   position: fixed;
   inset: 0;
   z-index: 1100;
-  background: rgba(15, 23, 42, 0.45);
+  background: rgba(15, 23, 42, 0.44);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -89,39 +91,44 @@ async function submit(): Promise<void> {
 }
 
 .auth-dialog {
-  width: min(440px, 100%);
-  background: var(--bg-surface);
-  border-radius: var(--radius-lg);
-  padding: 20px 22px;
+  width: min(460px, 100%);
+  background: var(--bg-page);
+  border: 1px solid var(--border-soft);
+  border-radius: 26px;
+  padding: 24px 26px;
   box-shadow: var(--shadow-modal);
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 15px;
 }
 
 .auth-dialog h3 {
   margin: 0;
-  font-size: 16px;
+  font-size: 17px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
 }
 
 .auth-desc {
   margin: 0;
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--text-muted);
+  line-height: 1.55;
 }
 
 .auth-field {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  font-size: 12.5px;
-  font-weight: 600;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-main);
 }
 
 .auth-actions {
   display: flex;
   justify-content: flex-end;
-  gap: 8px;
-  margin-top: 4px;
+  gap: 10px;
+  margin-top: 6px;
 }
 </style>

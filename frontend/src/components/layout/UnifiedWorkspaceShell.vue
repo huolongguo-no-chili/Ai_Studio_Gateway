@@ -107,7 +107,7 @@ watch(
         data-testid="workspace-settings-col"
       >
         <div class="settings-fixed-head">
-          <span class="settings-title">参数配置</span>
+          <span class="settings-title">运行参数</span>
           <button
             type="button"
             class="reset-btn"
@@ -159,24 +159,24 @@ watch(
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 0 18px;
-  background: var(--bg-surface);
-  border-bottom: 1px solid var(--border-light);
+  gap: 14px;
+  padding: 0 24px;
+  background: var(--bg-page);
+  border-bottom: 1px solid var(--border-soft);
   white-space: nowrap;
 }
 
 .ws-brand {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   min-width: 0;
   flex: 1;
 }
 
 .ws-logo {
-  width: 28px;
-  height: 28px;
+  width: 32px;
+  height: 32px;
   object-fit: contain;
   flex-shrink: 0;
 }
@@ -193,23 +193,25 @@ watch(
 
 .ws-name {
   margin: 0;
-  font-size: 15px;
-  font-weight: 700;
+  font-size: 17px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  color: var(--text-main);
   white-space: nowrap;
 }
 
 .ws-tag {
-  padding: 1px 8px;
+  padding: 2px 9px;
   border-radius: var(--radius-pill);
   background: var(--primary-soft-bg);
   color: var(--primary);
-  font-size: 11px;
-  font-weight: 600;
+  font-size: 11.5px;
+  font-weight: 500;
   white-space: nowrap;
 }
 
 .ws-repo {
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -221,36 +223,42 @@ watch(
   align-items: center;
   flex: 1;
   min-width: 0;
-  gap: 12px;
+  gap: 14px;
 }
 
 .ws-top-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   flex-shrink: 0;
 }
 
 .view-seg {
   display: inline-flex;
   padding: 3px;
+  gap: 2px;
   border-radius: var(--radius-pill);
-  background: var(--bg-tint);
+  background: var(--bg-panel);
 }
 
 .seg-btn {
-  height: 28px;
-  padding: 0 12px;
+  height: 30px;
+  padding: 0 15px;
   border-radius: var(--radius-pill);
-  font-size: 12px;
-  font-weight: 600;
+  font-size: 13px;
+  font-weight: 500;
   color: var(--text-secondary);
+  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.seg-btn:hover:not(.active) {
+  color: var(--text-main);
 }
 
 .seg-btn.active {
-  background: var(--bg-surface);
+  background: var(--bg-page);
   color: var(--primary);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
 }
 
 .drawer-toggle-btn {
@@ -261,6 +269,7 @@ watch(
   flex: 1;
   min-height: 0;
   overflow: hidden;
+  background: var(--bg-page);
 }
 
 .ws-body {
@@ -270,6 +279,7 @@ watch(
   display: grid;
   grid-template-columns: minmax(0, 1fr) var(--settings-width);
   overflow: hidden;
+  background: var(--bg-page);
 }
 
 .ws-stage-col {
@@ -277,6 +287,7 @@ watch(
   min-height: 0;
   height: 100%;
   overflow: hidden;
+  background: var(--bg-page);
 }
 
 .ws-settings-col {
@@ -284,30 +295,41 @@ watch(
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  background: var(--bg-surface);
-  border-left: 1px solid var(--border-light);
+  background: var(--bg-subtle);
+  border-left: 1px solid var(--border-soft);
   overflow: hidden;
 }
 
 .settings-fixed-head {
-  height: 44px;
+  height: 48px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 18px;
-  border-bottom: 1px solid var(--border-light);
+  padding: 0 20px;
+  border-bottom: 1px solid var(--border-soft);
   background: var(--bg-subtle);
 }
 
 .settings-title {
-  font-size: 13px;
-  font-weight: 700;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-main);
 }
 
 .reset-btn {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: transparent;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.reset-btn:hover {
+  background: var(--bg-panel);
   color: var(--primary);
 }
 
@@ -318,7 +340,7 @@ watch(
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 16px 18px 36px;
+  padding: 18px 20px 36px;
 }
 
 .drawer-backdrop {
@@ -340,9 +362,9 @@ watch(
     top: 0;
     right: 0;
     bottom: 0;
-    width: min(340px, 100%);
+    width: min(346px, 100%);
     z-index: 40;
-    box-shadow: -12px 0 32px rgba(15, 23, 42, 0.14);
+    box-shadow: -12px 0 36px rgba(15, 23, 42, 0.14);
     transform: translateX(100%);
     transition: transform 0.2s ease;
   }
@@ -356,16 +378,18 @@ watch(
     position: absolute;
     inset: 0;
     z-index: 30;
-    background: rgba(15, 23, 42, 0.25);
+    background: rgba(15, 23, 42, 0.26);
+    backdrop-filter: blur(2px);
   }
 }
 
 @media (max-width: 900px) {
-  .ws-topbar { gap: 6px; padding: 0 6px; }
+  .ws-topbar { gap: 6px; padding: 0 8px; }
+  .ws-logo { width: 26px; height: 26px; }
   .ws-repo, .ws-tag { display: none; }
-  .ws-name { font-size: 13.5px; }
+  .ws-name { font-size: 14px; }
   .ws-top-actions { gap: 4px; }
-  .seg-btn, .drawer-toggle-btn { padding: 0 8px; }
+  .seg-btn, .drawer-toggle-btn { padding: 0 9px; font-size: 12px; }
 }
 
 @media (max-width: 700px) {

@@ -93,11 +93,14 @@ function handlePrimaryAction(): void {
 
 <template>
   <div class="stage-shell">
-    <!-- 1. 上方结果视窗 ResultViewport (flex: 1, min-height: 0, object-fit: contain 一屏看全) -->
+    <!-- 1. 上方结果视窗 ResultViewport (纯白居中聚焦画布，object-fit: contain 一屏看全) -->
     <div class="result-viewport" data-testid="result-viewport">
-      <!-- 运行 / 排队态 -->
+      <!-- 运行 / 排队态：Gemini 三色流光条 -->
       <div v-if="task && (task.status === 'queued' || task.status === 'running')" class="state-box">
-        <div class="pulse-ring"></div>
+        <div class="empty-logo-ring">
+          <img :src="spec.logo" :alt="spec.shortName" class="empty-logo" />
+        </div>
+        <div class="gemini-loader-bar"></div>
         <div class="state-title">
           {{ task.status === 'queued' ? '正在等待单卡执行权...' : task.progress?.stage || 'GPU 正在渲染中...' }}
         </div>
@@ -108,7 +111,7 @@ function handlePrimaryAction(): void {
           <span v-if="typeof task.progress?.progress_pct === 'number'">
             进度 {{ Math.round(task.progress.progress_pct) }}% ·
           </span>
-          <span>已耗时 {{ task.elapsed_sec ?? 0 }}s</span>
+          <span class="timer-mono">{{ task.elapsed_sec ?? 0 }}s</span>
           <button type="button" class="text-link" @click="ws.openTaskDetail(task.task_id)">
             查看任务详情
           </button>
@@ -226,9 +229,11 @@ function handlePrimaryAction(): void {
         </button>
       </div>
 
-      <!-- 空态：精选灵感示例 -->
+      <!-- 空态：Gemini 签名渐变欢迎 + 柔和灵感示例胶囊 -->
       <div v-else class="empty-stage">
-        <img :src="spec.logo" :alt="spec.shortName" class="empty-logo" />
+        <div class="empty-logo-ring">
+          <img :src="spec.logo" :alt="spec.shortName" class="empty-logo" />
+        </div>
         <h3 class="empty-title">{{ spec.shortName }} · {{ spec.tag }}</h3>
         <p class="empty-desc">{{ spec.emptyHint }}</p>
         <div v-if="spec.starters.length" class="starter-chips">
@@ -239,84 +244,86 @@ function handlePrimaryAction(): void {
             class="starter-btn"
             @click="form.prompt = st.text"
           >
-            灵感示例：{{ st.title }}
+            {{ st.title }}
           </button>
         </div>
       </div>
     </div>
 
-    <!-- 2. 下方固定吸底输入坞 ComposerDock (永远钉在底部同一位置) -->
+    <!-- 2. 下方 Gemini 悬浮大圆角创作坞 ComposerDock -->
     <div class="composer-dock" data-testid="composer-dock">
-      <div v-if="modelId === 'minimax_h3'" class="attach-strip">
-        <div class="frame-slot">
+      <div class="composer-card">
+        <div v-if="modelId === 'minimax_h3'" class="attach-strip">
+          <div class="frame-slot">
+            <MediaPicker
+              :accept-mime="{ 'image/*': ['.png', '.jpg', '.jpeg', '.webp'] }"
+              :label="mBag.firstFrame ? `首帧: ${mBag.firstFrame.name}` : '首帧图 (可选)'"
+              @picked="onPickFirstFrame"
+            />
+            <span v-if="mBag.firstFrame" class="chip-preview">
+              <img v-if="mBag.firstFrame.previewUrl" :src="mBag.firstFrame.previewUrl" alt="" class="chip-thumb" />
+              <button type="button" class="clear-tag" @click="mBag.firstFrame = null">移除</button>
+            </span>
+          </div>
+
+          <div class="frame-slot">
+            <MediaPicker
+              :accept-mime="{ 'image/*': ['.png', '.jpg', '.jpeg', '.webp'] }"
+              :label="mBag.lastFrame ? `尾帧: ${mBag.lastFrame.name}` : '尾帧图 (可选)'"
+              @picked="onPickLastFrame"
+            />
+            <span v-if="mBag.lastFrame" class="chip-preview">
+              <img v-if="mBag.lastFrame.previewUrl" :src="mBag.lastFrame.previewUrl" alt="" class="chip-thumb" />
+              <button type="button" class="clear-tag" @click="mBag.lastFrame = null">移除</button>
+            </span>
+          </div>
+        </div>
+
+        <div v-else class="attach-strip">
           <MediaPicker
+            multiple
             :accept-mime="{ 'image/*': ['.png', '.jpg', '.jpeg', '.webp'] }"
-            :label="mBag.firstFrame ? `首帧: ${mBag.firstFrame.name}` : '首帧图 (可选)'"
-            @picked="onPickFirstFrame"
+            :label="`添加参考图 (${mBag.referenceImages.length}/10)`"
+            @picked="onPickRefs"
           />
-          <span v-if="mBag.firstFrame" class="chip-preview">
-            <img v-if="mBag.firstFrame.previewUrl" :src="mBag.firstFrame.previewUrl" alt="" class="chip-thumb" />
-            <button type="button" class="clear-tag" @click="mBag.firstFrame = null">移除</button>
-          </span>
+          <div
+            v-for="(refItem, idx) in mBag.referenceImages"
+            :key="refItem.id"
+            class="ref-pill"
+          >
+            <img v-if="refItem.previewUrl" :src="refItem.previewUrl" alt="" class="chip-thumb" />
+            <span class="ref-tag">&lt;ref_image_{{ idx }}&gt;</span>
+            <span class="ref-name">{{ refItem.name }}</span>
+            <button type="button" class="ref-del" @click="removeRef(refItem.id)">移除</button>
+          </div>
         </div>
 
-        <div class="frame-slot">
-          <MediaPicker
-            :accept-mime="{ 'image/*': ['.png', '.jpg', '.jpeg', '.webp'] }"
-            :label="mBag.lastFrame ? `尾帧: ${mBag.lastFrame.name}` : '尾帧图 (可选)'"
-            @picked="onPickLastFrame"
-          />
-          <span v-if="mBag.lastFrame" class="chip-preview">
-            <img v-if="mBag.lastFrame.previewUrl" :src="mBag.lastFrame.previewUrl" alt="" class="chip-thumb" />
-            <button type="button" class="clear-tag" @click="mBag.lastFrame = null">移除</button>
-          </span>
+        <div class="prompt-row">
+          <textarea
+            v-model="form.prompt as string"
+            class="prompt-input"
+            rows="2"
+            :placeholder="
+              modelId === 'minimax_h3'
+                ? '输入画面动作、运镜与环境音效描述（Ctrl + Enter 提交）...'
+                : '输入画面描述或多图融合指令，如将 <ref_image_0> 主体置于雨夜街头...'
+            "
+            @keydown.ctrl.enter.prevent="handlePrimaryAction"
+          ></textarea>
+
+          <button
+            type="button"
+            class="primary-exec-btn"
+            :class="{
+              'is-stop': isRunning,
+              'is-unready': !isRunning && !modelStatus?.in_vram,
+            }"
+            data-testid="primary-run-btn"
+            @click="handlePrimaryAction"
+          >
+            {{ ws.getRunButtonLabel(modelId, Boolean(modelStatus?.in_vram)) }}
+          </button>
         </div>
-      </div>
-
-      <div v-else class="attach-strip">
-        <MediaPicker
-          multiple
-          :accept-mime="{ 'image/*': ['.png', '.jpg', '.jpeg', '.webp'] }"
-          :label="`添加参考图 (${mBag.referenceImages.length}/10)`"
-          @picked="onPickRefs"
-        />
-        <div
-          v-for="(refItem, idx) in mBag.referenceImages"
-          :key="refItem.id"
-          class="ref-pill"
-        >
-          <img v-if="refItem.previewUrl" :src="refItem.previewUrl" alt="" class="chip-thumb" />
-          <span class="ref-tag">&lt;ref_image_{{ idx }}&gt;</span>
-          <span class="ref-name">{{ refItem.name }}</span>
-          <button type="button" class="ref-del" @click="removeRef(refItem.id)">移除</button>
-        </div>
-      </div>
-
-      <div class="prompt-row">
-        <textarea
-          v-model="form.prompt as string"
-          class="prompt-input"
-          rows="2"
-          :placeholder="
-            modelId === 'minimax_h3'
-              ? '输入画面动作、运镜与环境音效描述（Ctrl + Enter 提交）...'
-              : '输入画面描述或多图融合指令，如将 <ref_image_0> 主体置于雨夜街头...'
-          "
-          @keydown.ctrl.enter.prevent="handlePrimaryAction"
-        ></textarea>
-
-        <button
-          type="button"
-          class="primary-exec-btn"
-          :class="{
-            'is-stop': isRunning,
-            'is-unready': !isRunning && !modelStatus?.in_vram,
-          }"
-          data-testid="primary-run-btn"
-          @click="handlePrimaryAction"
-        >
-          {{ ws.getRunButtonLabel(modelId, Boolean(modelStatus?.in_vram)) }}
-        </button>
       </div>
     </div>
   </div>
@@ -328,8 +335,7 @@ function handlePrimaryAction(): void {
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  gap: 12px;
-  padding: 14px 16px;
+  background: var(--bg-page);
 }
 
 .result-viewport {
@@ -337,16 +343,18 @@ function handlePrimaryAction(): void {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-light);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-card);
+  background: var(--bg-page);
   overflow: hidden;
 }
 
 .media-canvas-wrap {
+  max-width: 880px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 20px 28px 12px;
   display: flex;
   flex-direction: column;
+  gap: 14px;
   height: 100%;
   min-height: 0;
 }
@@ -356,10 +364,7 @@ function handlePrimaryAction(): void {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 9px 14px;
-  border-bottom: 1px solid var(--border-light);
-  background: var(--bg-subtle);
+  gap: 10px;
   flex-shrink: 0;
 }
 
@@ -372,18 +377,19 @@ function handlePrimaryAction(): void {
 }
 
 .info-chip {
-  padding: 2px 9px;
+  padding: 3px 10px;
   border-radius: var(--radius-pill);
-  background: #e9eef7;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
+  background: var(--bg-panel);
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  font-size: 12.5px;
   color: var(--text-secondary);
 }
 
 .ephemeral-tip {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--warn);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .media-frame {
@@ -393,7 +399,9 @@ function handlePrimaryAction(): void {
   align-items: center;
   justify-content: center;
   padding: 12px;
-  background: #f5f8fd;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-soft);
+  background: var(--bg-subtle);
   overflow: hidden;
 }
 
@@ -412,56 +420,75 @@ function handlePrimaryAction(): void {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  padding: 8px 12px;
-  border-top: 1px solid var(--border-light);
-  background: var(--bg-surface);
   flex-shrink: 0;
 }
 
 .thumb-item {
-  height: 26px;
-  padding: 0 12px;
+  height: 30px;
+  padding: 0 14px;
   border-radius: var(--radius-pill);
-  border: 1px solid var(--border-light);
-  background: var(--bg-subtle);
-  font-size: 12px;
-  font-weight: 600;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-page);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.thumb-item:hover {
+  background: var(--bg-panel);
 }
 
 .thumb-item.active {
-  background: var(--primary);
-  border-color: var(--primary);
-  color: #ffffff;
+  background: var(--primary-soft);
+  border-color: transparent;
+  color: var(--accent-on-soft);
 }
 
 .state-box,
 .empty-stage {
   margin: auto;
-  max-width: 560px;
-  padding: 24px;
+  max-width: 660px;
+  padding: 28px 24px;
   text-align: center;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 14px;
+}
+
+.empty-logo-ring {
+  width: 66px;
+  height: 66px;
+  border-radius: 20px;
+  background: var(--bg-panel);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .empty-logo {
-  width: 44px;
-  height: 44px;
+  width: 36px;
+  height: 36px;
   object-fit: contain;
 }
 
 .empty-title {
-  margin: 4px 0 0;
-  font-size: 16px;
-  font-weight: 700;
+  margin: 0;
+  font-size: 26px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  background: var(--gemini-grad);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
 }
 
 .empty-desc {
   margin: 0;
-  font-size: 13px;
+  font-size: 14px;
   color: var(--text-muted);
+  max-width: 500px;
 }
 
 .starter-chips {
@@ -469,49 +496,38 @@ function handlePrimaryAction(): void {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 8px;
+  gap: 10px;
 }
 
 .starter-btn {
-  height: 30px;
-  padding: 0 12px;
+  padding: 9px 16px;
   border-radius: var(--radius-pill);
-  border: 1px solid #c5d6f5;
-  background: var(--primary-soft-bg);
-  color: var(--primary);
-  font-size: 12px;
-  font-weight: 600;
+  border: 1px solid var(--border-soft);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.12s ease;
 }
 
 .starter-btn:hover {
-  background: var(--primary-soft);
-}
-
-.pulse-ring {
-  width: 34px;
-  height: 34px;
-  border-radius: 50%;
-  border: 3px solid var(--primary-soft);
-  border-top-color: var(--primary);
-  animation: spin 0.9s linear infinite;
-}
-
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
+  background: var(--primary-soft-bg);
+  border-color: #c2d7f8;
+  color: var(--accent-on-soft);
+  transform: translateY(-1px);
 }
 
 .state-title {
-  font-size: 14px;
-  font-weight: 700;
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--text-main);
 }
 
 .inline-prog-track {
   width: 240px;
-  height: 6px;
+  height: 5px;
   border-radius: 999px;
-  background: var(--bg-tint);
+  background: var(--bg-panel);
   overflow: hidden;
 }
 
@@ -524,33 +540,58 @@ function handlePrimaryAction(): void {
 .state-meta {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 12px;
+  gap: 10px;
+  font-size: 13px;
   color: var(--text-muted);
+}
+
+.timer-mono {
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-main);
 }
 
 .text-link {
   color: var(--primary);
-  font-weight: 600;
+  font-weight: 500;
   text-decoration: underline;
 }
 
 .err-msg {
   margin: 0;
-  font-size: 13px;
+  padding: 12px 16px;
+  border-radius: var(--radius-md);
+  background: var(--danger-bg);
+  font-size: 13.5px;
   color: var(--danger);
+  max-width: 560px;
 }
 
+/* Gemini 底部悬浮大圆角创作坞 */
 .composer-dock {
   flex-shrink: 0;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-light);
-  border-radius: var(--radius-lg);
-  padding: 10px 12px;
-  box-shadow: var(--shadow-card);
+  padding: 10px 28px 20px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0) 0%, #ffffff 28%);
+}
+
+.composer-card {
+  max-width: 860px;
+  width: 100%;
+  margin: 0 auto;
+  background: var(--bg-panel);
+  border-radius: var(--radius-xl);
+  padding: 14px 18px 13px;
+  box-shadow: var(--shadow-float);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
+  transition: background-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.composer-card:focus-within {
+  background: var(--bg-page);
+  box-shadow: var(--shadow-focus);
 }
 
 .attach-strip {
@@ -568,74 +609,92 @@ function handlePrimaryAction(): void {
 }
 
 .chip-thumb {
-  width: 22px;
-  height: 22px;
-  border-radius: 5px;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
   object-fit: cover;
-  border: 1px solid var(--border-light);
+  border: 1px solid var(--border-soft);
 }
 
 .clear-tag,
 .ref-del {
   height: 24px;
-  padding: 0 8px;
+  padding: 0 9px;
   border-radius: var(--radius-pill);
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.clear-tag:hover,
+.ref-del:hover {
   background: var(--danger-bg);
   color: var(--danger);
-  font-size: 11px;
-  font-weight: 600;
 }
 
 .ref-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 8px;
-  border-radius: var(--radius-pill);
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-light);
-  font-size: 11.5px;
+  gap: 7px;
+  height: 32px;
+  padding: 0 8px 0 6px;
+  border-radius: 14px;
+  background: var(--bg-page);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  font-size: 12px;
 }
 
 .ref-tag {
   font-family: var(--font-mono);
-  font-weight: 700;
+  font-weight: 600;
   color: var(--primary);
 }
 
 .ref-name {
-  max-width: 110px;
+  max-width: 115px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: var(--text-main);
 }
 
 .prompt-row {
   display: flex;
   align-items: flex-end;
-  gap: 10px;
+  gap: 12px;
 }
 
-/* 方案 3.1：限高 max-height: 132px 内部滚动，禁拖拽撑爆页面 */
+/* 限高 max-height: 132px 内部滚动，透明融入悬浮创作卡 */
 .prompt-input {
   flex: 1;
   min-width: 0;
-  min-height: 54px;
+  min-height: 52px;
   max-height: 132px;
   overflow-y: auto;
   resize: none;
-  border: 1px solid var(--border-light);
-  border-radius: var(--radius-md);
-  padding: 8px 11px;
-  font-size: 13px;
-  line-height: 1.45;
-  background: var(--bg-subtle);
+  border: none;
+  outline: none;
+  padding: 4px 2px;
+  font-size: 15px;
+  line-height: 1.6;
+  color: var(--text-main);
+  background: transparent;
 }
 
-.prompt-input:focus {
-  outline: none;
-  background: var(--bg-surface);
-  border-color: var(--primary);
+.prompt-input::placeholder {
+  color: #80868b;
+}
+
+@media (max-width: 760px) {
+  .media-canvas-wrap {
+    padding: 14px 16px 10px;
+  }
+
+  .composer-dock {
+    padding: 8px 14px 14px;
+  }
 }
 </style>

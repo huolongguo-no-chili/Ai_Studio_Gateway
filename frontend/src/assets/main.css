@@ -1,53 +1,76 @@
-/* Google Gemini / Material 3 蓝白灰设计系统 + 100dvh 视口锁定架构 */
+/* Google Gemini / Google AI Studio Material 3 极简高级视觉体系 + 100dvh 视口锁定架构 */
 
 :root {
-  --bg-app: #f3f6fc;
+  /* 核心表面：纯白主画布 + 雾蓝灰柔和表面 */
+  --bg-page: #ffffff;
+  --bg-app: #ffffff;
   --bg-surface: #ffffff;
+  --bg-panel: #f0f4f9;
   --bg-subtle: #f8fafd;
-  --bg-tint: #edf2fa;
-  --bg-hover: #e9eef6;
+  --bg-tint: #f0f4f9;
+  --bg-hover: #e5ecf6;
 
-  --border-light: #e1e6ef;
-  --border-strong: #c7d0df;
+  --border-light: #eaeff6;
+  --border-soft: #eaeff6;
+  --border-strong: #dfe5ee;
 
-  --text-main: #1f1f1f;
-  --text-secondary: #444746;
-  --text-muted: #6e737b;
+  --text-main: #1f2328;
+  --text-secondary: #4a5058;
+  --text-muted: #656d76;
 
-  --primary: #0b57d0;
-  --primary-hover: #0842a0;
+  /* 统一 Google Blue 主色系 */
+  --primary: #1a73e8;
+  --primary-hover: #1557b0;
   --primary-soft: #d3e3fd;
-  --primary-soft-bg: #ecf3fe;
+  --primary-soft-bg: #e8f0fe;
+  --accent-on-soft: #041e49;
 
-  --ok: #146c2e;
-  --ok-bg: #e6f4ea;
-  --ok-border: #a8dab5;
+  /* Gemini 签名三色微光渐变（克制用于标题、Logo 与流光进度条） */
+  --gemini-grad: linear-gradient(90deg, #4285f4 0%, #7b61ff 52%, #d96570 100%);
 
-  --warn: #b06000;
+  /* 克制语义状态色 */
+  --ok: #1b6e39;
+  --ok-bg: #eaf5ee;
+  --ok-border: #c2e2cc;
+
+  --warn: #a15c07;
   --warn-bg: #fef7e0;
-  --warn-border: #fdd663;
+  --warn-border: #f5d68b;
 
-  --danger: #b3261e;
-  --danger-hover: #8c1d18;
-  --danger-bg: #fce8e6;
-  --danger-border: #f2b8b5;
+  --danger: #b82924;
+  --danger-hover: #961d19;
+  --danger-bg: #fceae8;
+  --danger-border: #f3c8c4;
+
+  /* Google Material Dark 暗底护眼代码色盘 */
+  --code-bg: #1e1f20;
+  --code-head: #28292a;
+  --code-fg: #e3e3e3;
 
   --rail-width: 92px;
   --topbar-height: 56px;
   --header-height: 60px;
-  --settings-width: 340px;
+  --settings-width: 346px;
 
-  --radius-sm: 8px;
-  --radius-md: 12px;
-  --radius-lg: 16px;
+  --radius-sm: 10px;
+  --radius-md: 16px;
+  --radius-lg: 22px;
+  --radius-xl: 28px;
   --radius-pill: 999px;
 
-  --shadow-card: 0 1px 3px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.03);
-  --shadow-modal: 0 20px 44px rgba(15, 23, 42, 0.18);
+  --shadow-card: 0 1px 3px rgba(15, 23, 42, 0.03);
+  --shadow-float: 0 2px 12px rgba(15, 23, 42, 0.05), 0 0 0 1px rgba(15, 23, 42, 0.04);
+  --shadow-focus: 0 6px 24px rgba(26, 115, 232, 0.12), 0 0 0 1.5px rgba(26, 115, 232, 0.35);
+  --shadow-modal: 0 24px 64px rgba(15, 23, 42, 0.2), 0 0 0 1px rgba(15, 23, 42, 0.04);
 
-  --font-sans: "Google Sans", "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC",
-    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-  --font-mono: "JetBrains Mono", "Fira Code", Consolas, "Courier New", monospace;
+  /* 跨平台无衬线字体栈：macOS 走 SF + PingFang SC，Windows 走 Segoe UI Variable + Microsoft YaHei UI */
+  --font-sans: "Google Sans", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text",
+    "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei",
+    "Noto Sans CJK SC", "Noto Sans SC", sans-serif;
+  /* 等宽字体栈显式追加现代中文无衬线回退，彻底避免 Windows 代码框内中文掉回锯齿宋体 */
+  --font-mono: "JetBrains Mono", "Cascadia Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas,
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC",
+    monospace;
 }
 
 *,
@@ -65,12 +88,14 @@ body,
   margin: 0;
   padding: 0;
   overflow: hidden;
-  background: var(--bg-app);
+  background: var(--bg-page);
   color: var(--text-main);
   font-family: var(--font-sans);
-  font-size: 13.5px;
-  line-height: 1.5;
+  font-size: 14px;
+  line-height: 1.6;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
 }
 
 button,
@@ -92,7 +117,12 @@ button:disabled {
   cursor: not-allowed;
 }
 
-/* 自定义细腻滚动条 */
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+/* 细腻滚动条 */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -103,35 +133,39 @@ button:disabled {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #cdd5e1;
+  background: #d5dce6;
   border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #aeb9ca;
+  background: #b4c0d0;
 }
 
-/* 通用按钮与胶囊 */
+/* 通用 Gemini / Material 3 胶囊按钮 */
 .btn-pill {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
   height: 34px;
-  padding: 0 14px;
+  padding: 0 15px;
   border-radius: var(--radius-pill);
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: 13px;
+  font-weight: 500;
   white-space: nowrap;
-  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
-  border: 1px solid var(--border-light);
-  background: var(--bg-surface);
-  color: var(--text-secondary);
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease,
+    box-shadow 0.14s ease, transform 0.1s ease;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-page);
+  color: var(--text-main);
 }
 
 .btn-pill:hover:not(:disabled) {
-  background: var(--bg-hover);
-  border-color: var(--border-strong);
+  background: var(--bg-panel);
+}
+
+.btn-pill:active:not(:disabled) {
+  transform: scale(0.985);
 }
 
 .btn-pill.primary {
@@ -143,12 +177,13 @@ button:disabled {
 .btn-pill.primary:hover:not(:disabled) {
   background: var(--primary-hover);
   border-color: var(--primary-hover);
+  box-shadow: 0 2px 8px rgba(26, 115, 232, 0.28);
 }
 
 .btn-pill.soft {
   background: var(--primary-soft-bg);
-  border-color: #c2d7fa;
-  color: var(--primary);
+  border-color: transparent;
+  color: var(--accent-on-soft);
 }
 
 .btn-pill.soft:hover:not(:disabled) {
@@ -166,28 +201,29 @@ button:disabled {
 }
 
 .btn-pill.danger-outline {
-  background: var(--bg-surface);
+  background: var(--danger-bg);
   border-color: var(--danger-border);
   color: var(--danger);
 }
 
 .btn-pill.danger-outline:hover:not(:disabled) {
-  background: var(--danger-bg);
+  background: #f9dad7;
+  border-color: #e9a7a1;
 }
 
 .btn-pill:disabled {
-  opacity: 0.55;
+  opacity: 0.45;
 }
 
-/* 状态徽标 */
+/* 语义状态徽章 */
 .status-badge {
   display: inline-flex;
   align-items: center;
   height: 24px;
   padding: 0 10px;
   border-radius: var(--radius-pill);
-  font-size: 11.5px;
-  font-weight: 600;
+  font-size: 12px;
+  font-weight: 500;
   white-space: nowrap;
 }
 
@@ -217,107 +253,130 @@ button:disabled {
 
 .status-badge.cancelled,
 .status-badge.muted {
-  background: var(--bg-tint);
-  color: var(--text-muted);
+  background: #eceff4;
+  color: #5c6573;
 }
 
-/* 规范化 Markdown JSON / 代码框 (.md-code-block) */
+/* Google Material Dark 暗底护眼 Markdown JSON / 代码框 (.md-code-block) */
 .md-code-block {
-  border: 1px solid #dde3ee;
   border-radius: var(--radius-md);
-  background: #f8fafd;
   overflow: hidden;
+  border: 1px solid #303236;
+  background: var(--code-bg);
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.08);
 }
 
 .md-code-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 34px;
-  padding: 0 12px;
-  background: #eef2f9;
-  border-bottom: 1px solid #dde3ee;
+  gap: 10px;
+  height: 40px;
+  padding: 0 14px;
+  background: var(--code-head);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
 }
 
 .md-code-lang {
   display: inline-flex;
   align-items: center;
-  height: 20px;
+  height: 22px;
   padding: 0 8px;
   border-radius: 6px;
-  background: #dce6f8;
-  color: var(--primary);
+  background: rgba(138, 180, 248, 0.16);
+  color: #8ab4f8;
+  border: 1px solid rgba(138, 180, 248, 0.25);
   font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 700;
+  font-weight: 600;
+  letter-spacing: 0.02em;
   text-transform: lowercase;
 }
 
 .md-code-copy {
-  height: 24px;
-  padding: 0 10px;
+  height: 28px;
+  padding: 0 13px;
   border-radius: var(--radius-pill);
-  border: 1px solid #cbd5e4;
-  background: #ffffff;
-  color: var(--text-secondary);
-  font-size: 11.5px;
-  font-weight: 600;
+  border: 1px solid #444746;
+  background: transparent;
+  color: #e3e3e3;
+  font-size: 12px;
+  font-weight: 500;
+  transition: background-color 0.14s ease;
 }
 
 .md-code-copy:hover {
-  background: var(--primary-soft-bg);
-  color: var(--primary);
-  border-color: #aac8f7;
+  background: #3c4043;
 }
 
 .md-code-pre {
   margin: 0;
-  padding: 12px 14px;
+  padding: 15px 18px;
   overflow-x: auto;
   max-height: 360px;
   overflow-y: auto;
   font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.55;
-  color: #1e293b;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--code-fg);
   white-space: pre;
+  tab-size: 2;
 }
 
+/* Google Material Dark 护眼语法高亮 */
 .md-code-pre .tok-key {
-  color: #0b57d0;
-  font-weight: 600;
+  color: #8ab4f8;
 }
 
 .md-code-pre .tok-str {
-  color: #146c2e;
+  color: #a8dab5;
 }
 
 .md-code-pre .tok-num {
-  color: #b06000;
+  color: #fdd663;
 }
 
 .md-code-pre .tok-bool {
-  color: #7c3aed;
-  font-weight: 600;
+  color: #c58af9;
 }
 
 .md-code-pre .tok-null {
-  color: #64748b;
-  font-style: italic;
+  color: #f28b82;
 }
 
-/* 输入框统一美化 */
+/* 输入框统一美化（老版 12px 大圆角舒展手感） */
 .m3-input,
 .m3-select,
 .m3-textarea {
   width: 100%;
-  border: 1px solid var(--border-light);
-  border-radius: var(--radius-sm);
-  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--bg-page);
   color: var(--text-main);
-  padding: 7px 10px;
-  font-size: 12.5px;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  padding: 9px 12px;
+  font-size: 13.5px;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.m3-input,
+.m3-select {
+  height: 40px;
+}
+
+.m3-select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 32px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%235f6368' stroke-width='2'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  cursor: pointer;
+}
+
+.m3-input::placeholder,
+.m3-textarea::placeholder {
+  font-family: var(--font-sans);
+  color: #8b949e;
 }
 
 .m3-input:focus,
@@ -325,52 +384,97 @@ button:disabled {
 .m3-textarea:focus {
   outline: none;
   border-color: var(--primary);
-  box-shadow: 0 0 0 3px rgba(11, 87, 208, 0.12);
+  box-shadow: 0 0 0 3px var(--primary-soft-bg);
 }
 
 .m3-textarea {
   resize: vertical;
-  min-height: 68px;
+  min-height: 76px;
 }
 
-/* 统一工作台右下角定宽运行 / 停止原位切换主按钮（方案 3.2：空闲蓝底，运行中红色描边 + 实时百分比） */
+/* 统一工作台右下角定宽圆润运行 / 停止原位主按钮（Gemini 全胶囊风格） */
 .primary-exec-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 136px;
+  min-width: 132px;
   height: 38px;
-  padding: 0 16px;
+  padding: 0 20px;
   flex-shrink: 0;
-  border-radius: var(--radius-md);
-  border: 1.5px solid var(--primary);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--primary);
   background: var(--primary);
   color: #ffffff;
-  font-size: 13px;
-  font-weight: 700;
+  font-size: 13.5px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease,
+    box-shadow 0.14s ease, transform 0.1s ease;
 }
 
 .primary-exec-btn:hover {
   background: var(--primary-hover);
   border-color: var(--primary-hover);
+  box-shadow: 0 2px 8px rgba(26, 115, 232, 0.3);
+}
+
+.primary-exec-btn:active {
+  transform: scale(0.985);
 }
 
 .primary-exec-btn.is-stop {
   background: var(--danger-bg);
-  border-color: var(--danger);
+  border-color: var(--danger-border);
   color: var(--danger);
 }
 
 .primary-exec-btn.is-stop:hover {
-  background: var(--danger);
-  color: #ffffff;
+  background: #f9dad7;
+  border-color: #e9a7a1;
+  box-shadow: none;
 }
 
 .primary-exec-btn.is-unready {
-  background: #e2eaf6;
-  border-color: #c6d4ea;
-  color: #41536f;
+  background: #e8eef7;
+  border-color: #d0dceb;
+  color: var(--text-secondary);
+}
+
+.primary-exec-btn.is-unready:hover {
+  background: #dde7f5;
+  border-color: #bfd0e6;
+  box-shadow: none;
+}
+
+/* Gemini 签名三色流光加载条 */
+.gemini-loader-bar {
+  width: 240px;
+  height: 5px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #e8f0fe 0%, #4285f4 35%, #7b61ff 65%, #e8f0fe 100%);
+  background-size: 200% 100%;
+  animation: geminiShimmer 1.4s linear infinite;
+}
+
+@keyframes geminiShimmer {
+  0% {
+    background-position: 100% 0;
+  }
+  100% {
+    background-position: -100% 0;
+  }
+}
+
+.gemini-title {
+  margin: 0;
+  font-size: 30px;
+  font-weight: 500;
+  letter-spacing: -0.025em;
+  background: var(--gemini-grad);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  display: inline-block;
+  line-height: 1.25;
 }

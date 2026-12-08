@@ -19,9 +19,9 @@ defineProps<{
 
 <style scoped>
 .ephemeral-notice {
-  padding: 14px 16px;
-  border-radius: var(--radius-md);
-  border: 1px dashed #cbd5e4;
+  padding: 18px 20px;
+  border-radius: var(--radius-lg);
+  border: 1px dashed #c8d3e3;
   background: var(--bg-subtle);
   color: var(--text-secondary);
 }
@@ -29,38 +29,38 @@ defineProps<{
 .notice-badge {
   display: inline-flex;
   align-items: center;
-  height: 22px;
-  padding: 0 9px;
+  height: 24px;
+  padding: 0 10px;
   border-radius: var(--radius-pill);
   background: var(--warn-bg);
   color: var(--warn);
-  font-size: 11.5px;
-  font-weight: 700;
-  margin-bottom: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  margin-bottom: 10px;
 }
 
 .notice-desc {
   margin: 0;
-  font-size: 12.5px;
-  line-height: 1.6;
+  font-size: 13px;
+  line-height: 1.65;
 }
 
 .notice-files {
-  margin-top: 8px;
+  margin-top: 10px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-muted);
 }
 
 .file-chip {
-  padding: 2px 7px;
-  border-radius: 6px;
-  background: #eef2f9;
+  padding: 3px 8px;
+  border-radius: 8px;
+  background: var(--bg-panel);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--text-main);
 }
 </style>

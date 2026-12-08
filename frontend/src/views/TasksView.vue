@@ -129,243 +129,272 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="tasks-page">
-    <!-- 固定 60px 筛选顶栏 -->
-    <header class="tasks-topbar">
-      <div class="topbar-left">
-        <h1 class="page-title">任务队列与历史审计账本</h1>
-        <span class="db-pill">PostgreSQL 持久化 · 共 {{ total }} 条</span>
-      </div>
+    <div class="tasks-inner">
+      <!-- 简洁宽敞 Gemini 风格页头（无二级压迫顶栏） -->
+      <header class="tasks-head">
+        <div class="head-left">
+          <div class="title-row">
+            <h1 class="gemini-title">任务队列</h1>
+            <span class="db-pill">PostgreSQL 持久化 · 共 {{ total }} 条</span>
+          </div>
+          <p class="head-sub">全部同步与异步模型推理记录自动落库，点击任务 ID 或「详情」查看产物与全链路时间线。</p>
+        </div>
 
-      <div class="filter-bar">
-        <select v-model="filterModel" class="m3-select filter-sel" @change="applyFilter">
-          <option value="">全部模型 (6)</option>
-          <option v-for="id in MODEL_ORDER" :key="id" :value="id">
-            {{ MODEL_SPECS[id].shortName }}
-          </option>
-        </select>
+        <div class="filter-bar">
+          <select v-model="filterModel" class="m3-select filter-sel" @change="applyFilter">
+            <option value="">全部模型 (6)</option>
+            <option v-for="id in MODEL_ORDER" :key="id" :value="id">
+              {{ MODEL_SPECS[id].shortName }}
+            </option>
+          </select>
 
-        <select v-model="filterStatus" class="m3-select filter-sel" @change="applyFilter">
-          <option value="">全部状态</option>
-          <option value="running">运行中</option>
-          <option value="queued">排队中</option>
-          <option value="succeeded">已完成</option>
-          <option value="failed">执行失败</option>
-          <option value="cancelled">已取消</option>
-        </select>
+          <select v-model="filterStatus" class="m3-select filter-sel" @change="applyFilter">
+            <option value="">全部状态</option>
+            <option value="running">运行中</option>
+            <option value="queued">排队中</option>
+            <option value="succeeded">已完成</option>
+            <option value="failed">执行失败</option>
+            <option value="cancelled">已取消</option>
+          </select>
 
-        <select v-model="filterMode" class="m3-select filter-sel" @change="applyFilter">
-          <option value="">全部模式</option>
-          <option value="async">异步队列 (async)</option>
-          <option value="sync">同步调用 (sync)</option>
-        </select>
+          <select v-model="filterMode" class="m3-select filter-sel" @change="applyFilter">
+            <option value="">全部模式</option>
+            <option value="async">异步队列 (async)</option>
+            <option value="sync">同步调用 (sync)</option>
+          </select>
 
-        <button type="button" class="btn-pill" :disabled="loading" @click="loadPage(false)">
-          {{ loading ? '刷新中...' : '刷新列表' }}
-        </button>
-      </div>
-    </header>
+          <button type="button" class="btn-pill" :disabled="loading" @click="loadPage(false)">
+            {{ loading ? '刷新中...' : '刷新列表' }}
+          </button>
+        </div>
+      </header>
 
-    <!-- 独立内滚表格主体 -->
-    <div class="table-viewport">
-      <table class="tasks-table" data-testid="tasks-table">
-        <thead>
-          <tr>
-            <th>任务 ID</th>
-            <th>所属模型</th>
-            <th>模式</th>
-            <th>状态</th>
-            <th>核心参数摘要</th>
-            <th>产物持久化状态</th>
-            <th>耗时</th>
-            <th>创建时间</th>
-            <th class="col-actions">操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-if="!tasks.length && !loading">
-            <td colspan="9" class="empty-cell">
-              暂无符合筛选条件的推理任务记录。发起任意同步或异步模型推理后将自动持久化至此。
-            </td>
-          </tr>
+      <!-- 独立内滚表格卡片主体 -->
+      <div class="table-viewport">
+        <table class="tasks-table" data-testid="tasks-table">
+          <thead>
+            <tr>
+              <th>任务 ID</th>
+              <th>所属模型</th>
+              <th>模式</th>
+              <th>状态</th>
+              <th>核心参数摘要</th>
+              <th>产物状态</th>
+              <th>耗时</th>
+              <th>创建时间</th>
+              <th class="col-actions">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="!tasks.length && !loading">
+              <td colspan="9" class="empty-cell">
+                暂无符合筛选条件的推理任务记录。发起任意同步或异步模型推理后将自动持久化至此。
+              </td>
+            </tr>
 
-          <tr v-for="t in tasks" :key="t.task_id">
-            <td>
-              <code class="tid-chip">{{ t.task_id.slice(0, 10) }}</code>
-            </td>
-            <td>
-              <div class="model-cell">
-                <img
-                  v-if="MODEL_SPECS[t.model]"
-                  :src="MODEL_SPECS[t.model].logo"
-                  :alt="t.model"
-                  class="mini-logo"
-                />
-                <span>{{ MODEL_SPECS[t.model]?.shortName || t.model }}</span>
-              </div>
-            </td>
-            <td>
-              <span class="mode-tag">{{ t.mode === 'sync' ? '同步' : '异步' }}</span>
-            </td>
-            <td>
-              <span class="status-badge" :class="t.status">
-                {{ statusLabels[t.status] || t.status }}
-                <template v-if="t.status === 'running' && typeof t.progress?.progress_pct === 'number'">
-                  {{ Math.round(t.progress.progress_pct) }}%
-                </template>
-              </span>
-            </td>
-            <td class="summary-cell" :title="summarizeTask(t)">
-              {{ summarizeTask(t) }}
-            </td>
-            <td>
-              <span v-if="!t.has_ephemeral_media" class="media-tag ok">结构化入库</span>
-              <span v-else-if="t.media_available" class="media-tag ready">临时媒体可下载</span>
-              <span v-else class="media-tag expired">会话已释放</span>
-            </td>
-            <td class="mono-cell">{{ t.elapsed_sec !== null && t.elapsed_sec !== undefined ? `${t.elapsed_sec}s` : '-' }}</td>
-            <td class="mono-cell">{{ formatTime(t.created_at) }}</td>
-            <td class="col-actions">
-              <div class="row-btns">
+            <tr v-for="t in tasks" :key="t.task_id">
+              <td>
                 <button
                   type="button"
-                  class="row-btn primary"
-                  data-testid="open-task-detail-btn"
+                  class="tid-link"
                   @click="ws.openTaskDetail(t.task_id)"
                 >
-                  详情
+                  {{ t.task_id.slice(0, 10) }}
                 </button>
-                <button
-                  v-if="t.status === 'queued' || t.status === 'running'"
-                  type="button"
-                  class="row-btn warn"
-                  @click="handleStop(t.task_id)"
-                >
-                  停止
-                </button>
-                <button
-                  v-else
-                  type="button"
-                  class="row-btn danger"
-                  @click="handleDelete(t)"
-                >
-                  删除
-                </button>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+              </td>
+              <td>
+                <div class="model-cell">
+                  <img
+                    v-if="MODEL_SPECS[t.model]"
+                    :src="MODEL_SPECS[t.model].logo"
+                    :alt="t.model"
+                    class="mini-logo"
+                  />
+                  <span>{{ MODEL_SPECS[t.model]?.shortName || t.model }}</span>
+                </div>
+              </td>
+              <td>
+                <span class="mode-tag" :class="{ sync: t.mode === 'sync' }">
+                  {{ t.mode === 'sync' ? '同步' : '异步' }}
+                </span>
+              </td>
+              <td>
+                <span class="status-badge" :class="t.status">
+                  {{ statusLabels[t.status] || t.status }}
+                  <template v-if="t.status === 'running' && typeof t.progress?.progress_pct === 'number'">
+                    {{ Math.round(t.progress.progress_pct) }}%
+                  </template>
+                </span>
+              </td>
+              <td class="summary-cell" :title="summarizeTask(t)">
+                {{ summarizeTask(t) }}
+              </td>
+              <td>
+                <span v-if="!t.has_ephemeral_media" class="media-tag ok">结构化入库</span>
+                <span v-else-if="t.media_available" class="media-tag ready">临时媒体可下载</span>
+                <span v-else class="media-tag expired">会话已释放</span>
+              </td>
+              <td class="mono-cell">{{ t.elapsed_sec !== null && t.elapsed_sec !== undefined ? `${t.elapsed_sec}s` : '-' }}</td>
+              <td class="mono-cell">{{ formatTime(t.created_at) }}</td>
+              <td class="col-actions">
+                <div class="row-btns">
+                  <button
+                    type="button"
+                    class="row-btn primary"
+                    data-testid="open-task-detail-btn"
+                    @click="ws.openTaskDetail(t.task_id)"
+                  >
+                    详情
+                  </button>
+                  <button
+                    v-if="t.status === 'queued' || t.status === 'running'"
+                    type="button"
+                    class="row-btn warn"
+                    @click="handleStop(t.task_id)"
+                  >
+                    停止
+                  </button>
+                  <button
+                    v-else
+                    type="button"
+                    class="row-btn danger"
+                    @click="handleDelete(t)"
+                  >
+                    删除
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- 底部标准分页栏（纯中文胶囊，零箭头按钮） -->
+      <footer class="pagination-bar" data-testid="tasks-pagination">
+        <div class="page-info">
+          共 <strong>{{ total }}</strong> 条持久化任务 · 第 <strong>{{ page }}</strong> / {{ totalPages }} 页
+        </div>
+
+        <div class="page-controls">
+          <select
+            v-model.number="pageSize"
+            class="m3-select size-sel"
+            @change="applyFilter"
+          >
+            <option :value="20">每页 20 条</option>
+            <option :value="50">每页 50 条</option>
+            <option :value="100">每页 100 条</option>
+          </select>
+
+          <button
+            type="button"
+            class="btn-pill"
+            :disabled="page <= 1"
+            @click="goPage(1)"
+          >
+            首页
+          </button>
+          <button
+            type="button"
+            class="btn-pill"
+            :disabled="page <= 1"
+            @click="goPage(page - 1)"
+          >
+            上一页
+          </button>
+          <button
+            type="button"
+            class="btn-pill"
+            :disabled="page >= totalPages"
+            @click="goPage(page + 1)"
+          >
+            下一页
+          </button>
+          <button
+            type="button"
+            class="btn-pill"
+            :disabled="page >= totalPages"
+            @click="goPage(totalPages)"
+          >
+            末页
+          </button>
+        </div>
+      </footer>
     </div>
-
-    <!-- 底部固定 48px 标准分页栏（纯中文胶囊，零箭头按钮） -->
-    <footer class="pagination-bar" data-testid="tasks-pagination">
-      <div class="page-info">
-        共 <strong>{{ total }}</strong> 条持久化任务 · 第 <strong>{{ page }}</strong> / {{ totalPages }} 页
-      </div>
-
-      <div class="page-controls">
-        <select
-          v-model.number="pageSize"
-          class="m3-select size-sel"
-          @change="applyFilter"
-        >
-          <option :value="20">每页 20 条</option>
-          <option :value="50">每页 50 条</option>
-          <option :value="100">每页 100 条</option>
-        </select>
-
-        <button
-          type="button"
-          class="btn-pill"
-          :disabled="page <= 1"
-          @click="goPage(1)"
-        >
-          首页
-        </button>
-        <button
-          type="button"
-          class="btn-pill"
-          :disabled="page <= 1"
-          @click="goPage(page - 1)"
-        >
-          上一页
-        </button>
-        <button
-          type="button"
-          class="btn-pill"
-          :disabled="page >= totalPages"
-          @click="goPage(page + 1)"
-        >
-          下一页
-        </button>
-        <button
-          type="button"
-          class="btn-pill"
-          :disabled="page >= totalPages"
-          @click="goPage(totalPages)"
-        >
-          末页
-        </button>
-      </div>
-    </footer>
   </div>
 </template>
 
 <style scoped>
 .tasks-page {
-  display: flex;
-  flex-direction: column;
   height: 100%;
   min-height: 0;
   overflow: hidden;
+  background: var(--bg-page);
+  padding: 26px 36px 20px;
 }
 
-.tasks-topbar {
-  height: var(--header-height);
+.tasks-inner {
+  max-width: 1120px;
+  height: 100%;
+  min-height: 0;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.tasks-head {
   flex-shrink: 0;
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   justify-content: space-between;
-  gap: 12px;
-  padding: 0 20px;
-  background: var(--bg-surface);
-  border-bottom: 1px solid var(--border-light);
+  gap: 16px;
+  flex-wrap: wrap;
 }
 
-.topbar-left {
+.head-left {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.title-row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
+  flex-wrap: wrap;
 }
 
-.page-title {
+.head-sub {
   margin: 0;
-  font-size: 16px;
-  font-weight: 700;
-  white-space: nowrap;
+  font-size: 13.5px;
+  color: var(--text-muted);
 }
 
 .db-pill {
-  padding: 2px 10px;
+  padding: 3px 11px;
   border-radius: var(--radius-pill);
   background: var(--ok-bg);
   color: var(--ok);
-  font-size: 11.5px;
-  font-weight: 600;
+  font-size: 12px;
+  font-weight: 500;
   white-space: nowrap;
 }
 
 .filter-bar {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
 .filter-sel {
   width: auto;
-  min-width: 132px;
+  min-width: 128px;
   height: 34px;
-  padding: 0 10px;
+  padding: 0 30px 0 12px;
+  border-radius: var(--radius-pill);
+  font-size: 13px;
 }
 
 .table-viewport {
@@ -373,17 +402,15 @@ onBeforeUnmount(() => {
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
-  margin: 14px 20px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-light);
+  background: var(--bg-page);
+  border: 1px solid var(--border-soft);
   border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-card);
 }
 
 .tasks-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12.5px;
+  font-size: 13px;
 }
 
 .tasks-table th {
@@ -391,53 +418,72 @@ onBeforeUnmount(() => {
   top: 0;
   z-index: 2;
   background: var(--bg-subtle);
-  border-bottom: 1px solid var(--border-light);
-  padding: 11px 12px;
+  border-bottom: 1px solid var(--border-soft);
+  padding: 12px 14px;
   text-align: left;
-  font-weight: 700;
-  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-muted);
   white-space: nowrap;
 }
 
 .tasks-table td {
-  padding: 10px 12px;
-  border-bottom: 1px solid #eef2f8;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border-soft);
   vertical-align: middle;
 }
 
-.tasks-table tbody tr:hover {
-  background: #f8fbff;
+.tasks-table tbody tr:last-child td {
+  border-bottom: none;
 }
 
-.tid-chip {
-  padding: 2px 7px;
-  border-radius: 6px;
-  background: var(--bg-tint);
+.tasks-table tbody tr:hover {
+  background: var(--bg-subtle);
+}
+
+.tid-link {
+  padding: 3px 7px;
+  margin-left: -7px;
+  border-radius: 7px;
+  color: var(--primary);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: background-color 0.14s ease;
+}
+
+.tid-link:hover {
+  background: var(--primary-soft-bg);
 }
 
 .model-cell {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  font-weight: 600;
+  gap: 8px;
+  font-weight: 500;
   white-space: nowrap;
 }
 
 .mini-logo {
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
   object-fit: contain;
 }
 
 .mode-tag {
-  padding: 2px 8px;
-  border-radius: 6px;
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-light);
-  font-size: 11px;
-  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.mode-tag.sync {
+  background: var(--primary-soft-bg);
+  color: var(--primary);
 }
 
 .summary-cell {
@@ -450,15 +496,15 @@ onBeforeUnmount(() => {
 
 .media-tag {
   display: inline-block;
-  padding: 2px 8px;
+  padding: 2px 9px;
   border-radius: var(--radius-pill);
-  font-size: 11px;
-  font-weight: 600;
+  font-size: 11.5px;
+  font-weight: 500;
   white-space: nowrap;
 }
 
 .media-tag.ok {
-  background: var(--bg-tint);
+  background: var(--bg-panel);
   color: var(--text-secondary);
 }
 
@@ -473,8 +519,9 @@ onBeforeUnmount(() => {
 }
 
 .mono-cell {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  font-size: 12.5px;
   color: var(--text-muted);
   white-space: nowrap;
 }
@@ -490,19 +537,25 @@ onBeforeUnmount(() => {
 }
 
 .row-btn {
-  height: 26px;
-  padding: 0 10px;
+  height: 28px;
+  padding: 0 11px;
   border-radius: var(--radius-pill);
-  font-size: 11.5px;
-  font-weight: 600;
-  border: 1px solid var(--border-light);
-  background: var(--bg-surface);
+  font-size: 12px;
+  font-weight: 500;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-page);
+  color: var(--text-secondary);
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
 .row-btn.primary {
   color: var(--primary);
-  border-color: #bdd4fb;
+  border-color: #bdd6fb;
   background: var(--primary-soft-bg);
+}
+
+.row-btn.primary:hover {
+  background: var(--primary-soft);
 }
 
 .row-btn.warn {
@@ -521,37 +574,45 @@ onBeforeUnmount(() => {
 }
 
 .empty-cell {
-  padding: 48px 20px !important;
+  padding: 52px 20px !important;
   text-align: center;
   color: var(--text-muted);
 }
 
 .pagination-bar {
-  height: 52px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 0 20px;
-  background: var(--bg-surface);
-  border-top: 1px solid var(--border-light);
+  flex-wrap: wrap;
+  padding-top: 2px;
 }
 
 .page-info {
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
 }
 
 .page-controls {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .size-sel {
   width: auto;
-  height: 32px;
-  padding: 0 8px;
+  height: 34px;
+  padding: 0 30px 0 12px;
+  border-radius: var(--radius-pill);
+  font-size: 13px;
+}
+
+@media (max-width: 760px) {
+  .tasks-page {
+    padding: 18px 16px 14px;
+  }
 }
 </style>

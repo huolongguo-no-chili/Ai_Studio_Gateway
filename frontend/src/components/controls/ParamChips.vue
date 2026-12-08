@@ -45,14 +45,14 @@ const emit = defineEmits<{
 
 <style scoped>
 .param-field {
-  margin-bottom: 14px;
+  margin-bottom: 18px;
 }
 
 .field-label {
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: 13.5px;
+  font-weight: 500;
   color: var(--text-main);
-  margin-bottom: 6px;
+  margin-bottom: 7px;
 }
 
 .chips-grid {
@@ -62,30 +62,33 @@ const emit = defineEmits<{
 }
 
 .chip-opt {
-  height: 30px;
-  padding: 0 11px;
+  height: 32px;
+  padding: 0 13px;
   border-radius: var(--radius-pill);
-  border: 1px solid var(--border-light);
-  background: var(--bg-subtle);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-page);
   color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 600;
-  transition: all 0.14s ease;
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
 .chip-opt:hover {
-  background: var(--bg-hover);
+  background: var(--bg-panel);
+  color: var(--text-main);
 }
 
 .chip-opt.active {
-  background: var(--primary-soft-bg);
-  border-color: var(--primary);
-  color: var(--primary);
+  background: var(--primary-soft);
+  border-color: transparent;
+  color: var(--accent-on-soft);
+  font-weight: 500;
 }
 
 .field-hint {
-  margin: 5px 0 0;
-  font-size: 11.5px;
+  margin: 6px 0 0;
+  font-size: 12px;
   color: var(--text-muted);
+  line-height: 1.45;
 }
 </style>
