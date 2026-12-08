@@ -20,6 +20,7 @@ from pathlib import Path
 from app.workers.owned_process import owned_command
 
 from app.config import settings
+from app.core import mountinfo
 from app.errors import GatewayError
 from app.schemas.common import DiskSyncStatus
 from app.workers.disk_transfer import (
@@ -36,24 +37,6 @@ from app.workers.disk_transfer import (
 
 _IDLE_SYNC_STATE = DiskSyncStatus().model_dump()
 _MIN_FREE_RESERVE_BYTES = 10 * 1024**3
-
-
-def _mounts():
-    table = Path("/proc/self/mountinfo")
-    if not table.is_file():
-        return {}
-
-    def path(value):
-        import re
-
-        return Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), value))
-
-    records = {}
-    for line in table.read_text().splitlines():
-        info, kind = line.split(" - ", 1)
-        fields = info.split()
-        records[path(fields[4])] = (fields[2], path(fields[3]), kind.split()[0])
-    return records
 
 
 def _backing(path, mounts):
@@ -81,7 +64,7 @@ def get_cache_root():
         or any(root.is_relative_to(p) or p.is_relative_to(root) for p in forbidden)
     ):
         raise GatewayError("unsafe_cache_root", "本地缓存目录与云盘、系统目录或软链接重叠", status_code=409)
-    mounts = _mounts()
+    mounts = mountinfo.read_mounts() or {}
     device, actual, kind = _backing(root, mounts)
     remote_types = ("fuse", "nfs", "cifs", "9p")
     if kind.startswith(remote_types):
@@ -98,24 +81,27 @@ def get_cache_root():
     return root
 
 
-def _child(root, name):
+def _child(root, name, mounts=None):
     if Path(name).name != name or name in (".", "..") or not name:
         raise ValueError("非法缓存目录名")
     path = root / name
-    if path.resolve() != path or path.is_mount() or any(m.is_relative_to(path) for m in _mounts()):
+    if mounts is None:
+        mounts = mountinfo.read_mounts()
+    if path.resolve() != path or mountinfo.has_mount(path, mounts, include_descendants=True):
         raise GatewayError("unsafe_cache_root", "缓存目标跨越软链接或挂载点", status_code=409)
     return path
 
 
 def _remove(root, name):
-    path = _child(root, name)
+    mounts = mountinfo.read_mounts()
+    path = _child(root, name, mounts)
     if not path.exists():
         return 0
     size = 0
     for folder, dirs, names in os.walk(path):
         for sub in dirs:
             target = Path(folder) / sub
-            if target.is_symlink() or target.is_mount():
+            if target.is_symlink() or mountinfo.has_mount(target, mounts):
                 raise GatewayError("unsafe_cache_root", "缓存树中存在嵌套挂载或链接", status_code=409)
         size += sum((Path(folder) / n).lstat().st_size for n in names)
     shutil.rmtree(path)
