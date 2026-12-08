@@ -138,6 +138,41 @@ def wait_ready(proc, record, base, seconds):
     raise RuntimeError(f"就绪检查超时 {last}")
 
 
+def _load_runtime_db_env():
+    extra = {}
+    for candidate in (
+        Path("/content/drive/MyDrive/AI_Studio/database.env"),
+        STATE / "database.env",
+        ROOT / ".env",
+    ):
+        if not candidate.is_file():
+            continue
+        for raw in candidate.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            extra[k.strip()] = v.strip().strip("'\"")
+    return extra
+
+
+def _ensure_frontend_built():
+    dist_index = ROOT / "frontend" / "dist" / "index.html"
+    if dist_index.is_file():
+        return
+    fe_dir = ROOT / "frontend"
+    if not (fe_dir / "package.json").is_file():
+        return
+    env = {**os.environ, "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD": "1"}
+    if not (fe_dir / "node_modules").is_dir():
+        subprocess.run(
+            ["npm", "--prefix", str(fe_dir), "install", "--no-audit", "--no-fund"],
+            check=True,
+            env=env,
+        )
+    subprocess.run(["npm", "--prefix", str(fe_dir), "run", "build"], check=True, env=env)
+
+
 def deploy():
     import fcntl
 
@@ -165,12 +200,15 @@ def deploy():
                 sock.bind(("127.0.0.1", port))
             except OSError as exc:
                 raise RuntimeError(f"端口 {port} 已有外来监听者，请核对归属") from exc
+        _ensure_frontend_built()
         record = dict(
             boot=uuid.uuid4().hex,
             port=port,
             commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         )
+        db_defaults = _load_runtime_db_env()
         env = {
+            **db_defaults,
             **os.environ,
             "API_KEY": key,
             "AI_STUDIO_BOOT_ID": record["boot"],

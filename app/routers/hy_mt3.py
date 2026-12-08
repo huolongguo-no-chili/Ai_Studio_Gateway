@@ -4,11 +4,10 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
-from fastapi import APIRouter, Depends, Request, Response, status
-from fastapi.concurrency import run_in_threadpool
+from fastapi import APIRouter, Depends, Request, Response
 
-from app.auth import build_base_url, verify_api_key
-from app.core.task_manager import task_manager
+from app.auth import verify_api_key
+from app.core.dispatcher import dispatch_parsed_inference, ensure_model_ready_unless_idempotent
 from app.schemas.hy_mt3 import HyMT3Request
 from app.services.hy_mt3 import hy_mt3_service
 
@@ -17,10 +16,8 @@ router = APIRouter(prefix="/api/v1/hy-mt3", tags=["Tencent Hy-MT3-7B"])
 
 @router.post("/translations", dependencies=[Depends(verify_api_key)])
 async def translate_text(req: HyMT3Request, request: Request, response: Response) -> Dict[str, Any]:
-    """
-    使用 tencent/Hy-MT3-7B 执行单条或批量多语种高质量翻译。
-    支持术语表锁定（glossary）、背景上下文（context）及完整采样超参。
-    """
+    """使用 tencent/Hy-MT3-7B 执行单条或批量多语种高质量翻译（结构化文本译文持久落库）。"""
+    await ensure_model_ready_unless_idempotent(request, "hy_mt3")
     count = len(req.texts) if req.texts else 1
     summary = {
         "source_lang": req.source_lang or "auto",
@@ -37,25 +34,13 @@ async def translate_text(req: HyMT3Request, request: Request, response: Response
         },
     }
 
-    base_url = build_base_url(request)
-    if req.sync:
-        return await run_in_threadpool(
-            task_manager.record_sync,
-            "hy_mt3",
-            lambda tid: hy_mt3_service.translate(req, task_id=tid),
-            summary,
-            "POST /api/v1/hy-mt3/translations",
-            request_details,
-            base_url,
-        )
-
-    response.status_code = status.HTTP_202_ACCEPTED
-    return await run_in_threadpool(
-        task_manager.submit,
-        model="hy_mt3",
-        fn=lambda tid: hy_mt3_service.translate(req, task_id=tid),
-        params_summary=summary,
-        base_url=base_url,
+    return await dispatch_parsed_inference(
+        request=request,
+        response=response,
+        model_id="hy_mt3",
         endpoint="POST /api/v1/hy-mt3/translations",
+        is_sync=req.sync,
+        summary=summary,
         request_details=request_details,
+        runner=lambda tid, _base_url: hy_mt3_service.translate(req, task_id=tid),
     )

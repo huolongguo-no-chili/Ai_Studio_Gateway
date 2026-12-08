@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Dict
 
-from fastapi import APIRouter, Depends, Request, Response, status
-from fastapi.concurrency import run_in_threadpool
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import PlainTextResponse
 
-from app.auth import build_base_url, verify_api_key
-from app.core.media import build_dual_openapi_extra, parse_dual_request
-from app.core.vram_manager import vram_manager
-from app.core.task_manager import task_manager, idempotency_key
+from app.auth import verify_api_key
+from app.core.dispatcher import dispatch_parsed_inference, parse_ready_dual_request
+from app.core.media import build_dual_openapi_extra
 from app.errors import GatewayError
 from app.schemas.qwen3_asr import Qwen3ASRRequest
 from app.services.qwen3_asr_client import qwen3_asr_client
@@ -28,14 +26,10 @@ router = APIRouter(prefix="/api/v1/qwen3-asr", tags=["Qwen3-ASR-1.7B"])
     ),
 )
 async def create_transcription(request: Request, response: Response) -> Any:
-    """
-    调用隔离环境下的 Qwen/Qwen3-ASR-1.7B 执行 30 语言 + 22 方言语音识别，
-    支持可选串联 ForcedAligner 时间轴及 json / text / srt / vtt 返回格式。
-    """
-    if not task_manager.known_key(idempotency_key(request)):
-        await run_in_threadpool(vram_manager.require_ready, "qwen3_asr")
-    req, single_files, _ = await parse_dual_request(
+    """调用隔离环境下的 Qwen/Qwen3-ASR-1.7B 执行 30 语言 + 22 方言语音识别（转写文本持久落库）。"""
+    req, single_files, _ = await parse_ready_dual_request(
         request,
+        "qwen3_asr",
         Qwen3ASRRequest,
         file_fields={"file": ".wav", "audio_file": ".wav"},
     )
@@ -54,20 +48,10 @@ async def create_transcription(request: Request, response: Response) -> Any:
     }
     request_details = {
         **req.model_dump(exclude_none=True),
-        "_resolved": {
-            "uploaded_file": uploaded is not None,
-        },
+        "_resolved": {"uploaded_file": uploaded is not None},
     }
 
-    if req.sync:
-        result = await run_in_threadpool(
-            task_manager.record_sync,
-            "qwen3_asr",
-            lambda tid: qwen3_asr_client.transcribe(req, uploaded, task_id=tid),
-            summary,
-            "POST /api/v1/qwen3-asr/transcriptions",
-            request_details,
-        )
+    def _format_sync(result: Dict[str, Any]) -> Any:
         if req.response_format == "text":
             return PlainTextResponse(result["text"])
         if req.response_format == "srt":
@@ -76,14 +60,14 @@ async def create_transcription(request: Request, response: Response) -> Any:
             return PlainTextResponse(result.get("vtt") or "")
         return result
 
-    response.status_code = status.HTTP_202_ACCEPTED
-    base_url = build_base_url(request)
-    return await run_in_threadpool(
-        task_manager.submit,
-        model="qwen3_asr",
-        fn=lambda tid: qwen3_asr_client.transcribe(req, uploaded, task_id=tid),
-        params_summary=summary,
-        base_url=base_url,
+    return await dispatch_parsed_inference(
+        request=request,
+        response=response,
+        model_id="qwen3_asr",
         endpoint="POST /api/v1/qwen3-asr/transcriptions",
+        is_sync=req.sync,
+        summary=summary,
         request_details=request_details,
+        runner=lambda tid, _base_url: qwen3_asr_client.transcribe(req, uploaded, task_id=tid),
+        format_sync_response=_format_sync,
     )

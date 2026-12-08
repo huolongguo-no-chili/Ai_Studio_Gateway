@@ -1,263 +1,402 @@
-// Test-only prerequisites: playwright-core and its Chromium (npx playwright-core install chromium).
-// Run with node --test tests/workspace.test.cjs. All HTTP requests are intercepted locally.
+// Vue 3 + Vite 构建产物端到端浏览器布局几何与交互契约验收测试
+// 运行方式：node --test tests/workspace.test.cjs
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const path = require("node:path");
 const { after, before, test } = require("node:test");
-const { chromium } = require("playwright-core");
+const { chromium } = require(path.resolve(__dirname, "../frontend/node_modules/playwright-core"));
 
-const assets = path.resolve(__dirname, "../app/static");
-const endpoints = {
-  minimax_h3: "/api/v1/minimax-h3/generations",
-  flux3_klein: "/api/v1/flux3-klein/generations",
-  hy_mt3: "/api/v1/hy-mt3/translations",
-  qwen3_asr: "/api/v1/qwen3-asr/transcriptions",
-  qwen3_aligner: "/api/v1/qwen3-aligner/alignments",
-  bs_roformer: "/api/v1/bs-roformer/separations",
-};
+const distRoot = path.resolve(__dirname, "../frontend/dist");
+const MODEL_IDS = [
+  "minimax_h3",
+  "flux3_klein",
+  "hy_mt3",
+  "qwen3_asr",
+  "qwen3_aligner",
+  "bs_roformer",
+];
+
+function resolveBrowserExecutable() {
+  if (process.env.CHROME_PATH && fs.existsSync(process.env.CHROME_PATH)) {
+    return process.env.CHROME_PATH;
+  }
+  const candidates = [
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return undefined;
+}
+
+function guessContentType(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".html") return "text/html; charset=utf-8";
+  if (ext === ".js") return "application/javascript; charset=utf-8";
+  if (ext === ".css") return "text/css; charset=utf-8";
+  if (ext === ".svg") return "image/svg+xml";
+  if (ext === ".json") return "application/json; charset=utf-8";
+  return "application/octet-stream";
+}
+
 let browser;
-before(async () => { browser = await chromium.launch(); });
-after(async () => { await browser?.close(); });
+before(async () => {
+  const executablePath = resolveBrowserExecutable();
+  browser = await chromium.launch({
+    headless: true,
+    ...(executablePath ? { executablePath } : {}),
+  });
+});
 
-async function openConsole(t, handleApi, health = {}, models = {}, activeTasks = () => []) {
-  const context = await browser.newContext();
+after(async () => {
+  await browser?.close();
+});
+
+function buildDefaultState() {
+  const models = {};
+  for (const id of MODEL_IDS) {
+    models[id] = {
+      id,
+      name: id,
+      repo: `org/${id}`,
+      category: "ai",
+      endpoint: `/api/v1/${id.replace("_", "-")}/run`,
+      default_async: true,
+      vram_hint_gb: 12,
+      ram_hint_gb: 14,
+      isolated_venv: false,
+      disk_ready: true,
+      drive_checked: true,
+      drive_ready: true,
+      local_disk_ready: false,
+      needs_disk_sync: true,
+      local_cached_gb: 0,
+      total_size_gb: 12,
+      disk_sync: { status: "idle", progress_pct: 0, copied_gb: 0, total_gb: 12, speed_mb_s: 0, done_files: 0, total_files: 2, seq: 0 },
+      resident: false,
+      in_vram: false,
+      in_ram: false,
+      device_detail: "unloaded",
+      evidence: {},
+      model_dir: `/content/drive/${id}`,
+      missing_files: [],
+    };
+  }
+  return {
+    health: {
+      status: "ok",
+      version: "5.0.0",
+      boot_id: "boot_test_node",
+      uptime_sec: 120,
+      cuda_available: true,
+      gpu_name: "NVIDIA L4 (22.5 GB)",
+      vram_used_gb: 2.4,
+      vram_free_gb: 20.1,
+      vram_total_gb: 22.5,
+      vram_utilization_pct: 10.6,
+      gpu_utilization_pct: 8,
+      ram_used_gb: 12.0,
+      ram_free_gb: 40.0,
+      ram_total_gb: 52.0,
+      ram_utilization_pct: 23.0,
+      disk_used_gb: 24.0,
+      disk_free_gb: 96.0,
+      disk_total_gb: 120.0,
+      disk_utilization_pct: 20.0,
+      vram_models: [],
+      ram_models: [],
+      uncertain_models: [],
+      model_states: {},
+      busy: false,
+      resource_op: { status: "idle" },
+      disk_ops: {},
+      subservices: {},
+      queue_length: 0,
+      running_tasks: 0,
+      total_tasks: 45,
+    },
+    models,
+    apiCalls: [],
+    tasksTotal: 45,
+  };
+}
+
+async function openVueApp(t, state, startPath = "/") {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await context.newPage();
-  const errors = [];
-  page.on("pageerror", error => errors.push(error.message));
-  t.after(async () => { await context.close(); assert.deepEqual(errors, []); });
-  page.setDefaultTimeout(5000);
-  await page.context().route("**/*", route => {
+  const pageErrors = [];
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+  t.after(async () => {
+    await context.close();
+    assert.deepEqual(pageErrors, []);
+  });
+
+  await context.route("**/*", (route) => {
     const url = new URL(route.request().url());
     if (url.hostname !== "gateway.test") return route.abort();
+
     if (url.pathname === "/api/v1/system/health") {
-      return route.fulfill({ json: { status: "ok", ram_models: [], vram_models: [], ...health } });
+      return route.fulfill({ json: state.health });
     }
     if (url.pathname === "/api/v1/system/models") {
-      const items = Object.keys(endpoints).map(id => ({
-        id, in_vram: true, drive_ready: true, local_disk_ready: true, needs_disk_sync: true, ...models[id],
-      }));
-      return route.fulfill({ json: { models: items } });
+      return route.fulfill({
+        json: {
+          vram_models: state.health.vram_models,
+          ram_models: state.health.ram_models,
+          uncertain_models: [],
+          models: MODEL_IDS.map((id) => state.models[id]),
+        },
+      });
     }
-    if (url.pathname === "/api/v1/tasks" && url.searchParams.get("active")==="true") return route.fulfill({json:{tasks:activeTasks(),next_cursor:null}});
-    if (url.pathname.startsWith("/api/")) return handleApi(route, url.pathname);
-    if (url.pathname === "/") return route.fulfill({ path: path.join(assets, "index.html") });
-    if (url.pathname.startsWith("/assets/")) {
-      return route.fulfill({ path: path.join(assets, url.pathname.slice("/assets/".length)) });
+    if (url.pathname.startsWith("/api/v1/system/")) {
+      const body = route.request().postDataJSON?.() || {};
+      state.apiCalls.push({ path: url.pathname, body });
+      return route.fulfill({
+        status: 202,
+        json: { accepted: true, cleared_models: [body.model], freed_gb: 12.4 },
+      });
     }
-    return route.fulfill({ status: 404 });
+    if (url.pathname === "/api/v1/tasks") {
+      state.apiCalls.push({ path: url.pathname, query: url.search });
+      if (url.searchParams.get("active") === "true") {
+        return route.fulfill({
+          json: { tasks: [], count: 0, total: 0, page: 1, page_size: 20, next_cursor: null },
+        });
+      }
+      const p = Number(url.searchParams.get("page") || "1");
+      const size = Number(url.searchParams.get("page_size") || "20");
+      const items = [
+        {
+          task_id: `task_page${p}_ephemeral_01`,
+          node_boot_id: "old_colab_boot",
+          model: "minimax_h3",
+          mode: "async",
+          endpoint: "POST /api/v1/minimax-h3/generations",
+          status: "succeeded",
+          seq: 3,
+          created_at: 1733620000,
+          elapsed_sec: 38.4,
+          params_summary: { prompt: "Rainy neon street", size: "1344x768" },
+          request_details: { prompt: "Rainy neon street", xss_probe: "<script>window.__xss=1</script>" },
+          timeline: [],
+          vram_snapshot: {},
+          has_ephemeral_media: true,
+          media_available: false,
+          media_files: ["minimax_h3_task_page1.mp4"],
+          result: { width: 1344, height: 768, frame_length: 124, seed: 42 },
+        },
+      ];
+      return route.fulfill({
+        json: {
+          tasks: items,
+          count: items.length,
+          total: state.tasksTotal,
+          page: p,
+          page_size: size,
+          next_cursor: null,
+        },
+      });
+    }
+    if (url.pathname.startsWith("/api/v1/tasks/")) {
+      const tid = url.pathname.split("/").pop();
+      return route.fulfill({
+        json: {
+          task_id: tid,
+          node_boot_id: "old_colab_boot",
+          model: "minimax_h3",
+          mode: "async",
+          endpoint: "POST /api/v1/minimax-h3/generations",
+          status: "succeeded",
+          seq: 3,
+          created_at: 1733620000,
+          elapsed_sec: 38.4,
+          params_summary: { prompt: "Rainy neon street" },
+          request_details: { prompt: "Rainy neon street", xss_probe: "<script>window.__xss=1</script>" },
+          timeline: [
+            { ts: 1733620000, elapsed_sec: 0, stage: "等待调度", status: "info", message: "已入队" },
+            { ts: 1733620038, elapsed_sec: 38.4, stage: "完成", status: "ok", message: "推理结果已落库" },
+          ],
+          vram_snapshot: { before: { vram_used_gb: 18.2 }, after: { vram_used_gb: 18.4 } },
+          has_ephemeral_media: true,
+          media_available: false,
+          media_files: ["minimax_h3_task_page1.mp4"],
+          result: { width: 1344, height: 768, frame_length: 124, seed: 42 },
+        },
+      });
+    }
+
+    // 托管 frontend/dist 静态文件与 SPA History 回退
+    const rel = url.pathname.replace(/^\/+/, "");
+    const candidate = rel ? path.join(distRoot, rel) : path.join(distRoot, "index.html");
+    if (rel && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      return route.fulfill({
+        status: 200,
+        contentType: guessContentType(candidate),
+        body: fs.readFileSync(candidate),
+      });
+    }
+    const indexHtml = path.join(distRoot, "index.html");
+    return route.fulfill({
+      status: 200,
+      contentType: "text/html; charset=utf-8",
+      body: fs.readFileSync(indexHtml),
+    });
   });
-  await page.goto("http://gateway.test/");
-  await page.locator('[data-open-model="minimax_h3"]').waitFor();
+
+  await page.goto(`http://gateway.test${startPath}`);
   return page;
 }
 
-async function fillWorkspace(page, model) {
-  await page.locator(`[data-route="${model}"]`).click();
-  if (model === "minimax_h3" || model === "flux3_klein") {
-    await page.locator('[data-bind="prompt"]').fill("Fixture prompt");
-  } else if (model === "hy_mt3") {
-    await page.locator('[data-bind="text"]').fill("Fixture text");
-  } else if (model === "bs_roformer") {
-    await page.locator('[data-media-file="audio"]').setInputFiles({
-      name: "fixture.wav", mimeType: "audio/wav", buffer: Buffer.from("fixture"),
-    });
-  } else {
-    await page.locator('[data-media-mode="audio:url"]').click();
-    await page.locator('[data-media-url="audio"]').fill("https://example.invalid/fixture.wav");
-    if (model === "qwen3_aligner") await page.locator('[data-bind="text"]').fill("Fixture words");
-  }
-}
+test("100dvh viewport lock, zero native file inputs, and 0px card shift across resource states", async (t) => {
+  const state = buildDefaultState();
+  const page = await openVueApp(t, state, "/");
+  await page.locator('[data-testid="overview-models-grid"] .model-card').first().waitFor();
 
-for (const [model, endpoint] of Object.entries(endpoints)) {
-  test(`${model}: one accepted submission from click plus shortcut, then a retryable failure`, async t => {
-    let posts = 0;
-    const keys = [];
-    const task = { task_id: "fixture", model, status: "queued", timeline: [] };
-    const page = await openConsole(t, (route, pathname) => {
-      if (pathname === endpoint && route.request().method() === "POST") {
-        posts++;
-        keys.push(route.request().headers()["idempotency-key"]);
-        if (posts === 1) return route.fulfill({ status: 409, json: { error: { code: "not_ready", message: "fixture conflict" } } });
-        if (posts === 2) return route.abort("connectionreset");
-        return route.fulfill({ status: 202, json: task });
-      }
-      if (pathname === "/api/v1/tasks/fixture") {
-        return route.fulfill({ json: { ...task, status: "failed", error: { code: "fixture", message: "Fixture failed" } } });
-      }
-      return route.fulfill({ status: 404 });
-    }, { busy: true, active_model: model, busy_detail: "UNRELATED JOB", busy_progress_pct: 99 });
+  // 1. 断言外层视口 100dvh 锁定零溢出、零原生 <input type="file">
+  const outerMetrics = await page.evaluate(() => ({
+    scrollHeight: document.scrollingElement.scrollHeight,
+    innerHeight: window.innerHeight,
+    fileInputs: document.querySelectorAll('input[type="file"]').length,
+  }));
+  assert.equal(outerMetrics.scrollHeight, outerMetrics.innerHeight);
+  assert.equal(outerMetrics.fileInputs, 0);
 
-    await fillWorkspace(page, model);
-    for (const message of [/fixture conflict/, /fetch/i]) {
-      await page.locator("#btnRunModel").click();
-      await page.locator("#wsResultRoot .err-banner").filter({ hasText: message }).waitFor();
-      assert.ok(await page.locator("#btnRunModel").isEnabled());
-    }
-    await page.locator("#btnRunModel").click();
-    await page.keyboard.press("Control+Enter");
-    await page.locator("#btnCancelLiveTask").waitFor();
-    assert.ok(await page.locator("#btnRunModel").isDisabled());
-    assert.doesNotMatch(await page.locator("[data-live-stage]").innerText(), /UNRELATED JOB/);
-    await page.locator("#wsResultRoot .err-banner").waitFor();
-    assert.equal(posts, 3);
-    assert.ok(await page.locator("#btnRunModel").isEnabled());
-    await page.locator("#btnRunModel").click();
-    await page.locator("#btnCancelLiveTask").waitFor();
-    assert.equal(posts, 4);
-    assert.ok(keys.every(Boolean));
-    assert.notEqual(keys[0], keys[1]);
-    assert.equal(keys[1], keys[2]);
-    assert.notEqual(keys[2], keys[3]);
-  });
-}
-
-test("pre-submit rendering, HTTP, and network errors leave the button usable", async t => {
-  let posts = 0;
-  const page = await openConsole(t, route => {
-    posts++;
-    if (posts === 1) return route.fulfill({ status: 409, json: { error: { code: "not_ready", message: "fixture conflict" } } });
-    if (posts === 2) return route.abort("connectionreset");
-    return route.fulfill({ status: 202, json: { task_id: "ok", model: "hy_mt3", status: "succeeded", result: { translated_text: "fixture translation" } } });
-  });
-  await fillWorkspace(page, "hy_mt3");
-  await page.evaluate(() => {
-    const tokens = document.querySelector("#pane-result").classList;
-    tokens.toggle = function () {
-      delete tokens.toggle;
-      throw new Error("fixture render error");
-    };
-  });
-  for (const [pattern, expected] of [[/fixture render error/, 0], [/fixture conflict/, 1], [/fetch/i, 2]]) {
-    await page.locator("#btnRunModel").click();
-    await page.locator("#wsResultRoot .err-banner").filter({ hasText: pattern }).waitFor();
-    assert.ok(await page.locator("#btnRunModel").isEnabled());
-    assert.equal(posts, expected);
-  }
-  await page.locator("#btnRunModel").click();
-  await page.getByText("fixture translation", { exact: true }).waitFor();
-  assert.ok(await page.locator("#btnRunModel").isEnabled());
-  assert.equal(posts, 3);
-});
-
-test("polling recovers by task ID and completing a background job leaves the current button locked", async t => {
-  const first = { task_id: "first", model: "hy_mt3", status: "queued" };
-  const second = { task_id: "second", model: "flux3_klein", status: "queued" };
-  let firstPolls = 0;
-  let finishFirst = false;
-  const page = await openConsole(t, (route, pathname) => {
-    if (pathname === endpoints.hy_mt3) return route.fulfill({ status: 202, json: first });
-    if (pathname === endpoints.flux3_klein) return route.fulfill({ status: 202, json: second });
-    if (pathname === "/api/v1/tasks/second") return route.fulfill({ json: second });
-    if (pathname === "/api/v1/tasks/first") {
-      firstPolls++;
-      if (firstPolls === 1) return route.abort("connectionreset");
-      const data = finishFirst
-        ? { ...first, status: "succeeded", result: { translated_text: "finished" } }
-        : { ...first, status: "running", progress: { stage: "Fixture sampling", progress_pct: 37 } };
-      return route.fulfill({ json: data });
-    }
-    return route.fulfill({ status: 404 });
-  }, { busy: true, active_model: first.model, busy_detail: "UNRELATED JOB", busy_progress_pct: 99 });
-
-  await fillWorkspace(page, first.model);
-  await page.locator("#btnRunModel").click();
-  const stage = page.locator("#wsResultRoot [data-live-stage]");
-  await stage.filter({ hasText: "正在重试" }).waitFor();
-  assert.ok(await page.locator("#btnRunModel").isDisabled());
-  await stage.filter({ hasText: "Fixture sampling" }).waitFor();
-  assert.equal(await page.locator("#wsResultRoot [data-live-pct]").innerText(), "37%");
-  await page.locator("#btnOpenLiveTaskDetail").click();
-  await page.locator("#taskModalBody [data-live-stage]").filter({ hasText: "Fixture sampling" }).waitFor();
-  assert.equal(await page.locator("#taskModalBody [data-live-pct]").innerText(), "37%");
-  await page.locator("#btnModalFootClose").click();
-
-  await fillWorkspace(page, second.model);
-  await page.locator("#btnRunModel").click();
-  await page.locator("#btnCancelLiveTask").waitFor();
-  finishFirst = true;
-  await page.locator("#toastContainer .toast").filter({ hasText: "执行完成" }).waitFor();
-  assert.ok(await page.locator("#btnRunModel").isDisabled());
-  assert.doesNotMatch(await stage.innerText(), /Fixture sampling|UNRELATED JOB/);
-});
-
-test("failed disk sync shows one error and offers both retry and clear", async t => {
-  const model = "hy_mt3";
-  const actions = [];
-  const page = await openConsole(t, (route, pathname) => {
-    actions.push([pathname, route.request().postDataJSON().model]);
-    return route.fulfill({ json: {} });
-  }, { disk_ops: { [model]: { status: "failed", error: "fixture disk error" } } },
-  { [model]: { in_vram: false, local_disk_ready: false } });
-  const card = page.locator(".model-card").filter({ has: page.locator(`[data-open-model="${model}"]`) });
-  assert.equal(await card.locator(".stage-progress-box.error").count(), 1);
-  await card.locator("[data-sync-disk]").click();
-  await fillWorkspace(page, model);
-  await page.locator("#wsProgressBanner .error").waitFor();
-  const controls = page.locator("#wsResourceControls");
-  assert.ok(await controls.locator("[data-sync-disk]").isEnabled());
-  await controls.locator("[data-clear-disk]").click();
-  await page.waitForLoadState("networkidle");
-  assert.deepEqual(actions, [["/api/v1/system/disk/sync", model], ["/api/v1/system/disk/clear", model]]);
-});
-
-test("reload restores both active tasks for one model and cancels only the selected task", async t => {
-  const mid="hy_mt3";
-  const now=Date.now()/1000;
-  const entries=[{model:mid,task_id:"running-one",status:"running",created_at:now-2,seq:1},
-                 {model:mid,task_id:"queued-two",status:"queued",created_at:now-1,seq:1}];
-  const stops=[];
-  const page=await openConsole(t,(route,pathname)=>{
-    const entry=entries.find(item=>pathname.includes("/"+item.task_id));
-    if (!entry) return route.fulfill({status:404});
-    if (pathname.endsWith("/cancel")) {
-      stops.push(entry.task_id);
-      entry.status="cancelled";
-      entry.seq++;
-    }
-    return route.fulfill({json:entry});
-  },{},{},()=>entries.filter(e=>e.status!=="cancelled"));
-  for (let i=0;i<2;i++) {
-    if (i) await page.reload();
-    await page.locator('[data-route="hy_mt3"]').click();
-    await page.getByLabel("选择工作台任务").waitFor();
-    assert.equal(await page.getByLabel("选择工作台任务").inputValue(),"running-one");
-  }
-  await page.getByLabel("选择工作台任务").selectOption("queued-two");
-  await page.locator("#btnCancelLiveTask").click();
-  await page.waitForFunction(()=>document.querySelector("#workspaceTaskChoice").hidden);
-  assert.deepEqual(stops,["queued-two"]);
-  assert.ok(await page.locator("#btnCancelLiveTask").isVisible());
-});
-
-test("an origin-scoped key survives reload and follows edits in another tab", async t => {
-  const page = await openConsole(t, route => route.fulfill({json:{tasks:[]}}), {}, {
-    flux3_klein:{device_detail:"cuda:auto_offload"},
-    minimax_h3:{device_detail:"comfyui:managed_vram"},
-  });
-  const key = "local-fixture-secret";
-  const box = page.locator("#apiKeyInput");
-  await box.fill(key);
-  await page.reload();
-  assert.equal(await box.inputValue(), key);
-  await page.getByText("受管显存（按需迁移）", {exact:true}).first().waitFor();
-  assert.equal(await page.getByText("受管显存（按需迁移）", {exact:true}).count(), 2);
-  const other = await page.context().newPage();
-  try {
-    const requests = [];
-    other.on("request", r => { if (r.url().includes("/api/")) requests.push(r); });
-    await other.goto("http://gateway.test/");
-    assert.equal(await other.locator("#apiKeyInput").inputValue(), key);
-    const active = requests.find(r => r.url().endsWith("/api/v1/tasks?active=true"));
-    assert.equal(active.headers()["x-api-key"], key);
-    assert.ok(requests.every(r => !r.url().includes(key) && !r.url().includes("/system/session")));
-    await page.route(/\/api\/v1\/system\/(health|models)(\?|$)/, r =>
-      r.fulfill({status:401, json:{error:{message:"unauthorized"}}})
+  // 记录 6 张模型卡片初始几何尺寸
+  const measureCards = async () =>
+    page.locator('[data-testid="overview-models-grid"] .model-card').evaluateAll((els) =>
+      els.map((el) => {
+        const r = el.getBoundingClientRect();
+        return { id: el.getAttribute("data-model-id"), w: Math.round(r.width), h: Math.round(r.height) };
+      }),
     );
-    await other.locator("#apiKeyInput").fill("");
-    await page.waitForFunction(() => document.getElementById("apiKeyInput").value === "");
-    await page.waitForFunction(() => !document.getElementById("overviewModelsGrid").textContent.includes("受管显存"));
-    await page.reload();
-    assert.equal(await box.inputValue(), "");
-  } finally {
-    await other.close();
+
+  const baselineBoxes = await measureCards();
+  assert.equal(baselineBoxes.length, 6);
+
+  // 2. 点击「重新扫描云盘」：卡片尺寸必须 0px 变形
+  await page.locator('[data-testid="rescan-drive-btn"]').click();
+  assert.deepEqual(await measureCards(), baselineBoxes);
+
+  // 3. 模拟 minimax_h3 进入「磁盘拉取 42%」：胶囊必须锁定 disabled（禁止中途取消），卡片 0px 变形
+  state.health.disk_ops.minimax_h3 = {
+    status: "running",
+    progress_pct: 42,
+    speed_mb_s: 168.5,
+    eta_sec: 18,
+    copied_gb: 5.0,
+    total_gb: 12.0,
+    done_files: 1,
+    total_files: 5,
+    seq: 4,
+  };
+  await page.locator('[data-testid="rescan-drive-btn"]').click();
+  const h3DiskBtn = page.locator('.model-card[data-model-id="minimax_h3"] .slot-disk');
+  await assert.doesNotReject(() => h3DiskBtn.filter({ hasText: "拉取 42%" }).waitFor());
+  assert.equal(await h3DiskBtn.isDisabled(), true, "拉取进行中必须锁定按钮，禁止中途取消");
+  assert.deepEqual(await measureCards(), baselineBoxes, "拉取进度展示期间卡片高度宽度必须 0px 偏移");
+
+  // 4. 模拟落盘完成：绿色「已落盘」，鼠标悬浮平滑切换为红色「删除缓存」，点击触发 /disk/clear
+  delete state.health.disk_ops.minimax_h3;
+  state.models.minimax_h3.local_disk_ready = true;
+  state.models.minimax_h3.local_cached_gb = 12.4;
+  await page.locator('[data-testid="rescan-drive-btn"]').click();
+  await h3DiskBtn.filter({ hasText: "已落盘" }).waitFor();
+  await h3DiskBtn.hover();
+  await h3DiskBtn.filter({ hasText: "删除缓存" }).waitFor();
+  assert.deepEqual(await measureCards(), baselineBoxes, "悬浮切换删除缓存期间卡片 0px 偏移");
+  await h3DiskBtn.click();
+  assert.ok(
+    state.apiCalls.some((c) => c.path === "/api/v1/system/disk/clear" && c.body.model === "minimax_h3"),
+  );
+});
+
+test("all 6 unified model workspaces lock 100dvh and render 100% of secondary parameters without clipping", async (t) => {
+  const state = buildDefaultState();
+  for (const id of MODEL_IDS) {
+    state.models[id].local_disk_ready = true;
+    state.models[id].in_ram = true;
+    state.models[id].in_vram = true;
   }
+  const page = await openVueApp(t, state, "/models/minimax_h3");
+
+  for (const id of MODEL_IDS) {
+    await page.goto(`http://gateway.test/models/${id}`);
+    await page.locator('[data-testid="workspace-topbar"]').waitFor();
+
+    // 校验 100dvh 外层锁定零滚动且零原生 file input
+    const viewportCheck = await page.evaluate(() => ({
+      scrollHeight: document.scrollingElement.scrollHeight,
+      innerHeight: window.innerHeight,
+      fileInputs: document.querySelectorAll('input[type="file"]').length,
+    }));
+    assert.equal(viewportCheck.scrollHeight, viewportCheck.innerHeight, `${id} 外层视口存在溢出滚动`);
+    assert.equal(viewportCheck.fileInputs, 0, `${id} 存在原生 file input`);
+
+    // 校验顶栏高度在资源操作前后稳定为 60px
+    const topbarBox = await page.locator('[data-testid="workspace-topbar"]').boundingBox();
+    assert.equal(Math.round(topbarBox.height), 60, `${id} 工作台顶栏高度应严格固定为 60px`);
+
+    // 展开「次要参数」，并滚动到底部，确认最后一个控件完全可见且未被裁剪
+    const toggle = page.locator('[data-testid="secondary-params-toggle"]');
+    await toggle.click();
+    const body = page.locator('[data-testid="secondary-params-body"]');
+    await body.waitFor({ state: "visible" });
+
+    const clipAudit = await page.evaluate(() => {
+      const scroller = document.querySelector('[data-testid="settings-scroll"]');
+      const accBody = document.querySelector('[data-testid="secondary-params-body"]');
+      scroller.scrollTop = scroller.scrollHeight;
+      const scrollerRect = scroller.getBoundingClientRect();
+      const children = Array.from(accBody.querySelectorAll(".param-field, .switch-row"));
+      const last = children[children.length - 1];
+      const lastRect = last.getBoundingClientRect();
+      const accStyle = window.getComputedStyle(accBody);
+      return {
+        fieldCount: children.length,
+        accOverflow: accStyle.overflow,
+        lastHeight: lastRect.height,
+        fullyReachableAtBottom: lastRect.bottom <= scrollerRect.bottom + 2 && lastRect.top >= scrollerRect.top,
+      };
+    });
+
+    assert.ok(clipAudit.fieldCount >= 1, `${id} 次要参数未渲染控件`);
+    assert.notEqual(clipAudit.accOverflow, "hidden", `${id} 次要参数容器不应设置 overflow: hidden`);
+    assert.ok(clipAudit.lastHeight > 20, `${id} 次要参数末项被压缩`);
+    assert.equal(clipAudit.fullyReachableAtBottom, true, `${id} 次要参数滚到底部后末项仍显示不全`);
+  }
+});
+
+test("tasks center pagination, detail modal, ephemeral media notice, and XSS-safe JSON block", async (t) => {
+  const state = buildDefaultState();
+  const page = await openVueApp(t, state, "/tasks");
+  await page.locator('[data-testid="tasks-table"]').waitFor();
+
+  // 验证分页信息与翻页请求
+  const pageText = await page.locator('[data-testid="tasks-pagination"]').innerText();
+  assert.match(pageText, /共 45 条持久化任务/);
+  await page.getByRole("button", { name: "下一页" }).click();
+  assert.ok(state.apiCalls.some((c) => c.path === "/api/v1/tasks" && c.query.includes("page=2")));
+
+  // 打开任务详情弹窗：验证临时媒体已释放提示、规范 .md-code-block 高亮与 XSS 安全防护
+  await page.locator('[data-testid="open-task-detail-btn"]').first().click();
+  const modal = page.locator('[data-testid="task-detail-modal"]');
+  await modal.waitFor({ state: "visible" });
+  assert.match(await modal.innerText(), /临时媒体会话已释放/);
+
+  const codeBlocks = await modal.locator(".md-code-block").count();
+  assert.ok(codeBlocks >= 3, "请求参数、结构化结果与显存快照均须使用 .md-code-block 渲染");
+
+  const xssTriggered = await page.evaluate(() => Boolean(window.__xss));
+  assert.equal(xssTriggered, false, "JSON 代码框必须转义脚本标签防止 XSS");
+
+  // 按 Esc 关闭弹窗
+  await page.keyboard.press("Escape");
+  await modal.waitFor({ state: "hidden" });
 });

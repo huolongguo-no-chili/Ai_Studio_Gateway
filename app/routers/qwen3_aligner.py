@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Dict
 
-from fastapi import APIRouter, Depends, Request, Response, status
-from fastapi.concurrency import run_in_threadpool
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import PlainTextResponse
 
-from app.auth import build_base_url, verify_api_key
-from app.core.media import build_dual_openapi_extra, parse_dual_request
-from app.core.vram_manager import vram_manager
-from app.core.task_manager import task_manager, idempotency_key
+from app.auth import verify_api_key
+from app.core.dispatcher import dispatch_parsed_inference, parse_ready_dual_request
+from app.core.media import build_dual_openapi_extra
 from app.errors import GatewayError
 from app.schemas.qwen3_aligner import Qwen3AlignerRequest
 from app.services.qwen3_asr_client import qwen3_asr_client
@@ -28,14 +26,10 @@ router = APIRouter(prefix="/api/v1/qwen3-aligner", tags=["Qwen3-ForcedAligner-0.
     ),
 )
 async def create_alignment(request: Request, response: Response) -> Any:
-    """
-    独立调用 Qwen/Qwen3-ForcedAligner-0.6B 对已知文本与音频进行毫秒级强制对齐，
-    绝不重跑 ASR 改写原词，严格校验官方支持的 11 种语言。
-    """
-    if not task_manager.known_key(idempotency_key(request)):
-        await run_in_threadpool(vram_manager.require_ready, "qwen3_aligner")
-    req, single_files, _ = await parse_dual_request(
+    """独立调用 Qwen/Qwen3-ForcedAligner-0.6B 执行已知文本与音频毫秒级强制对齐（时间轴持久落库）。"""
+    req, single_files, _ = await parse_ready_dual_request(
         request,
+        "qwen3_aligner",
         Qwen3AlignerRequest,
         file_fields={"file": ".wav", "audio_file": ".wav"},
     )
@@ -61,29 +55,21 @@ async def create_alignment(request: Request, response: Response) -> Any:
         },
     }
 
-    if req.sync:
-        result = await run_in_threadpool(
-            task_manager.record_sync,
-            "qwen3_aligner",
-            lambda tid: qwen3_asr_client.align(req, uploaded, task_id=tid),
-            summary,
-            "POST /api/v1/qwen3-aligner/alignments",
-            request_details,
-        )
+    def _format_sync(result: Dict[str, Any]) -> Any:
         if req.response_format == "srt":
             return PlainTextResponse(result["srt"])
         if req.response_format == "vtt":
             return PlainTextResponse(result["vtt"])
         return result
 
-    response.status_code = status.HTTP_202_ACCEPTED
-    base_url = build_base_url(request)
-    return await run_in_threadpool(
-        task_manager.submit,
-        model="qwen3_aligner",
-        fn=lambda tid: qwen3_asr_client.align(req, uploaded, task_id=tid),
-        params_summary=summary,
-        base_url=base_url,
+    return await dispatch_parsed_inference(
+        request=request,
+        response=response,
+        model_id="qwen3_aligner",
         endpoint="POST /api/v1/qwen3-aligner/alignments",
+        is_sync=req.sync,
+        summary=summary,
         request_details=request_details,
+        runner=lambda tid, _base_url: qwen3_asr_client.align(req, uploaded, task_id=tid),
+        format_sync_response=_format_sync,
     )

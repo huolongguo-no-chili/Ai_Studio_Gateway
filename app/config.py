@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -27,12 +28,59 @@ class ModelSpec:
     isolated_venv: bool = False
 
 
+def _load_fallback_db_env() -> Dict[str, str]:
+    """按需从项目 .env 或本机私有 ~/.ai-studio-gateway/database.env 读取默认数据库配置（单元测试环境下默认隔离跳过）。"""
+    if os.environ.get("AI_STUDIO_TESTING") == "1" or "unittest" in sys.modules or "pytest" in sys.modules:
+        return {}
+    values: Dict[str, str] = {}
+    candidates = [
+        Path.home() / ".ai-studio-gateway" / "database.env",
+        Path(__file__).resolve().parent.parent / ".env",
+    ]
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            for raw in path.read_text(encoding="utf-8").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                values[k.strip()] = v.strip().strip("'\"")
+        except OSError:
+            continue
+    return values
+
+
+def normalize_db_url(raw_url: str) -> str:
+    """将标准 postgres:// 或 postgresql:// 连接串统一规范化为 SQLAlchemy psycopg v3 驱动前缀。"""
+    url = (raw_url or "").strip()
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg://" + url[len("postgres://") :]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url[len("postgresql://") :]
+    return url
+
+
 class Settings:
     """集中读取环境变量与固定落盘契约。"""
 
     def __init__(self) -> None:
         self.app_root: Path = Path(__file__).resolve().parent.parent
         self.static_dir: Path = Path(__file__).resolve().parent / "static"
+        self.frontend_dist_dir: Path = Path(
+            os.environ.get("FRONTEND_DIST_DIR", str(self.app_root / "frontend" / "dist"))
+        )
+        fallback_env = _load_fallback_db_env()
+        self.database_url: str = normalize_db_url(
+            os.environ.get("DATABASE_URL", fallback_env.get("DATABASE_URL", ""))
+        )
+        self.database_direct_url: str = normalize_db_url(
+            os.environ.get(
+                "DATABASE_DIRECT_URL",
+                fallback_env.get("DATABASE_DIRECT_URL", self.database_url),
+            )
+        )
         self.drive_dir: Path = Path(os.environ.get("AI_STUDIO_DRIVE_DIR", "/content/drive/MyDrive/AI_Studio"))
         self.models_dir: Path = self.drive_dir / "models"
         self.output_dir: Path = Path(os.environ.get("AI_STUDIO_OUTPUT_DIR", str(self.drive_dir / "outputs")))

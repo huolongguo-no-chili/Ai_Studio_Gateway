@@ -16,7 +16,7 @@ from app.auth import scoped_url
 from app.config import settings
 from app.core import model_cache
 from app.core.model_cache import ModelDiskSyncManager
-from app.core.task_manager import TaskManager, TaskRecord, request_resources
+from app.core.task_manager import TaskManager, request_resources
 from app.core.vram_manager import VRAMManager, vram_manager
 from app.errors import GatewayError
 from app.main import app
@@ -455,8 +455,18 @@ class QueueTests(unittest.TestCase):
         thread.join(3)
         self.assertEqual(order, ["async", "sync"])
         self.assertEqual(res, [{"text": "two"}])
-        lost = TaskRecord("lost", "hy_mt3")
-        self.m._save(lost)
+        self.m._ensure_repo().create_task(
+            task_id="lost",
+            node_boot_id=self.m.boot_id,
+            model_id="hy_mt3",
+            mode="async",
+            endpoint="POST /api/v1/hy-mt3/translations",
+            created_at=time.time(),
+            params_summary={},
+            request_details={},
+            idempotency_key=None,
+            request_fingerprint=None,
+        )
         other = TaskManager()
         try:
             other.open_ledger(self.root / "ledger")
@@ -477,7 +487,7 @@ class QueueTests(unittest.TestCase):
         ):
             tid = self.m.submit("hy_mt3", work)["task_id"]
             wait_for(lambda: self.m.get(tid)["status"] == "succeeded")
-        self.assertTrue(self.m._tasks[tid].cleanup_pending)
+        self.assertTrue(self.m.is_cleanup_pending(tid))
         self.assertTrue((settings.output_dir / f"clip_{tid}.wav").is_file())
         with self.assertRaises(GatewayError) as exc:
             self.m.delete(tid)
@@ -485,19 +495,88 @@ class QueueTests(unittest.TestCase):
         other = TaskManager()
         try:
             other.open_ledger(self.root / "ledger")
-            self.assertFalse(other._tasks[tid].cleanup_pending)
+            self.assertFalse(other.is_cleanup_pending(tid))
             self.assertFalse((settings.tmp_dir / "tasks" / tid).exists())
         finally:
             other.shutdown()
 
     def test_cursor_with_equal_timestamps(self):
+        repo = self.m._ensure_repo()
         for tid in ("b", "d", "a", "c"):
-            self.m._tasks[tid] = TaskRecord(tid, "hy_mt3", created_at=123)
+            repo.create_task(
+                task_id=tid,
+                node_boot_id=self.m.boot_id,
+                model_id="hy_mt3",
+                mode="async",
+                endpoint="POST /api/v1/hy-mt3/translations",
+                created_at=123.0,
+                params_summary={},
+                request_details={},
+                idempotency_key=None,
+                request_fingerprint=None,
+            )
         first = self.m.list_tasks(active=True, limit=2)
         second = self.m.list_tasks(
             active=True, limit=2, cursor=(first[-1]["created_at"], first[-1]["task_id"])
         )
         self.assertEqual([r["task_id"] for r in first + second], ["d", "c", "b", "a"])
+
+    def test_zero_binary_in_db_and_ephemeral_media_lifecycle(self):
+        fake_b64 = "data:image/png;base64," + ("A" * 2048)
+
+        def generate_img(tid):
+            fname = f"flux_{tid}.png"
+            (self.m.output_dir(tid) / fname).write_bytes(b"\x89PNG-ephemeral")
+            return {
+                "model": "flux3_klein",
+                "images": [
+                    {
+                        "index": 0,
+                        "filename": fname,
+                        "url": f"/api/v1/files/{fname}",
+                        "width": 1024,
+                        "height": 1024,
+                        "seed": 42,
+                        "format": "png",
+                    }
+                ],
+                "inline_preview": fake_b64,
+            }
+
+        submitted = self.m.submit(
+            "flux3_klein",
+            generate_img,
+            params_summary={"prompt": "cat"},
+            endpoint="POST /api/v1/flux3-klein/generations",
+            request_details={"prompt": "cat", "reference_images": [fake_b64]},
+        )
+        tid = submitted["task_id"]
+        wait_for(lambda: self.m.get(tid)["status"] == "succeeded")
+
+        # 验证数据库列绝未存入原始 Base64 或二进制媒体字节
+        raw_row = self.m._ensure_repo().get_task(tid, include_events=True)
+        self.assertNotIn("AAAA", json.dumps(raw_row.request_details))
+        self.assertNotIn("AAAA", json.dumps(raw_row.result_payload))
+        self.assertTrue(raw_row.has_ephemeral_media)
+
+        # 当前同一 boot_id 且本地文件存在时：media_available=True，签发有效下载链接
+        same_node_view = self.m.get(tid, base_url="https://fixture.test")
+        self.assertTrue(same_node_view["has_ephemeral_media"])
+        self.assertTrue(same_node_view["media_available"])
+        self.assertIn("/api/v1/files/", same_node_view["result"]["images"][0]["url"])
+
+        # 换卡重启（新 boot_id）后：结构化任务记录完整保留，media_available 自动降级为 False 且剥离失效 URL
+        restarted = TaskManager()
+        try:
+            restarted.open_ledger(self.root / "ledger", boot_id="new_colab_instance_boot")
+            after_reboot = restarted.get(tid, base_url="https://fixture.test")
+            self.assertEqual(after_reboot["status"], "succeeded")
+            self.assertTrue(after_reboot["has_ephemeral_media"])
+            self.assertFalse(after_reboot["media_available"])
+            self.assertIsNone(after_reboot["result"]["images"][0]["url"])
+            self.assertEqual(after_reboot["result"]["images"][0]["width"], 1024)
+        finally:
+            restarted.shutdown()
 
 
 class RestTests(unittest.TestCase):
@@ -544,19 +623,50 @@ class RestTests(unittest.TestCase):
 
         manager = TaskManager()
         self.addCleanup(manager.shutdown)
+        repo = manager._ensure_repo()
+        base_ts = 1_700_000_000.0
         for n in range(231):
-            rec = TaskRecord(task_id=str(n), model="hy_mt3")
-            manager._tasks[rec.task_id] = rec
-        manager._tasks["0"].status = "succeeded"
+            tid = str(n)
+            repo.create_task(
+                task_id=tid,
+                node_boot_id=manager.boot_id,
+                model_id="hy_mt3",
+                mode="sync" if n == 0 else "async",
+                endpoint="POST /api/v1/hy-mt3/translations",
+                created_at=base_ts + n,
+                params_summary={"idx": n},
+                request_details={"idx": n},
+                idempotency_key=None,
+                request_fingerprint=None,
+            )
+        repo.mark_succeeded(
+            task_id="0",
+            finished_at=base_ts + 1,
+            created_at=base_ts,
+            started_at=base_ts,
+            result={"translated_text": "done"},
+            media_files=[],
+            after_snapshot={},
+            seq=2,
+        )
         with patch.object(system, "task_manager", manager):
 
             def page(query):
                 return self.client.get("/api/v1/tasks" + query, headers=self.headers).json()
 
-            self.assertEqual(page("")["count"], 50)
+            # 超过 200 条绝不淘汰，默认总数为 231
+            default_res = page("")
+            self.assertEqual(default_res["count"], 50)
+            self.assertEqual(default_res["total"], 231)
             self.assertEqual(
                 (page("?active=true")["count"], page("?active=true")["next_cursor"]), (230, None)
             )
+            # 标准页码分页与 mode 筛选
+            paged = page("?page=12&page_size=20")
+            self.assertEqual((paged["total"], paged["page"], paged["count"]), (231, 12, 11))
+            sync_only = page("?mode=sync&page=1&page_size=20")
+            self.assertEqual((sync_only["total"], sync_only["tasks"][0]["task_id"]), (1, "0"))
+            # 游标分页向后兼容
             first = page("?active=true&limit=100")
             self.assertEqual(first["count"], 100)
             second = page("?active=true&limit=100&cursor=" + first["next_cursor"])

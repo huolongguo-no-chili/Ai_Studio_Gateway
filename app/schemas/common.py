@@ -208,6 +208,10 @@ class TaskProgress(BaseModel):
 
 
 class TaskInfoResponse(BaseModel):
+    node_boot_id: Optional[str] = None
+    has_ephemeral_media: bool = False
+    media_available: Optional[bool] = None
+    media_files: List[str] = Field(default_factory=list)
     heartbeat_at: Optional[float] = None
     phase: Optional[str] = None
     seq: int = 0

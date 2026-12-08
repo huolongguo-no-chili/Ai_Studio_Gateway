@@ -1,0 +1,53 @@
+import type { ModelId, TaskMode, TaskRecord, TaskStatus, TasksPageResponse } from '@/types/gateway'
+import { apiRequest } from './client'
+
+export interface TasksQuery {
+  model?: ModelId | ''
+  status?: TaskStatus | ''
+  mode?: TaskMode | ''
+  active?: boolean
+  page?: number
+  page_size?: number
+}
+
+export function fetchTasksPage(query: TasksQuery = {}): Promise<TasksPageResponse> {
+  const params = new URLSearchParams()
+  if (query.model) params.set('model', query.model)
+  if (query.status) params.set('status', query.status)
+  if (query.mode) params.set('mode', query.mode)
+  if (query.active) params.set('active', 'true')
+  if (query.page !== undefined) params.set('page', String(query.page))
+  if (query.page_size !== undefined) params.set('page_size', String(query.page_size))
+  const qs = params.toString()
+  return apiRequest<TasksPageResponse>(`/api/v1/tasks${qs ? `?${qs}` : ''}`)
+}
+
+export function fetchTaskDetail(taskId: string): Promise<TaskRecord> {
+  return apiRequest<TaskRecord>(`/api/v1/tasks/${encodeURIComponent(taskId)}`)
+}
+
+export function cancelInferenceTask(taskId: string): Promise<TaskRecord> {
+  return apiRequest<TaskRecord>(`/api/v1/tasks/${encodeURIComponent(taskId)}/cancel`, {
+    method: 'POST',
+  })
+}
+
+export function deleteInferenceTask(
+  taskId: string,
+  deleteFiles = false,
+): Promise<{ deleted: string; removed_files: string[] }> {
+  return apiRequest(`/api/v1/tasks/${encodeURIComponent(taskId)}?delete_files=${deleteFiles}`, {
+    method: 'DELETE',
+  })
+}
+
+export function submitModelInference(
+  endpoint: string,
+  payload: Record<string, unknown>,
+  formData?: FormData | null,
+): Promise<TaskRecord | Record<string, unknown> | string> {
+  if (formData) {
+    return apiRequest(endpoint, { method: 'POST', formData })
+  }
+  return apiRequest(endpoint, { method: 'POST', json: payload })
+}

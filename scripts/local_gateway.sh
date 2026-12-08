@@ -63,6 +63,14 @@ cmd_start() {
     return 1
   fi
 
+  if [[ ! -f "${REPO_ROOT}/frontend/dist/index.html" ]] && command -v npm >/dev/null 2>&1; then
+    echo "检测到 frontend/dist 尚未构建，正在构建 Vue 3 前端产物..."
+    if [[ ! -d "${REPO_ROOT}/frontend/node_modules" ]]; then
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm --prefix "${REPO_ROOT}/frontend" install --no-audit --no-fund
+    fi
+    npm --prefix "${REPO_ROOT}/frontend" run build
+  fi
+
   mkdir -p "$(dirname "${LOG_FILE}")"
   # 脱离父进程会话与标准流静默启动，兼容 macOS/Linux 与 Windows Git Bash
   pid="$("${py_bin}" - "${py_bin}" "${REPO_ROOT}" "${HOST}" "${PORT}" "${LOG_FILE}" <<'PY'
