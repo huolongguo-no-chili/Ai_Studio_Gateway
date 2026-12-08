@@ -17,7 +17,6 @@ router = APIRouter(prefix="/api/v1/minimax-h3", tags=["MiniMax-H3"])
 
 @router.post(
     "/generations",
-    status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(verify_api_key)],
     openapi_extra=build_dual_openapi_extra(
         MiniMaxH3Request,
@@ -25,13 +24,13 @@ router = APIRouter(prefix="/api/v1/minimax-h3", tags=["MiniMax-H3"])
     ),
 )
 async def create_minimax_video(request: Request, response: Response) -> Dict[str, Any]:
-    """提交 Comfy-Org/MiniMax-H3 异步视频生成任务（支持 JSON 与 Multipart 双协议）。"""
+    """提交 Comfy-Org/MiniMax-H3 视频生成任务（支持 sync=false 异步队列与 sync=true 同步返回，支持 JSON 与 Multipart 双协议）。"""
 
     def _prepare(req: MiniMaxH3Request, single_files: Dict[str, str], _: Any) -> InferencePlan:
         first_file = single_files.get("first_frame_file") or single_files.get("first_frame")
         last_file = single_files.get("last_frame_file") or single_files.get("last_frame")
         return InferencePlan(
-            is_sync=False,
+            is_sync=req.sync,
             summary={
                 "prompt": req.prompt[:120],
                 "size": f"{req.resolved_width()}x{req.resolved_height()}",

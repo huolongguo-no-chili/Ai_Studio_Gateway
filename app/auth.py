@@ -139,6 +139,8 @@ def refresh_result_urls(result, base_url, expires=None, *, for_storage=False):
     if isinstance(out.get("filename"), str):
         for key in ("url", "video_url", "download_url"):
             if key in out:
+                if not for_storage and out[key] is None:
+                    continue
                 out[key] = (
                     build_file_url("", out["filename"], include_key=False)
                     if for_storage

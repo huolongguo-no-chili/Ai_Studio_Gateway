@@ -12,9 +12,31 @@ const task = ref<TaskRecord | null>(null)
 const loading = ref(false)
 const scrollBody = ref<HTMLElement | null>(null)
 let pollTimer: number | null = null
+let activeReqSeq = 0
+let detailAbort: AbortController | null = null
 
 const isOpen = computed(() => Boolean(ws.detailTaskId))
 const modelSpec = computed(() => (task.value ? MODEL_SPECS[task.value.model] : null))
+
+const previewJsonTranslation = computed<unknown | null>(() => {
+  const t = task.value
+  if (!t || !t.result) return null
+  const raw = String(t.result.translated_text || '')
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const isJsonFmt = t.request_details?.format_type === 'json'
+  const looksJson =
+    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']'))
+  if (!isJsonFmt && !looksJson) return null
+  try {
+    const parsed = JSON.parse(trimmed)
+    if (parsed && typeof parsed === 'object') return parsed
+  } catch {
+    if (isJsonFmt) return raw
+  }
+  return null
+})
 
 function stopLivePoll(): void {
   if (pollTimer !== null) {
@@ -23,10 +45,15 @@ function stopLivePoll(): void {
   }
 }
 
-async function loadDetail(taskId: string, resetScroll: boolean): Promise<void> {
+async function loadDetail(taskId: string, resetScroll: boolean, seq = activeReqSeq): Promise<void> {
+  detailAbort?.abort()
+  const controller = new AbortController()
+  detailAbort = controller
   if (resetScroll) loading.value = true
   try {
-    const data = await fetchTaskDetail(taskId)
+    const data = await fetchTaskDetail(taskId, controller.signal)
+    // 严格防止快速切换任务时慢请求晚归串数据显示上一条任务
+    if (seq !== activeReqSeq || ws.detailTaskId !== taskId) return
     task.value = data
     if (resetScroll) {
       await nextTick()
@@ -35,14 +62,20 @@ async function loadDetail(taskId: string, resetScroll: boolean): Promise<void> {
     if (data.status === 'queued' || data.status === 'running') {
       if (pollTimer === null) {
         pollTimer = window.setInterval(() => {
-          if (ws.detailTaskId) void loadDetail(ws.detailTaskId, false)
+          if (ws.detailTaskId === taskId && seq === activeReqSeq) {
+            void loadDetail(taskId, false, seq)
+          }
         }, 2000)
       }
     } else {
       stopLivePoll()
     }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') return
   } finally {
-    loading.value = false
+    if (seq === activeReqSeq) {
+      loading.value = false
+    }
   }
 }
 
@@ -50,11 +83,15 @@ watch(
   () => ws.detailTaskId,
   (id) => {
     stopLivePoll()
+    detailAbort?.abort()
+    detailAbort = null
+    const nextSeq = ++activeReqSeq
+    task.value = null
     if (id) {
       if (scrollBody.value) scrollBody.value.scrollTop = 0
-      void loadDetail(id, true)
+      void loadDetail(id, true, nextSeq)
     } else {
-      task.value = null
+      loading.value = false
     }
   },
   { immediate: true },
@@ -69,6 +106,7 @@ function onKeyDown(e: KeyboardEvent): void {
 onMounted(() => window.addEventListener('keydown', onKeyDown))
 onBeforeUnmount(() => {
   stopLivePoll()
+  detailAbort?.abort()
   window.removeEventListener('keydown', onKeyDown)
 })
 
@@ -238,6 +276,13 @@ const statusLabelMap: Record<string, string> = {
                   <audio v-if="s.url" :src="String(s.url)" controls class="full-audio"></audio>
                 </div>
               </div>
+
+              <MarkdownJsonBlock
+                v-else-if="previewJsonTranslation !== null"
+                :value="previewJsonTranslation"
+                lang="json"
+                :max-height="260"
+              />
 
               <div
                 v-else-if="task.result.translated_text || task.result.text || task.result.srt"

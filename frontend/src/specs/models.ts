@@ -240,7 +240,7 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
     endpoint: '/api/v1/minimax-h3/generations',
     actionLabel: '生成视频',
     contentTypeHint: 'JSON / Multipart',
-    respModeHint: '202 异步队列',
+    respModeHint: '200 同步 / 202 异步',
     summary: '文生视频、首帧图生视频与首尾帧过渡生视频，同步合成原生双声道音轨。',
     emptyHint: '不传图为文生视频，传首帧为图生视频，同时传首尾帧可生成平滑过渡视频。生成后请及时下载到本地。',
     starters: [
@@ -276,6 +276,7 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
       scheduler: 'simple',
       denoise: 1.0,
       seed: '',
+      sync: false,
     },
     primaryControls: [
       {
@@ -294,11 +295,11 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
         key: 'duration_sec',
         label: '目标时长',
         kind: 'slider',
-        min: 1,
-        max: 15,
+        min: 0.5,
+        max: 30,
         step: 0.5,
         unit: 's',
-        hint: '服务端按 fps 自动向上对齐 17k + 5 帧网格',
+        hint: '服务端按 fps 自动向上对齐 17k + 5 帧网格 (0.5..30.0s)',
       },
       {
         key: 'use_turbo_lora',
@@ -381,6 +382,12 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
         numeric: true,
         placeholder: '留空每次自动随机生成',
       },
+      {
+        key: 'sync',
+        label: '同步阻塞等待响应',
+        kind: 'switch',
+        hint: 'Web 控制台推荐保持关闭（走 202 异步队列防网关超时）',
+      },
     ],
     reqParams: [
       ['prompt', '主要', 'string', '必填', '画面动作、镜头运动与环境声音描述（1..4000 字符）'],
@@ -401,6 +408,7 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
       ['denoise', '次要', 'float', '1.0', '去噪强度（0.05..1.0）'],
       ['seed', '次要', 'int?', 'random', '随机种子（0..2^48-1）'],
       ['output_format', '次要', 'enum', 'mp4', '封装格式：mp4 | webm'],
+      ['sync', '次要', 'bool', 'false', '是否同步等待结果返回（默认 false 走 202 异步队列）'],
     ],
     respParams: [
       ['task_id', 'string', '任务唯一 ID（持久化存入 PostgreSQL）'],
@@ -554,7 +562,7 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
         key: 'output_quality',
         label: '图像压缩质量',
         kind: 'slider',
-        min: 10,
+        min: 1,
         max: 100,
         step: 1,
         unit: '%',
@@ -742,9 +750,9 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
         key: 'top_p',
         label: '核采样阈值 (Top-P)',
         kind: 'slider',
-        min: 0.05,
+        min: 0.01,
         max: 1.0,
-        step: 0.05,
+        step: 0.01,
       },
       {
         key: 'top_k',
@@ -766,9 +774,9 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
         key: 'max_new_tokens',
         label: '单条最大生成 Token 数',
         kind: 'slider',
-        min: 64,
+        min: 16,
         max: 8192,
-        step: 64,
+        step: 16,
       },
       {
         key: 'sync',
@@ -1100,20 +1108,19 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
       {
         key: 'sample_rate',
         label: '输出采样率',
-        kind: 'select',
-        options: [
-          { value: '44100', label: '44100 Hz (CD 标准)' },
-          { value: '48000', label: '48000 Hz (影视标准)' },
-          { value: '32000', label: '32000 Hz' },
-          { value: '24000', label: '24000 Hz' },
-          { value: '16000', label: '16000 Hz (语音)' },
-        ],
+        kind: 'slider',
+        min: 8000,
+        max: 192000,
+        step: 100,
+        unit: 'Hz',
+        hint: '常用 44100 Hz (CD) / 48000 Hz (影视)，支持 8000..192000 Hz',
       },
       {
         key: 'bitrate',
         label: '有损编码比特率 (MP3/M4A)',
         kind: 'chips',
         options: [
+          { value: '128k', label: '128k' },
           { value: '192k', label: '192k' },
           { value: '256k', label: '256k' },
           { value: '320k', label: '320k' },
@@ -1132,7 +1139,7 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
         key: 'segment_size',
         label: 'MDXC 切片尺寸 (Segment Size)',
         kind: 'slider',
-        min: 64,
+        min: 32,
         max: 1024,
         step: 32,
       },
@@ -1317,6 +1324,8 @@ export function buildInferenceSubmission(
     if (rawSeed !== '') payload.seed = Number(rawSeed)
     payload.enable_audio = Boolean(form.enable_audio)
     payload.output_format = form.output_format || 'mp4'
+    const isH3Sync = Boolean(form.sync)
+    payload.sync = isH3Sync
 
     if (media.firstFrame?.file) {
       hasBinaryFile = true
@@ -1340,7 +1349,7 @@ export function buildInferenceSubmission(
       if (media.firstFrame?.file) fd.append('first_frame_file', media.firstFrame.file, media.firstFrame.name)
       if (media.lastFrame?.file) fd.append('last_frame_file', media.lastFrame.file, media.lastFrame.name)
     }
-    return { payload, formData: fd, fileHints, isAsync: true }
+    return { payload, formData: fd, fileHints, isAsync: !isH3Sync }
   }
 
   if (modelId === 'flux3_klein') {

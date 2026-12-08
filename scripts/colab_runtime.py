@@ -157,20 +157,24 @@ def _load_runtime_db_env():
 
 
 def _ensure_frontend_built():
-    dist_index = ROOT / "frontend" / "dist" / "index.html"
-    if dist_index.is_file():
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from ensure_frontend import ensure_frontend_built
+
+    ensure_frontend_built(ROOT, quiet_if_fresh=False)
+
+
+def _ensure_db_migrated(env):
+    db_url = (env.get("DATABASE_DIRECT_URL") or env.get("DATABASE_URL") or "").strip()
+    if not db_url.startswith(("postgresql", "postgres://")):
         return
-    fe_dir = ROOT / "frontend"
-    if not (fe_dir / "package.json").is_file():
+    if not (ROOT / "alembic.ini").is_file():
         return
-    env = {**os.environ, "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD": "1"}
-    if not (fe_dir / "node_modules").is_dir():
-        subprocess.run(
-            ["npm", "--prefix", str(fe_dir), "install", "--no-audit", "--no-fund"],
-            check=True,
-            env=env,
-        )
-    subprocess.run(["npm", "--prefix", str(fe_dir), "run", "build"], check=True, env=env)
+    subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        cwd=ROOT,
+        env=env,
+        check=True,
+    )
 
 
 def deploy():
@@ -215,6 +219,7 @@ def deploy():
             "AI_STUDIO_COMMIT": record["commit"],
             "AI_STUDIO_PUBLIC_ORIGIN_FILE": str(previous),
         }
+        _ensure_db_migrated(env)
         save(record)
         base = f"http://127.0.0.1:{port}"
         try:

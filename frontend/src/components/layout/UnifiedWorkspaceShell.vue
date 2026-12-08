@@ -34,7 +34,7 @@ watch(
 
 <template>
   <div class="workspace-shell">
-    <!-- 工作台固定头栏 (height: 60px, 绝不折行、绝无下方弹出进度横幅) -->
+    <!-- 工作台固定头栏 (桌面端固定 60px，窄屏/390px 自动优雅双层排列确保参数按钮 100% 在屏内) -->
     <header class="ws-topbar" data-testid="workspace-topbar">
       <div class="ws-brand">
         <img :src="spec.logo" :alt="spec.shortName" class="ws-logo" />
@@ -47,9 +47,11 @@ watch(
         </div>
       </div>
 
-      <div class="ws-top-right">
+      <div class="ws-top-capsules">
         <ResourceCapsuleGroup :model-id="modelId" compact />
+      </div>
 
+      <div class="ws-top-actions">
         <div class="view-seg">
           <button
             type="button"
@@ -73,6 +75,7 @@ watch(
           v-if="activeView === 'workbench'"
           type="button"
           class="btn-pill drawer-toggle-btn"
+          data-testid="workspace-drawer-toggle"
           @click="mobileDrawerOpen = !mobileDrawerOpen"
         >
           参数面板
@@ -214,10 +217,16 @@ watch(
   text-overflow: ellipsis;
 }
 
-.ws-top-right {
+.ws-top-capsules {
   display: flex;
   align-items: center;
-  gap: 10px;
+  flex-shrink: 0;
+}
+
+.ws-top-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   flex-shrink: 0;
 }
 
@@ -347,6 +356,62 @@ watch(
     inset: 0;
     z-index: 30;
     background: rgba(15, 23, 42, 0.25);
+  }
+}
+
+/* 超窄屏 / 390px 手机视口自适应：顶栏规整为两行 Grid，确保「参数面板」按钮 100% 处于屏内右侧不溢出 */
+@media (max-width: 900px) {
+  .ws-topbar {
+    height: auto;
+    padding: 8px 10px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto auto;
+    gap: 6px 8px;
+  }
+
+  .ws-brand {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .ws-repo,
+  .ws-tag {
+    display: none;
+  }
+
+  .ws-name {
+    font-size: 13.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ws-top-actions {
+    grid-column: 2;
+    grid-row: 1;
+    gap: 6px;
+  }
+
+  .seg-btn {
+    height: 26px;
+    padding: 0 8px;
+    font-size: 11px;
+  }
+
+  .drawer-toggle-btn {
+    height: 28px;
+    padding: 0 9px;
+    font-size: 11.5px;
+  }
+
+  .ws-top-capsules {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    width: 100%;
+  }
+
+  .ws-top-capsules :deep(.capsule-group.compact) {
+    width: 100%;
   }
 }
 </style>

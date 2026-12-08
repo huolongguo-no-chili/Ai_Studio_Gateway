@@ -58,6 +58,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   })
   const detailTaskId = ref<string | null>(null)
   const watchers = new Map<string, number>()
+  const inflightRuns = new Map<
+    ModelId,
+    { controller: AbortController; idemKey: string; userStopped: boolean }
+  >()
 
   function resetForm(modelId: ModelId): void {
     Object.assign(forms[modelId], { ...MODEL_SPECS[modelId].defaults })
@@ -175,9 +179,35 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       return
     }
 
+    const idemKey = `ui_${modelId}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+    const controller = new AbortController()
+    const runCtx = { controller, idemKey, userStopped: false }
+    inflightRuns.set(modelId, runCtx)
     submitting[modelId] = true
+
+    // 同步模式下，请求阻塞期间自动后台捕获后端已入库的活跃 task_id，确保实时进度展示与点「停止任务」100% 生效
+    let syncAttachTimer: number | null = null
+    if (!built.isAsync) {
+      syncAttachTimer = window.setTimeout(async () => {
+        if (!submitting[modelId] || runCtx.userStopped) return
+        try {
+          const active = await fetchTasksPage({ model: modelId, active: true })
+          const hit = active.tasks[0]
+          if (hit && submitting[modelId]) {
+            currentTasks[modelId] = hit
+            watchTaskUntilSettled(hit.task_id, modelId)
+          }
+        } catch {
+          // 忽略探测瞬断
+        }
+      }, 150)
+    }
+
     try {
-      const resp = await submitModelInference(spec.endpoint, built.payload, built.formData)
+      const resp = await submitModelInference(spec.endpoint, built.payload, built.formData, {
+        signal: controller.signal,
+        idempotencyKey: idemKey,
+      })
       if (resp && typeof resp === 'object' && 'task_id' in resp && 'status' in resp) {
         const task = resp as TaskRecord
         currentTasks[modelId] = task
@@ -185,7 +215,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           watchTaskUntilSettled(task.task_id, modelId)
         }
       } else {
-        // 同步模式直接返回结果对象或纯文本，拉取最新一条落库记录填充舞台
         const latest = await fetchTasksPage({ model: modelId, page: 1, page_size: 1 })
         if (latest.tasks.length > 0) {
           currentTasks[modelId] = latest.tasks[0]
@@ -203,7 +232,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             request_details: built.payload,
             timeline: [],
             vram_snapshot: {},
-            has_ephemeral_media: modelId === 'flux3_klein' || modelId === 'bs_roformer',
+            has_ephemeral_media:
+              modelId === 'minimax_h3' || modelId === 'flux3_klein' || modelId === 'bs_roformer',
             media_available: true,
             result: wrappedResult,
           }
@@ -211,18 +241,51 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         conn.notify(`${spec.shortName} 同步推理已完成`, 'ok')
       }
     } catch (err) {
+      if (runCtx.userStopped || (err instanceof DOMException && err.name === 'AbortError')) {
+        return
+      }
       conn.notify(err instanceof Error ? err.message : '提交推理请求失败', 'err')
     } finally {
+      if (syncAttachTimer !== null) window.clearTimeout(syncAttachTimer)
+      if (inflightRuns.get(modelId) === runCtx) {
+        inflightRuns.delete(modelId)
+      }
       submitting[modelId] = false
     }
   }
 
   async function stopActiveTask(modelId: ModelId): Promise<void> {
-    const task = currentTasks[modelId]
-    if (!task || (task.status !== 'queued' && task.status !== 'running')) return
     const conn = useConnectionStore()
+    const inflight = inflightRuns.get(modelId)
+    let targetTask = currentTasks[modelId]
+
+    // 若为同步阻塞请求且尚未附着到活跃 task_id，先向后端查询当前模型的活跃任务 ID
+    if ((!targetTask || (targetTask.status !== 'queued' && targetTask.status !== 'running')) && inflight) {
+      try {
+        const active = await fetchTasksPage({ model: modelId, active: true })
+        if (active.tasks.length > 0) {
+          targetTask = active.tasks[0]
+          currentTasks[modelId] = targetTask
+        }
+      } catch {
+        // 忽略查询异常继续尝试中止
+      }
+    }
+
+    if (inflight) {
+      inflight.userStopped = true
+      inflight.controller.abort()
+    }
+
+    if (!targetTask || (targetTask.status !== 'queued' && targetTask.status !== 'running')) {
+      if (inflight) {
+        conn.notify('已中止同步推理请求', 'warn')
+      }
+      return
+    }
+
     try {
-      const updated = await cancelInferenceTask(task.task_id)
+      const updated = await cancelInferenceTask(targetTask.task_id)
       currentTasks[modelId] = updated
       conn.notify('已发送任务停止信号', 'warn')
     } catch (err) {

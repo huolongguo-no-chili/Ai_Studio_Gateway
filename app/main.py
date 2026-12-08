@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import json
 import logging
 import mimetypes
 import os
@@ -59,7 +60,15 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             if not public_origin:
                 origin_file = os.environ.get("AI_STUDIO_PUBLIC_ORIGIN_FILE", "").strip()
                 if origin_file and Path(origin_file).is_file():
-                    public_origin = Path(origin_file).read_text(encoding="utf-8").strip() or None
+                    raw_origin = Path(origin_file).read_text(encoding="utf-8", errors="ignore").strip()
+                    if raw_origin.startswith("{"):
+                        try:
+                            parsed_origin = json.loads(raw_origin).get("public_origin")
+                            public_origin = str(parsed_origin).strip() if parsed_origin else None
+                        except ValueError:
+                            public_origin = None
+                    else:
+                        public_origin = raw_origin or None
             task_manager.register_current_node(
                 boot_id=system.BOOT_ID,
                 gpu_name=str(gpu.get("gpu_name") or "CPU"),
@@ -86,7 +95,8 @@ def _resolve_frontend_root() -> Path:
 
 
 def _safe_static_file(root: Path, rel_path: str) -> Path | None:
-    if not rel_path or ".." in rel_path.split("/"):
+    parts = [p for p in rel_path.split("/") if p]
+    if not parts or any(p == ".." or p.startswith(".") for p in parts):
         return None
     try:
         resolved_root = root.resolve()
@@ -128,7 +138,7 @@ def create_app() -> FastAPI:
         path = request.url.path
         if path.startswith("/api/"):
             response.headers["Cache-Control"] = "private, no-store"
-        elif path == "/" or path.startswith("/assets/") or path.startswith("/logos/"):
+        else:
             response.headers["Cache-Control"] = "no-cache"
         return response
 

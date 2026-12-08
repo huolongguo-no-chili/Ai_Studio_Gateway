@@ -96,11 +96,12 @@ export async function apiRequest<T>(
     json?: unknown
     formData?: FormData
     signal?: AbortSignal
+    headers?: Record<string, string>
   } = {},
 ): Promise<T> {
   const base = getStoredBaseUrl()
   const url = path.startsWith('http') ? path : `${base}${path}`
-  const headers: Record<string, string> = {}
+  const headers: Record<string, string> = { ...(options.headers || {}) }
   const apiKey = getStoredApiKey()
   if (apiKey) {
     headers['X-API-Key'] = apiKey

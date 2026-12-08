@@ -63,12 +63,8 @@ cmd_start() {
     return 1
   fi
 
-  if [[ ! -f "${REPO_ROOT}/frontend/dist/index.html" ]] && command -v npm >/dev/null 2>&1; then
-    echo "检测到 frontend/dist 尚未构建，正在构建 Vue 3 前端产物..."
-    if [[ ! -d "${REPO_ROOT}/frontend/node_modules" ]]; then
-      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm --prefix "${REPO_ROOT}/frontend" install --no-audit --no-fund
-    fi
-    npm --prefix "${REPO_ROOT}/frontend" run build
+  if [[ -f "${REPO_ROOT}/scripts/ensure_frontend.py" ]]; then
+    "${py_bin}" "${REPO_ROOT}/scripts/ensure_frontend.py"
   fi
 
   mkdir -p "$(dirname "${LOG_FILE}")"

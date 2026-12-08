@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import MarkdownJsonBlock from '@/components/common/MarkdownJsonBlock.vue'
 import { HY_MT3_LANGS, MODEL_SPECS } from '@/specs/models'
 import { useConnectionStore } from '@/stores/connection'
 import { useResourcesStore } from '@/stores/resources'
@@ -32,6 +33,23 @@ const translationsList = computed<string[]>(() => {
 })
 
 const outputText = computed(() => translationsList.value.join('\n'))
+
+const structuredJsonOutput = computed<unknown | null>(() => {
+  const raw = outputText.value.trim()
+  if (!raw) return null
+  const taskFmt = task.value?.request_details?.format_type || form.value.format_type
+  const looksJson =
+    (raw.startsWith('{') && raw.endsWith('}')) || (raw.startsWith('[') && raw.endsWith(']'))
+  if (taskFmt !== 'json' && !looksJson) return null
+  try {
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed === 'object') return parsed
+  } catch {
+    // 若选择了 json 模式但译文非严格 JSON，仍走 MarkdownJsonBlock 原文代码块渲染
+    if (taskFmt === 'json') return raw
+  }
+  return null
+})
 
 function swapLanguages(): void {
   if (!form.value.source_lang) {
@@ -117,6 +135,13 @@ function handleAction(): void {
           <div class="pulse-ring"></div>
           <div class="state-title">{{ task?.progress?.stage || '正在执行多语结构化精翻...' }}</div>
         </div>
+
+        <MarkdownJsonBlock
+          v-else-if="structuredJsonOutput !== null"
+          :value="structuredJsonOutput"
+          lang="json"
+          :max-height="460"
+        />
 
         <template v-else-if="translationsList.length > 1">
           <div class="batch-items">

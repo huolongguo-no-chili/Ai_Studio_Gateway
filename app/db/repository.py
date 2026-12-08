@@ -1,23 +1,42 @@
-"""任务与时间线规范化数据仓库（确保非结构化媒体零入库、主表列表毫秒级分页）。"""
+"""任务与时间线规范化数据仓库（确保非结构化媒体零入库、旧 SQLite 无缝迁入、主表毫秒级分页）。"""
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
+from pathlib import Path
 import re
+import sqlite3
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
-from sqlalchemy import func, or_, select, tuple_
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.orm import Session, selectinload, sessionmaker
 
 from app.db.models import GatewayNode, InferenceTask, TaskTimelineEvent
 
 logger = logging.getLogger("gateway.db.repo")
 
-_DATA_URI_RE = re.compile(r"^data:([^;,]+);base64,(.+)$", re.DOTALL)
+# 兼容带任意参数（如 ;rate=16000;charset=utf-8）或空白的 Data-URI Base64
+_DATA_URI_RE = re.compile(r"^\s*data:([^,]{0,160}?);base64\s*,(.*)$", re.DOTALL | re.IGNORECASE)
 _RAW_B64_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
+
+# 语义上用于承载音视频/图像输入的字段名：凡非 http(s):// 或 /api/ URL 的字符串一律按内联媒体脱敏
+_MEDIA_FIELD_KEYS = frozenset(
+    {
+        "audio",
+        "audio_base64",
+        "first_frame",
+        "last_frame",
+        "image",
+        "image_base64",
+        "video",
+        "video_base64",
+        "reference_images",
+        "inline_preview",
+    }
+)
 
 
 def dt_from_ts(ts: Optional[float]) -> Optional[datetime]:
@@ -34,11 +53,27 @@ def ts_from_dt(dt: Optional[datetime]) -> Optional[float]:
     return round(dt.timestamp(), 3)
 
 
-def sanitize_structured_payload(obj: Any, *, strip_urls: bool = False, _depth: int = 0) -> Any:
+def _looks_like_raw_base64(val: str) -> bool:
+    compact = re.sub(r"\s+", "", val)
+    if len(compact) < 128:
+        return False
+    # 自然语言句子含大量空格或标点；若空白占比极低且全为 Base64 字符集则判定为 Base64 载荷
+    if len(compact) < len(val) * 0.9:
+        return False
+    return bool(_RAW_B64_RE.fullmatch(compact))
+
+
+def sanitize_structured_payload(
+    obj: Any,
+    *,
+    strip_urls: bool = False,
+    _key: str = "",
+    _depth: int = 0,
+) -> Any:
     """
-    递归清洗入库 JSON 载荷，严格保障非结构化二进制媒体（图片/音视频流/大段 Base64）零字节入库：
-    - 剥离一切 bytes / Data-URI / 长 Base64 字符串为体积元数据摘要；
-    - strip_urls=True 时将临时文件 URL 归一化为无签名相对路径（出库时按节点在线状态动态现签）。
+    递归清洗入库 JSON 载荷，严格保障非结构化二进制媒体（图片/音视频流/任意长度 Base64）零字节入库：
+    - 识别带任意 MIME 参数的 Data-URI、媒体字段内联 Base64 以及任意字段裸 Base64 并转为体积摘要；
+    - strip_urls=True 时将临时文件 URL 归一化为无签名相对路径（出库时仅对同会话有效文件动态现签）。
     """
     if _depth > 8:
         return str(obj)[:200]
@@ -50,22 +85,48 @@ def sanitize_structured_payload(obj: Any, *, strip_urls: bool = False, _depth: i
     if isinstance(obj, str):
         m = _DATA_URI_RE.match(obj)
         if m:
-            mime = m.group(1)
-            approx_kb = round(len(m.group(2)) * 3 / 4 / 1024, 1)
+            mime = m.group(1).strip() or "application/octet-stream"
+            raw_b64 = re.sub(r"\s+", "", m.group(2))
+            approx_kb = round(len(raw_b64) * 3 / 4 / 1024, 1)
             return f"<data-uri {mime} · base64 约 {approx_kb} KB>"
-        stripped = obj.replace("\n", "").replace("\r", "")
-        if len(stripped) > 512 and " " not in obj[:512] and _RAW_B64_RE.match(stripped[:512]):
-            approx_kb = round(len(stripped) * 3 / 4 / 1024, 1)
+
+        low_head = obj[:220].lower()
+        if ";base64," in low_head:
+            idx = low_head.find(";base64,")
+            raw_b64 = re.sub(r"\s+", "", obj[idx + 8 :])
+            approx_kb = round(len(raw_b64) * 3 / 4 / 1024, 1)
+            return f"<data-uri base64 · 约 {approx_kb} KB>"
+
+        trimmed = obj.strip()
+        is_url_like = trimmed.startswith(("http://", "https://", "/api/"))
+        is_already_tag = trimmed.startswith("<") and trimmed.endswith(">")
+
+        if _key in _MEDIA_FIELD_KEYS and trimmed and not is_url_like and not is_already_tag:
+            compact = re.sub(r"\s+", "", trimmed)
+            approx_kb = round(len(compact) * 3 / 4 / 1024, 2)
+            return f"<base64 媒体载荷 · 约 {approx_kb} KB>"
+
+        if not is_url_like and _looks_like_raw_base64(trimmed):
+            compact = re.sub(r"\s+", "", trimmed)
+            approx_kb = round(len(compact) * 3 / 4 / 1024, 1)
             return f"<base64 载荷 · 约 {approx_kb} KB>"
-        if not strip_urls and obj.startswith(("http://", "https://", "/api/")) and "?" in obj:
-            parsed = urlsplit(obj)
+
+        if not strip_urls and is_url_like and "?" in trimmed:
+            parsed = urlsplit(trimmed)
             return urlunsplit((parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path, "[redacted]", ""))
+
         if len(obj) > 16000:
             return f"{obj[:12000]}...（共 {len(obj)} 字符，超出单字段上限已截断）"
         return obj
+
     if isinstance(obj, dict):
         cleaned = {
-            str(k): sanitize_structured_payload(v, strip_urls=strip_urls, _depth=_depth + 1)
+            str(k): sanitize_structured_payload(
+                v,
+                strip_urls=strip_urls,
+                _key=str(k).lower(),
+                _depth=_depth + 1,
+            )
             for k, v in obj.items()
         }
         if strip_urls and isinstance(cleaned.get("filename"), str):
@@ -74,12 +135,17 @@ def sanitize_structured_payload(obj: Any, *, strip_urls: bool = False, _depth: i
                 if url_key in cleaned:
                     cleaned[url_key] = f"/api/v1/files/{fname}"
         return cleaned
+
     if isinstance(obj, (list, tuple)):
         limit = 5000 if strip_urls else 120
-        items = [sanitize_structured_payload(v, strip_urls=strip_urls, _depth=_depth + 1) for v in obj[:limit]]
+        items = [
+            sanitize_structured_payload(v, strip_urls=strip_urls, _key=_key, _depth=_depth + 1)
+            for v in obj[:limit]
+        ]
         if len(obj) > limit:
             items.append(f"...（其余 {len(obj) - limit} 项已省略）")
         return items
+
     return str(obj)[:300]
 
 
@@ -96,16 +162,11 @@ def _truncate_utf8_str(val: str, max_bytes: int) -> str:
 
 
 def enforce_json_byte_budget(obj: Any, max_bytes: int, *, is_result: bool = False) -> Dict[str, Any]:
-    """
-    严格确保写入 PostgreSQL JSONB 字段的 UTF-8 体积低于表级 pg_column_size CHECK 约束：
-    - request_details 约束 <= 65536 字节（预算控制在 46000 字节内）；
-    - result_payload  约束 <= 262144 字节（预算控制在 210000 字节内）。
-    """
+    """严格确保写入 PostgreSQL JSONB 字段的 UTF-8 体积低于表级 pg_column_size CHECK 约束。"""
     data: Dict[str, Any] = dict(obj) if isinstance(obj, dict) else {"value": obj}
     if _json_utf8_len(data) <= max_bytes:
         return data
 
-    # 第 1 级：优先裁剪大体积逐词时间轴列表（保留核心正文与断句）
     if is_result:
         for list_key in ("timestamps", "alignments", "segments", "translations"):
             arr = data.get(list_key)
@@ -117,7 +178,6 @@ def enforce_json_byte_budget(obj: Any, max_bytes: int, *, is_result: bool = Fals
                 if _json_utf8_len(data) <= max_bytes:
                     return data
 
-    # 第 2 级：折叠超长字符串与大数组（如 20000 汉字台词或大批量 texts）
     per_str_budget = max(1024, max_bytes // max(2, len(data) + 1))
     compacted: Dict[str, Any] = {}
     for k, v in data.items():
@@ -139,7 +199,6 @@ def enforce_json_byte_budget(obj: Any, max_bytes: int, *, is_result: bool = Fals
         compacted["_storage_compacted"] = True
         return compacted
 
-    # 第 3 级兜底：确保任何极端嵌套结构 100% 不会触发 PostgreSQL CheckViolation
     preview = _truncate_utf8_str(json.dumps(compacted, ensure_ascii=False, default=str), max_bytes - 256)
     return {"_storage_compacted": True, "summary_preview": preview}
 
@@ -150,8 +209,14 @@ class TaskRepository:
     def __init__(self, session_factory: sessionmaker[Session]) -> None:
         self._session_factory = session_factory
 
-    def ensure_node_exists(self, boot_id: str, app_version: str = "5.0.0") -> None:
-        """幂等确保当前 boot_id 在 gateway_nodes 表中存在，保障外键引用完整。"""
+    def ensure_node_exists(
+        self,
+        boot_id: str,
+        app_version: str = "5.0.0",
+        *,
+        status: str = "online",
+    ) -> None:
+        """幂等确保指定 boot_id 在 gateway_nodes 表中存在，保障外键引用完整。"""
         if not boot_id:
             return
         now = datetime.now(timezone.utc)
@@ -161,13 +226,13 @@ class TaskRepository:
                 session.add(
                     GatewayNode(
                         boot_id=boot_id,
-                        gpu_name="initializing",
+                        gpu_name="legacy" if status == "offline" else "initializing",
                         vram_total_gb=0.0,
                         ram_total_gb=0.0,
                         public_origin=None,
                         app_version=app_version,
                         git_commit=None,
-                        status="online",
+                        status=status,
                         started_at=now,
                         last_heartbeat_at=now,
                     )
@@ -213,6 +278,16 @@ class TaskRepository:
                 node.last_heartbeat_at = now
             session.commit()
 
+    def touch_node_heartbeat(self, boot_id: str) -> None:
+        if not boot_id:
+            return
+        now = datetime.now(timezone.utc)
+        with self._session_factory() as session:
+            node = session.get(GatewayNode, boot_id)
+            if node is not None and node.status == "online":
+                node.last_heartbeat_at = now
+                session.commit()
+
     def mark_node_offline(self, boot_id: str) -> None:
         now = datetime.now(timezone.utc)
         with self._session_factory() as session:
@@ -222,9 +297,18 @@ class TaskRepository:
                 node.last_heartbeat_at = now
                 session.commit()
 
-    def recover_interrupted_tasks(self, current_boot_id: Optional[str] = None) -> List[str]:
-        """将先前未正常结束的 queued/running 任务收敛为 gateway_restarted 终态。"""
+    def recover_interrupted_tasks(
+        self,
+        current_boot_id: Optional[str] = None,
+        *,
+        heartbeat_ttl_sec: int = 90,
+    ) -> List[str]:
+        """
+        将崩溃或已下线节点的未结束任务收敛为 gateway_restarted 终态；
+        绝不误杀其他已正式上线且心跳鲜活的活跃网关节点的任务。
+        """
         now = datetime.now(timezone.utc)
+        stale_cutoff = now - timedelta(seconds=max(10, heartbeat_ttl_sec))
         recovered_ids: List[str] = []
         with self._session_factory() as session:
             stmt = (
@@ -232,12 +316,33 @@ class TaskRepository:
                 .options(selectinload(InferenceTask.events))
                 .where(InferenceTask.status.in_(("queued", "running")))
             )
-            if current_boot_id is not None:
-                stmt = stmt.where(
-                    or_(InferenceTask.node_boot_id.is_(None), InferenceTask.node_boot_id != current_boot_id)
-                )
-            rows = list(session.scalars(stmt).all())
-            for task in rows:
+            candidates = list(session.scalars(stmt).all())
+            if not candidates:
+                return []
+
+            node_ids = {t.node_boot_id for t in candidates if t.node_boot_id}
+            nodes_by_id: Dict[str, GatewayNode] = {}
+            if node_ids:
+                for n in session.scalars(select(GatewayNode).where(GatewayNode.boot_id.in_(node_ids))).all():
+                    nodes_by_id[n.boot_id] = n
+
+            for task in candidates:
+                nb = task.node_boot_id
+                if nb and current_boot_id and nb != current_boot_id:
+                    owner = nodes_by_id.get(nb)
+                    if (
+                        owner is not None
+                        and owner.status == "online"
+                        and owner.gpu_name != "initializing"
+                    ):
+                        hb = owner.last_heartbeat_at
+                        if hb is not None:
+                            hb_utc = hb if hb.tzinfo is not None else hb.replace(tzinfo=timezone.utc)
+                            if hb_utc >= stale_cutoff:
+                                # 另一个在线实例心跳鲜活，仍在活跃运行该任务，严禁跨节点误标失败
+                                continue
+                        owner.status = "offline"
+
                 recovered_ids.append(task.task_id)
                 task.status = "failed"
                 task.phase = "failed"
@@ -257,9 +362,218 @@ class TaskRepository:
                         created_at=now,
                     )
                 )
-            if rows:
+            if recovered_ids:
                 session.commit()
         return recovered_ids
+
+    def migrate_legacy_sqlite(self, legacy_db_path: Path) -> int:
+        """
+        自动将旧版 SQLite 单表 JSON 账本（tasks(id, data)）幂等清洗并迁入新版规范化三表：
+        - 自动剥离旧记录中可能残留的 Base64 / 二进制载荷；
+        - 拆分 timeline 写入 task_timeline_events；
+        - 迁入完成后将旧表重命名为 tasks_migrated_v5，避免重复扫描并保留备份。
+        """
+        if not legacy_db_path.is_file():
+            return 0
+        try:
+            conn = sqlite3.connect(str(legacy_db_path), timeout=10)
+        except sqlite3.Error:
+            return 0
+
+        raw_rows: List[Tuple[str, str]] = []
+        try:
+            cur = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='tasks'"
+            )
+            if cur.fetchone() is None:
+                conn.close()
+                return 0
+            col_names = {row[1] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+            if not {"id", "data"}.issubset(col_names):
+                conn.close()
+                return 0
+            raw_rows = list(conn.execute("SELECT id, data FROM tasks ORDER BY rowid").fetchall())
+        except sqlite3.Error:
+            conn.close()
+            return 0
+
+        if not raw_rows:
+            try:
+                conn.execute("ALTER TABLE tasks RENAME TO tasks_migrated_v5")
+                conn.commit()
+            except sqlite3.Error:
+                pass
+            conn.close()
+            return 0
+
+        legacy_boot_id = "legacy_sqlite_archive"
+        self.ensure_node_exists(legacy_boot_id, status="offline")
+
+        valid_models = {
+            "minimax_h3",
+            "flux3_klein",
+            "hy_mt3",
+            "qwen3_asr",
+            "qwen3_aligner",
+            "bs_roformer",
+        }
+        migrated_count = 0
+        now_dt = datetime.now(timezone.utc)
+
+        with self._session_factory() as session:
+            existing_ids = set(
+                session.scalars(
+                    select(InferenceTask.task_id).where(
+                        InferenceTask.task_id.in_([str(r[0]) for r in raw_rows if r[0]])
+                    )
+                ).all()
+            )
+
+            for row_id, raw_json in raw_rows:
+                try:
+                    rec = json.loads(raw_json)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                tid = str(rec.get("task_id") or row_id or "").strip()
+                model_id = str(rec.get("model") or "").strip()
+                if not tid or tid in existing_ids or model_id not in valid_models:
+                    continue
+
+                mode = str(rec.get("mode") or "async")
+                if mode not in ("sync", "async"):
+                    mode = "async"
+                st = str(rec.get("status") or "failed")
+                interrupted = st in ("queued", "running")
+                if interrupted or st not in ("succeeded", "failed", "cancelled"):
+                    st = "failed"
+                phase = str(rec.get("phase") or st)
+                if interrupted:
+                    phase = "failed"
+
+                created_dt = dt_from_ts(rec.get("created_at")) or now_dt
+                started_dt = dt_from_ts(rec.get("started_at"))
+                finished_dt = dt_from_ts(rec.get("finished_at")) or (now_dt if interrupted else None)
+                cancel_dt = dt_from_ts(rec.get("cancel_requested_at"))
+
+                elapsed_sec: Optional[float] = None
+                if started_dt is not None and finished_dt is not None:
+                    elapsed_sec = round(max(0.0, (finished_dt - started_dt).total_seconds()), 2)
+
+                clean_summary = sanitize_structured_payload(rec.get("params_summary") or {})
+                raw_clean_req = sanitize_structured_payload(rec.get("request_details") or {})
+                clean_req = enforce_json_byte_budget(
+                    raw_clean_req if isinstance(raw_clean_req, dict) else {},
+                    46000,
+                    is_result=False,
+                )
+
+                clean_res: Optional[Dict[str, Any]] = None
+                if rec.get("result") is not None:
+                    sanitized_res = sanitize_structured_payload(rec.get("result"), strip_urls=True)
+                    clean_res = enforce_json_byte_budget(
+                        sanitized_res if isinstance(sanitized_res, dict) else {"value": sanitized_res},
+                        210000,
+                        is_result=True,
+                    )
+
+                media_files = [
+                    str(f) for f in (rec.get("output_files") or []) if isinstance(f, str) and f
+                ]
+                err_dict = rec.get("error") if isinstance(rec.get("error"), dict) else {}
+                err_code = "gateway_restarted" if interrupted else err_dict.get("code")
+                err_msg = (
+                    "网关已升级重启，先前未结束的旧任务已中断"
+                    if interrupted
+                    else err_dict.get("message")
+                )
+                err_details = (
+                    sanitize_structured_payload(err_dict.get("details"))
+                    if err_dict.get("details") is not None
+                    else None
+                )
+                clean_snap = sanitize_structured_payload(rec.get("vram_snapshot") or {})
+
+                task_obj = InferenceTask(
+                    task_id=tid,
+                    node_boot_id=legacy_boot_id,
+                    model_id=model_id,
+                    mode=mode,
+                    endpoint=str(rec.get("endpoint") or ""),
+                    status=st,
+                    phase=phase,
+                    idempotency_key=rec.get("request_key") or None,
+                    request_fingerprint=rec.get("fingerprint") or None,
+                    params_summary=clean_summary if isinstance(clean_summary, dict) else {},
+                    request_details=clean_req,
+                    result_payload=clean_res,
+                    has_ephemeral_media=bool(media_files),
+                    media_files=media_files,
+                    vram_snapshot=clean_snap if isinstance(clean_snap, dict) else {},
+                    error_code=str(err_code) if err_code else None,
+                    error_message=str(err_msg) if err_msg else None,
+                    error_details=err_details,
+                    created_at=created_dt,
+                    started_at=started_dt,
+                    cancel_requested_at=cancel_dt,
+                    finished_at=finished_dt,
+                    elapsed_sec=elapsed_sec,
+                )
+                session.add(task_obj)
+                session.flush()
+
+                raw_tl = rec.get("timeline") if isinstance(rec.get("timeline"), list) else []
+                seq_num = 0
+                for ev in raw_tl:
+                    if not isinstance(ev, dict):
+                        continue
+                    seq_num += 1
+                    ev_status = str(ev.get("status") or "info")
+                    if ev_status not in ("info", "ok", "warn", "err"):
+                        ev_status = "info"
+                    session.add(
+                        TaskTimelineEvent(
+                            task_id=tid,
+                            seq=seq_num,
+                            stage=str(ev.get("stage") or "历史记录"),
+                            status=ev_status,
+                            message=str(ev.get("message") or ""),
+                            elapsed_sec=round(max(0.0, float(ev.get("elapsed_sec") or 0.0)), 2),
+                            created_at=dt_from_ts(ev.get("ts")) or created_dt,
+                        )
+                    )
+                if interrupted:
+                    seq_num += 1
+                    session.add(
+                        TaskTimelineEvent(
+                            task_id=tid,
+                            seq=seq_num,
+                            stage="执行中断",
+                            status="err",
+                            message=str(err_msg),
+                            elapsed_sec=0.0,
+                            created_at=now_dt,
+                        )
+                    )
+
+                existing_ids.add(tid)
+                migrated_count += 1
+
+            session.commit()
+
+        try:
+            conn.execute("DROP TABLE IF EXISTS tasks_migrated_v5")
+            conn.execute("ALTER TABLE tasks RENAME TO tasks_migrated_v5")
+            conn.commit()
+        except sqlite3.Error:
+            logger.warning("重命名已迁移旧 SQLite 表失败 %s", legacy_db_path, exc_info=True)
+        finally:
+            conn.close()
+
+        if migrated_count:
+            logger.info("已从旧版 SQLite 账本无缝迁入 %d 条历史任务至新数据库", migrated_count)
+        return migrated_count
 
     def find_by_idempotency_key(self, key: str) -> Optional[InferenceTask]:
         if not key:
@@ -310,7 +624,7 @@ class TaskRepository:
                 idempotency_key=idempotency_key,
                 request_fingerprint=request_fingerprint,
                 params_summary=clean_summary if isinstance(clean_summary, dict) else {},
-                request_details=clean_details if isinstance(clean_details, dict) else {},
+                request_details=clean_details,
                 has_ephemeral_media=False,
                 media_files=[],
                 vram_snapshot={},
@@ -462,7 +776,7 @@ class TaskRepository:
             task.elapsed_sec = (
                 round(max(0.0, finished_at - started_at), 2) if started_at is not None else 0.0
             )
-            task.result_payload = clean_result if isinstance(clean_result, dict) else {"value": clean_result}
+            task.result_payload = clean_result
             task.has_ephemeral_media = bool(media_files)
             task.media_files = list(media_files)
             snap = dict(task.vram_snapshot or {})
@@ -616,7 +930,11 @@ def serialize_task_row(
     check_media_exists: Callable[[List[str]], bool],
     live_seq: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """将 ORM InferenceTask 行统一序列化为前端与 REST 接口标准字典，并动态计算临时媒体可下载态。"""
+    """
+    将 ORM InferenceTask 行统一序列化为前端与 REST 接口标准字典：
+    - 仅当 `task.node_boot_id == current_boot_id` 且本地文件存在时 `media_available=True` 并签发短期下载链接；
+    - 任何旧算力会话（`node_boot_id != current_boot_id` 或 `node_boot_id is None`）一律剥离下载 URL 置为 None。
+    """
     import time
     from app.auth import refresh_result_urls, scoped_url
 
@@ -635,16 +953,17 @@ def serialize_task_row(
     media_available = bool(
         has_media
         and task.status == "succeeded"
-        and (task.node_boot_id is None or task.node_boot_id == current_boot_id)
+        and bool(task.node_boot_id)
+        and task.node_boot_id == current_boot_id
         and check_media_exists(media_files)
     )
 
     result_out = task.result_payload
-    if result_out is not None and base_url is not None:
+    if result_out is not None:
         if has_media and not media_available:
-            # 历史已释放算力实例的临时媒体不再签发失效下载链接，保留结构化元数据供详情展示
+            # 无条件剥离旧算力会话或已失效临时媒体的一切下载链接，绝不跨会话泄漏下载直链
             result_out = _strip_expired_media_urls(result_out)
-        else:
+        elif base_url is not None:
             result_out = refresh_result_urls(result_out, base_url)
 
     error_obj: Optional[Dict[str, Any]] = None
