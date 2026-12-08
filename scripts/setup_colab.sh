@@ -32,7 +32,7 @@ if command -v npm >/dev/null 2>&1; then
   python3 "${APP_DIR}/scripts/ensure_frontend.py"
 fi
 
-if [ -n "${DATABASE_DIRECT_URL:-}${DATABASE_URL:-}" ]; then
+if [ -n "${DATABASE_DIRECT_URL:-}" ]; then
   (cd "${APP_DIR}" && alembic upgrade head)
 fi
 
