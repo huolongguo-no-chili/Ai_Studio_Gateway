@@ -33,10 +33,12 @@ _DATA_URI_RE = re.compile(
     _DATA_URI_PREFIX + r"[ \t]*([A-Za-z0-9+/_=-]*(?:\r?\n[ \t]*[A-Za-z0-9+/_=-]+)*)",
     re.IGNORECASE,
 )
-_RAW_B64_TOKEN = re.compile(r"[A-Za-z0-9+/_=-]{128,}")
+_B64_BODY_CHARS = r"[A-Za-z0-9+/_-]"
+_RAW_B64_TOKEN = re.compile(rf"{_B64_BODY_CHARS}{{128,}}={{0,2}}")
 _WRAPPED_B64 = re.compile(
-    r"(?:[A-Za-z0-9+/_=-]+[ \t]*\r?\n[ \t]*|[A-Za-z0-9+/_=-]{32,}[ \t]+)+[A-Za-z0-9+/_=-]+"
+    rf"(?:{_B64_BODY_CHARS}+[ \t]*\r?\n[ \t]*|{_B64_BODY_CHARS}{{32,}}[ \t]+)+{_B64_BODY_CHARS}+={{0,2}}"
 )
+_URL_SPAN_RE = re.compile(r"""(?:https?://|/api/)[^\s"'<>]+""", re.IGNORECASE)
 
 # 语义上用于承载音视频/图像输入的字段名：凡非 http(s):// 或 /api/ URL 的字符串一律按内联媒体脱敏
 _MEDIA_FIELD_KEYS = frozenset(
@@ -78,22 +80,86 @@ def _redact_data_uri(match: re.Match[str]) -> str:
     return _media_tag("data-uri " + (match[1] or "base64"), match[2])
 
 
+def _is_probable_b64_payload(candidate: str, *, wrapped: bool = False) -> bool:
+    parts = candidate.split()
+    compact = "".join(parts)
+    if len(compact) < 128:
+        return False
+    body = compact.rstrip("=")
+    # 合法 Base64 末尾最多 2 个 '=' 且中间绝不含 '='，总长度模 4 不可能为 1
+    if len(compact) - len(body) > 2 or "=" in body or len(compact) % 4 == 1:
+        return False
+    # 排除纯小写加下划线/连字符的长标识符（如 snake_case / kebab-case 路径段）
+    if ("_" in body or "-" in body) and body.lower() == body and any(c.isalpha() for c in body):
+        return False
+    if wrapped and len(parts) > 1:
+        head_lens = {len(p) for p in parts[:-1]}
+        # 折行/分块 Base64 前 N-1 段要么具有统一固定列宽 (>=16)，要么每段均 >=32 字符
+        if not ((len(head_lens) == 1 and next(iter(head_lens)) >= 16) or min(head_lens) >= 32):
+            return False
+    return True
+
+
+def _sanitize_url_token(url_text: str, *, strip_urls: bool) -> str:
+    if strip_urls or "?" not in url_text:
+        return url_text
+    try:
+        parsed = urlsplit(url_text)
+        return urlunsplit((parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path, "[redacted]", ""))
+    except ValueError:
+        return "<无效 URL>"
+
+
+def _redact_raw_b64_outside_urls(text: str, *, strip_urls: bool) -> str:
+    out: List[str] = []
+    pos = 0
+    for m in _URL_SPAN_RE.finditer(text):
+        if m.start() > pos:
+            seg = text[pos : m.start()]
+            seg = _RAW_B64_TOKEN.sub(
+                lambda tok: _media_tag("base64 载荷", tok[0])
+                if _is_probable_b64_payload(tok[0], wrapped=False)
+                else tok[0],
+                seg,
+            )
+            out.append(seg)
+        out.append(_sanitize_url_token(m[0], strip_urls=strip_urls))
+        pos = m.end()
+    tail = text[pos:]
+    tail = _RAW_B64_TOKEN.sub(
+        lambda tok: _media_tag("base64 载荷", tok[0])
+        if _is_probable_b64_payload(tok[0], wrapped=False)
+        else tok[0],
+        tail,
+    )
+    out.append(tail)
+    return "".join(out)
+
+
 def _sanitize_text(value: str, key: str = "", *, strip_urls: bool = False) -> str:
     value = _DELIMITED_DATA_URI_RE.sub(_redact_data_uri, value)
     value = _DATA_URI_RE.sub(_redact_data_uri, value)
     trimmed = value.strip()
-    is_url = trimmed.startswith(("http://", "https://", "/api/"))
-    if key in _MEDIA_FIELD_KEYS and trimmed and not is_url and not trimmed.startswith(("<data-uri ", "<base64 ")):
+    is_single_url = trimmed.startswith(("http://", "https://", "/api/")) and not any(
+        c.isspace() for c in trimmed
+    )
+    if (
+        key in _MEDIA_FIELD_KEYS
+        and trimmed
+        and not is_single_url
+        and not trimmed.startswith(("<data-uri ", "<base64 "))
+    ):
         return _media_tag("base64 媒体载荷", trimmed)
-    if not strip_urls and is_url and "?" in trimmed:
-        try:
-            parsed = urlsplit(trimmed)
-            value = urlunsplit((parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path, "[redacted]", ""))
-        except ValueError:
-            value = "<无效 URL>"
-    if len(trimmed) >= 128 and _WRAPPED_B64.fullmatch(trimmed):
-        return _media_tag("base64 载荷", trimmed)
-    value = _RAW_B64_TOKEN.sub(lambda m: _media_tag("base64 载荷", m[0]), value)
+    if is_single_url:
+        value = _sanitize_url_token(trimmed, strip_urls=strip_urls)
+    else:
+        if (
+            len(trimmed) >= 128
+            and _WRAPPED_B64.fullmatch(trimmed)
+            and _is_probable_b64_payload(trimmed, wrapped=True)
+        ):
+            return _media_tag("base64 载荷", trimmed)
+        value = _redact_raw_b64_outside_urls(value, strip_urls=strip_urls)
     if len(value) > 16000:
         return f"{value[:12000]}...（共 {len(value)} 字符，超出单字段上限已截断）"
     return value
