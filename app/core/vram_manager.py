@@ -25,11 +25,29 @@ from contextlib import contextmanager
 from typing import Any, Callable, Dict, List, Optional
 
 from app.config import settings
-from app.core.resource_evidence import gpu_processes, workload_key, sample_usage
 from app.core.model_cache import disk_sync_manager
 from app.errors import GatewayError
 
 logger = logging.getLogger("gateway.vram")
+
+
+def _gpu_processes() -> List[Dict[str, Any]]:
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return []
+    try:
+        raw = subprocess.check_output(
+            [smi, "--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"],
+            timeout=2,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        return [
+            {"pid": int(pid), "used_mib": float(mib)}
+            for pid, mib in (line.split(",") for line in raw.splitlines() if "," in line)
+        ]
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return []
 
 
 def _try_import_torch() -> Any:
@@ -192,7 +210,6 @@ class VRAMManager:
         self._probe_lock = threading.RLock()
         self._owner = threading.local()
         self._unknown = {}
-        self._workload_peaks = {}
         self._last_verified = {}
         self._generations = {}
         self._transitioning = set()
@@ -496,7 +513,7 @@ class VRAMManager:
                     model=mid,
                     required_gb=required,
                     free_gb=free,
-                    processes=gpu_processes(),
+                    processes=_gpu_processes(),
                     next_action="vram/unload" if tier == "vram" else "ram/unload",
                     **self._holders(),
                 ),
@@ -541,23 +558,6 @@ class VRAMManager:
     def generations(self, mids):
         with self._state_lock:
             return {mid: self._generations.get(mid, 0) for mid in mids}
-
-    @contextmanager
-    def inference_budget(self, mid, details, observation):
-        read = lambda: self.get_gpu_stats(force=True)
-        stats = read()
-        key = workload_key(mid, details, stats["gpu_name"])
-        measured = self._workload_peaks.get(key)
-        self._capacity(mid, "vram", {}, extra=measured or 0)
-        observation.update(profile=key, previous_extra_gib=measured)
-        try:
-            with sample_usage(read, observation):
-                yield
-        finally:
-            observed = observation.get("observed_extra_gib", 0)
-            if len(self._workload_peaks) >= 512 and key not in self._workload_peaks:
-                self._workload_peaks.pop(next(iter(self._workload_peaks)))
-            self._workload_peaks[key] = max(measured or 0, observed)
 
     @contextmanager
     def execution_slot(self, check):

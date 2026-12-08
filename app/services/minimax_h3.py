@@ -92,7 +92,6 @@ class MiniMaxH3Service:
                 "--port",
                 "8188",
                 "--disable-auto-launch",
-                "--disable-mmap",
                 "--cache-none",
                 "--input-directory",
                 str(settings.tmp_dir / "tasks"),
@@ -212,11 +211,30 @@ class MiniMaxH3Service:
                 proc.wait()
         self._comfy_proc = None
 
-    def unload(self):
+    def _release_weights_keep_comfy(self):
+        """释放 ComfyUI 进程内驻留的 H3 权重与显存/内存，但保留空载热进程免下次冷启动。"""
+        if self.service_status() == "stopped":
+            return
+        vram_manager.set_stage("释放 ComfyUI 驻留权重")
+        try:
+            resp = requests.post(
+                settings.comfy_url + "/gateway/residency",
+                headers=self._headers(),
+                json={"target": "unloaded", "allow_cold": False},
+                timeout=(4, 120),
+            )
+            if resp.ok:
+                return
+        except requests.RequestException:
+            pass
+        # 仅当进程失联或内部卸载异常时才兜底重启/终止子进程
         self.stop_owned_process()
 
+    def unload(self):
+        self._release_weights_keep_comfy()
+
     def unload_ram(self):
-        self.stop_owned_process()
+        self._release_weights_keep_comfy()
 
     def _interrupt_comfy(self, prompt_id):
         if not prompt_id or self.service_status() == "stopped":

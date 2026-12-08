@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 from app.auth import build_file_url
 from app.config import settings
 from app.core.media import cleanup_temp_files, resolve_media_source
-from app.core.residency import inspect_components, materialize_cpu_weights
+from app.core.residency import inspect_components
 from app.core.engine_process import run_media_command
 from app.core.model_cache import disk_sync_manager
 from app.core.task_manager import task_manager
@@ -94,7 +94,6 @@ class BSRoFormerService:
             sep.load_model(model_filename=settings.bs_roformer_ckpt)
         except SystemExit as exc:
             raise RuntimeError("audio-separator 无法读取本地权重，请核查版本与模型") from exc
-        materialize_cpu_weights({"roformer": sep.model_instance.model_run})
         self._separator = sep
 
     def _separate(self, req, work_dir, audio_path, task_id):

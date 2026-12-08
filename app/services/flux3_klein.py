@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 from PIL import Image
 
 from app.auth import build_file_url
-from app.core.residency import inspect_components, managed_state, materialize_cpu_weights
+from app.core.residency import inspect_components, managed_state
 from app.config import settings
 from app.core.media import cleanup_temp_files, resolve_media_source
 from app.core.model_cache import disk_sync_manager
@@ -246,9 +246,6 @@ class Flux3KleinService:
                 raise ValueError("FLUX 本地组件不完整")
             pipe.update_components(transformer=transformer, vae=vae)
 
-            materialize_cpu_weights(
-                {name: getattr(pipe, name) for name in ("transformer", "vae", "text_encoder")}
-            )
             self._pipe = pipe
             self._manager = mgr
             self._offload_mode = False

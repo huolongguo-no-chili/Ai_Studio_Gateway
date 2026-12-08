@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -14,6 +15,7 @@ from pathlib import Path, PurePosixPath
 
 
 CHUNK = 16 * 1024**2
+CHECKPOINT_BYTES = 256 * 1024**2
 MANIFEST = ".manifest.json"
 LEGACY_MANIFEST = ".gateway-manifest.json"
 
@@ -239,51 +241,68 @@ def transfer(cfg, origin, emit, reserve, window=None):
         name, dest, part, meta, source, offset = job
         src = origin / name
         size = source["size"]
-        # Reopen and seek only on a transient FUSE error. Consecutive blocks use one open file.
+        uncommitted = 0
+        last_buf = b""
+
+        def save_checkpoint(out_fh, force=False):
+            nonlocal uncommitted
+            if not uncommitted:
+                return
+            if not force and uncommitted < max(CHUNK, CHECKPOINT_BYTES):
+                return
+            out_fh.flush()
+            os.fsync(out_fh.fileno())
+            st = os.fstat(out_fh.fileno())
+            atomic_json(
+                meta,
+                dict(
+                    source=source,
+                    offset=offset,
+                    file_id=[st.st_dev, st.st_ino],
+                    last_block_size=len(last_buf),
+                    last_block_crc=zlib.crc32(last_buf),
+                ),
+            )
+            uncommitted = 0
+
+        # Reopen and seek only on a transient FUSE error. Checkpoint metadata flushes periodically or on stop.
         with part.open("r+b" if part.exists() else "w+b") as out:
             out.truncate(offset)
             out.seek(offset)
-            for attempt in range(3):
-                try:
-                    with src.open("rb") as inp:
-                        stat = os.fstat(inp.fileno())
-                        if (stat.st_size, stat.st_mtime_ns) != (size, source["mtime_ns"]):
-                            raise ValueError(f"传输期间源文件已更新 {name}")
-                        inp.seek(offset)
-                        while offset < size:
-                            if failed.is_set():
-                                return
-                            count = min(CHUNK, size - offset)
-                            buf = inp.read(count)
-                            if len(buf) != count:
-                                raise IOError(f"云盘短读 {name}")
-                            out.seek(offset)
-                            if out.write(buf) != count:
-                                raise IOError(f"SSD 写入不足 {name}")
-                            out.flush()
-                            os.fsync(out.fileno())
-                            next_offset = offset + count
-                            st = os.fstat(out.fileno())
-                            atomic_json(
-                                meta,
-                                dict(
-                                    source=source,
-                                    offset=next_offset,
-                                    file_id=[st.st_dev, st.st_ino],
-                                    last_block_size=count,
-                                    last_block_crc=zlib.crc32(buf),
-                                ),
-                            )
-                            offset = next_offset
-                            with lock:
-                                done += count
-                                received += count
-                                report("传输", name)
-                    break
-                except OSError:
-                    if attempt == 2:
-                        raise
-                    time.sleep(2**attempt)
+            try:
+                for attempt in range(3):
+                    try:
+                        with src.open("rb") as inp:
+                            stat = os.fstat(inp.fileno())
+                            if (stat.st_size, stat.st_mtime_ns) != (size, source["mtime_ns"]):
+                                raise ValueError(f"传输期间源文件已更新 {name}")
+                            inp.seek(offset)
+                            while offset < size:
+                                if failed.is_set():
+                                    return
+                                count = min(CHUNK, size - offset)
+                                buf = inp.read(count)
+                                if len(buf) != count:
+                                    raise IOError(f"云盘短读 {name}")
+                                out.seek(offset)
+                                if out.write(buf) != count:
+                                    raise IOError(f"SSD 写入不足 {name}")
+                                last_buf = buf
+                                offset += count
+                                uncommitted += count
+                                save_checkpoint(out, force=(offset >= size))
+                                with lock:
+                                    done += count
+                                    received += count
+                                    report("传输", name)
+                        break
+                    except OSError:
+                        if attempt == 2:
+                            raise
+                        time.sleep(2**attempt)
+            finally:
+                with contextlib.suppress(OSError):
+                    save_checkpoint(out, force=True)
             out.flush()
             os.fsync(out.fileno())
         if part.stat().st_size != size:
@@ -345,6 +364,12 @@ def transfer(cfg, origin, emit, reserve, window=None):
 
 
 def main():
+    def _handle_term(_signum, _frame):
+        raise InterruptedError("收到停止信号")
+
+    with contextlib.suppress(ValueError, OSError):
+        signal.signal(signal.SIGTERM, _handle_term)
+
     cfg = json.loads(sys.stdin.readline())
 
     def emit(value):

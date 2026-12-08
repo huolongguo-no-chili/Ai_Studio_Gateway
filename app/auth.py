@@ -7,6 +7,7 @@ import hmac
 import json
 from pathlib import Path
 import os
+import re
 import time
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -48,6 +49,9 @@ def public_origin():
     return ""
 
 
+_TRYCLOUDFLARE_RE = re.compile(r"^[a-z0-9-]+\.trycloudflare\.com$")
+
+
 def build_base_url(request: Request):
     origin = public_origin()
     if origin:
@@ -62,10 +66,14 @@ def build_base_url(request: Request):
     if peer in local:
         host = request.headers.get("x-forwarded-host", "").split(",")[0].strip().lower()
         proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip()
-        if host in forwarded_hosts and proto in ("https", "http"):
+        if proto in ("https", "http") and (
+            host in forwarded_hosts or (proto == "https" and bool(_TRYCLOUDFLARE_RE.match(host)))
+        ):
             return f"{proto}://{host}"
         if request.url.hostname in local:
             return str(request.base_url).rstrip("/")
+    elif not request.headers.get("x-forwarded-host") and request.url.scheme in ("http", "https") and request.url.hostname:
+        return str(request.base_url).rstrip("/")
     return ""
 
 

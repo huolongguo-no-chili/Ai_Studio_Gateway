@@ -6,7 +6,7 @@ import logging
 import time
 from typing import Any, Dict, List, Optional
 
-from app.core.residency import inspect_components, materialize_cpu_weights
+from app.core.residency import inspect_components
 from app.core.model_cache import disk_sync_manager
 from app.core.task_manager import task_manager
 from app.core.vram_manager import free_cuda_memory, free_ram_memory, vram_manager
@@ -141,7 +141,6 @@ class HyMT3Service:
             )
         model.eval()
 
-        materialize_cpu_weights({"translator": model})
         self._tokenizer = tokenizer
         self._model = model
         self._device = "cpu"

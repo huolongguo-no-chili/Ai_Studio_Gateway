@@ -485,10 +485,7 @@ class TaskManager:
                     raise GatewayError(
                         "residency_changed", "排队期间模型实例已变化，请重新提交", status_code=409
                     )
-                measurement = {}
-                rec.vram_snapshot["workload"] = measurement
-                with vram_manager.inference_budget(rec.model, rec.request_details, measurement):
-                    result = fn(rec.task_id)
+                result = fn(rec.task_id)
                 check()
                 files = self._extract_output_files(result)
                 if files:

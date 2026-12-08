@@ -352,9 +352,6 @@ class QueueTests(unittest.TestCase):
         self.enterContext(
             patch.object(vram_manager, "require_ready", side_effect=lambda mid, details=None: [mid])
         )
-        self.enterContext(
-            patch.object(vram_manager, "inference_budget", side_effect=lambda *args: contextlib.nullcontext())
-        )
         self.enterContext(patch("app.core.task_manager._capture_resource_snapshot", return_value={}))
         self.m = TaskManager()
         self.addCleanup(self.m.shutdown)
@@ -598,6 +595,23 @@ class RestTests(unittest.TestCase):
                 self.assertEqual(build_base_url(req), "https://trusted.test")
             with patch.dict(os.environ, {"AI_STUDIO_PUBLIC_ORIGIN": "https://published.test"}):
                 self.assertEqual(build_base_url(req), "https://published.test")
+            cf_req = Request(
+                dict(
+                    type="http",
+                    method="GET",
+                    scheme="http",
+                    server=("127.0.0.1", 8000),
+                    client=("127.0.0.1", 1000),
+                    path="/",
+                    query_string=b"",
+                    headers=[
+                        (b"host", b"127.0.0.1:8000"),
+                        (b"x-forwarded-host", b"demo-gateway-node.trycloudflare.com"),
+                        (b"x-forwarded-proto", b"https"),
+                    ],
+                )
+            )
+            self.assertEqual(build_base_url(cf_req), "https://demo-gateway-node.trycloudflare.com")
 
     def test_http_submission_publication_and_scoped_expiry(self):
         from urllib.parse import urlsplit, parse_qs
@@ -609,11 +623,6 @@ class RestTests(unittest.TestCase):
                 stack.enter_context(patch.object(settings, key, choice))
             stack.enter_context(patch.dict(os.environ, {"AI_STUDIO_LOCAL_CACHE_DIR": str(folder / "ssd")}))
             stack.enter_context(patch.object(vram_manager, "require_ready", return_value=["hy_mt3"]))
-            stack.enter_context(
-                patch.object(
-                    vram_manager, "inference_budget", side_effect=lambda *args: contextlib.nullcontext()
-                )
-            )
             stack.enter_context(patch("app.core.task_manager._capture_resource_snapshot", return_value={}))
             from app.core.task_manager import task_manager
 

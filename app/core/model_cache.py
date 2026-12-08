@@ -136,6 +136,8 @@ class ModelDiskSyncManager:
         self._sources = {}
         self._refreshing = set()
         self._source_checks = {}
+        self._manifest_cache = {}
+        self._manifest_ttl = 30.0
 
     @contextlib.contextmanager
     def exclusive_runtime(self):
@@ -165,6 +167,8 @@ class ModelDiskSyncManager:
                     self._condition.wait_for(lambda: not self._writers)
 
     def recover(self):
+        with self._lock:
+            self._manifest_cache.clear()
         root = get_cache_root()
         if not root.exists():
             return
@@ -237,9 +241,11 @@ class ModelDiskSyncManager:
             if model_id:
                 self._sources.pop(model_id, None)
                 self._source_checks.pop(model_id, None)
+                self._manifest_cache.pop(model_id, None)
             else:
                 self._sources.clear()
                 self._source_checks.clear()
+                self._manifest_cache.clear()
 
     def source_status(self, mid, refresh=False):
         with self._lock:
@@ -330,11 +336,35 @@ class ModelDiskSyncManager:
             keys = list(self._sync_states)
         return {mid: self.get_sync_state(mid) for mid in keys}
 
-    def _manifest(self, mid):
+    def _manifest(self, mid, verify=False):
         root = get_cache_root()
         if _child(root, ".gateway-transfer-" + mid).exists():
+            with self._lock:
+                self._manifest_cache.pop(mid, None)
             return None
-        return self._validated_manifest(mid, _child(root, mid), MANIFEST, 2)
+        target = _child(root, mid)
+        manifest_path = target / MANIFEST
+        try:
+            if manifest_path.is_symlink() or not manifest_path.is_file():
+                with self._lock:
+                    self._manifest_cache.pop(mid, None)
+                return None
+            fp = fingerprint(manifest_path)
+        except OSError:
+            return None
+        now = time.monotonic()
+        if not verify:
+            with self._lock:
+                cached = self._manifest_cache.get(mid)
+                if cached and cached[0] == root and cached[1] == fp and (now - cached[2]) < self._manifest_ttl:
+                    return cached[3]
+        validated = self._validated_manifest(mid, target, MANIFEST, 2)
+        with self._lock:
+            if validated is not None:
+                self._manifest_cache[mid] = (root, fp, now, validated)
+            else:
+                self._manifest_cache.pop(mid, None)
+        return validated
 
     def _validated_manifest(self, mid, target, filename, version):
         manifest = target / filename
@@ -362,7 +392,7 @@ class ModelDiskSyncManager:
         st = self.get_sync_state(model_id)
         with self._lock:
             changing = model_id in self._writers
-        m = None if changing else self._manifest(model_id)
+        m = None if changing else self._manifest(model_id, verify=force)
         source = self.source_status(model_id, force)
         total = sum(i["size"] for i in m["files"].values()) / 1024**3 if m else st.get("total_gb", 0)
         return {
@@ -378,7 +408,7 @@ class ModelDiskSyncManager:
         }
 
     def resolve_local_model_dir(self, model_id):
-        if not self.check_local_disk_status(model_id)["local_disk_ready"]:
+        if not self.check_local_disk_status(model_id, force=True)["local_disk_ready"]:
             raise GatewayError(
                 "local_disk_not_ready",
                 "请先手动拉取并校验本地 SSD 权重",
@@ -397,6 +427,7 @@ class ModelDiskSyncManager:
         op = uuid.uuid4().hex
         event = threading.Event()
         with self._condition:
+            self._manifest_cache.pop(model_id, None)
             self._cancel_events[model_id] = event
             self._sync_states[model_id] = {
                 **_IDLE_SYNC_STATE,
@@ -542,6 +573,7 @@ class ModelDiskSyncManager:
                 message="本地 SSD 已验证",
             )
             with self._lock:
+                self._manifest_cache.pop(mid, None)
                 self._sources[mid] = {"disk_ready": True, "missing_files": []}
         except InterruptedError:
             publish_state(phase="stopping", message="等待传输进程停止", speed_mb_s=0, eta_sec=None)
@@ -628,6 +660,7 @@ class ModelDiskSyncManager:
                 cleared.append(mid)
                 with self._lock:
                     self._sync_states.pop(mid, None)
+                    self._manifest_cache.pop(mid, None)
             return {"cleared_models": targets, "freed_gb": round(freed / 1024**3, 3)}
         finally:
             self._release(targets)

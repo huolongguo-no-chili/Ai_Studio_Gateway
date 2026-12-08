@@ -1,16 +1,14 @@
-"""Request-owned subprocess with bounded waits and acknowledged termination."""
+"""受任务生命周期监管的媒体转码子进程（限时等待与即时取消终止）。"""
 
 import subprocess
 import time
-
-from app.workers.owned_process import owned_command
 
 from app.core.task_manager import task_manager
 from app.errors import GatewayError
 
 
 def run_media_command(command, task_id, timeout):
-    with subprocess.Popen(owned_command(command), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
+    with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
         deadline = time.monotonic() + timeout
         try:
             while True:

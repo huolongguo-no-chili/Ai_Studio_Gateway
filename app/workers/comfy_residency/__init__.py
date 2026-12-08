@@ -1,10 +1,13 @@
 """Gateway-owned ComfyUI nodes. Node execution uses the existing weight handles."""
 
 import asyncio
+import ctypes
+import gc
 import hmac
 import importlib.util
 import json
 import os
+import sys
 import threading
 from pathlib import Path
 
@@ -107,13 +110,23 @@ def transition(action, allow_cold):
                     str(paths[4]), safe_load=True, return_metadata=True
                 )
                 weights.update(handles)
-                try:
-                    parts = {k: v.model for k, v in patchers().items()}
-                    parts["lora"] = TensorValues()
-                    tensor_probe.materialize_cpu_weights(parts)
-                except BaseException:
+            elif action == "unloaded":
+                phase = "释放受管权重"
+                managed_handles = None
+                if weights:
+                    mm.unload_all_models()
+                    for patcher in patchers().values():
+                        mm.unload_model_and_clones(patcher)
+                        patcher.unpatch_model(device_to=cpu)
                     weights.clear()
-                    raise
+                gc.collect()
+                if torch.cuda.is_initialized():
+                    torch.cuda.empty_cache()
+                if sys.platform.startswith("linux"):
+                    try:
+                        ctypes.CDLL("libc.so.6").malloc_trim(0)
+                    except OSError:
+                        pass
             elif action in ("ram", "vram"):
                 if not weights:
                     raise ValueError("请先入驻系统内存")

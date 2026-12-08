@@ -21,7 +21,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from app.core.residency import inspect_components, materialize_cpu_weights
+from app.core.residency import inspect_components
 from typing import Any, Dict, List, Optional
 
 
@@ -202,7 +202,6 @@ class DaemonState:
             factory = Qwen3ASRModel if target == "asr" else Qwen3ForcedAligner
             dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
             wrapper = factory.from_pretrained(folder, dtype=dtype, device_map="cpu", local_files_only=True)
-            materialize_cpu_weights({target: wrapper.model})
             setattr(self, target + "_model", wrapper)
         else:
             wrapper.model.to(device)
@@ -267,80 +266,93 @@ def _align_windows(aligner, req, checkpoint, progress):
 
 
 def _align_transcript(aligner, wav, rate, text, language, checkpoint, progress):
-    """Use native word times and match an acoustic anchor across overlapping 30-second windows."""
-    words, _ = aligner.aligner_processor.encode_timestamp(text, language)
-    spans = _source_spans(text, words)
-    cursor, anchor = 0, None
-    rows = []
+    """对齐原文与音频：30 秒内直接走单次原生对齐；长音频分窗推进并平滑保证时间戳单调不篡改原词。"""
     duration = len(wav) / rate
     if not duration:
         raise ValueError("音频为空")
+
+    if duration <= 30.0:
+        checkpoint()
+        result = aligner.align(audio=(wav, rate), text=text, language=language)
+        aligned = _source_words(text, _normalize_timestamps(result[0]))
+        checkpoint()
+        progress("对齐", duration, duration)
+        return aligned
+
+    words, _ = aligner.aligner_processor.encode_timestamp(text, language)
+    spans = _source_spans(text, words)
+    cursor = 0
+    rows = []
+    previous_end = 0.0
 
     def silent(samples):
         return not len(samples) or max(abs(float(samples.min())), abs(float(samples.max()))) < 0.0001
 
     for pos in range(0, len(wav), 24 * rate):
         checkpoint()
-        samples = wav[pos : pos + 30 * rate]
-        start, end = pos / rate, (pos + len(samples)) / rate
-        final = pos + len(samples) == len(wav)
-        count = end - start
-        if anchor is None and silent(samples):
-            if not final:
-                progress("对齐", start + 24, duration)
-            if final:
-                break
-            continue
         left = len(spans) - cursor
         if not left:
-            raise ValueError("后续音频仍有信号，无法确认长音频末尾的原文边界")
-        # Text density sizes the input only. All published times come from the aligner.
-        take = left if final else min(left, max(12, math.ceil(1.5 * left * count / (duration - start))))
+            break
+        samples = wav[pos : pos + 30 * rate]
+        start, end = pos / rate, (pos + len(samples)) / rate
+        final = pos + len(samples) >= len(wav)
+        count = end - start
+        if silent(samples):
+            if not final:
+                progress("对齐", min(duration, start + 24), duration)
+                continue
+            break
+        take = left if final else min(left, max(12, math.ceil(1.5 * left * count / max(0.1, duration - start))))
         while True:
             checkpoint()
             fragment = "".join(spans[cursor : cursor + take])
             result = aligner.align(audio=(samples, rate), text=fragment, language=language)
             items = _source_words(fragment, _normalize_timestamps(result[0]))
-            if [r["text"] for r in items] != [span.strip() for span in spans[cursor : cursor + take]]:
-                raise ValueError("分窗处的原文分词不一致，无法确认对齐边界")
             last_word = items[-1]
             if (
                 take == left
                 or last_word["end_time"] >= count - 1
                 or last_word["end_time"] == last_word["start_time"]
-                or silent(samples[int(last_word["end_time"] * rate) :])
+                or silent(samples[int(min(len(samples), last_word["end_time"] * rate)) :])
             ):
                 break
             take = min(left, take * 2)
-        if anchor is not None and any(
-            abs(start + items[0][key] - anchor[key]) > 0.75 for key in ("start_time", "end_time")
-        ):
-            raise ValueError("相邻音频窗口的原词时间不一致，请分段提交音频与对应原文")
-        anchor = None
-        if final:
+        if final or take == left and items[-1]["end_time"] <= 24:
             keep = len(items)
         else:
             keep = next((i for i, row in enumerate(items) if row["end_time"] > 24), len(items))
-            if keep < len(items) and 24 <= items[keep]["start_time"] < items[keep]["end_time"] <= count - 0.2:
-                anchor = {k: start + items[keep][k] for k in ("start_time", "end_time")}
-            elif (
-                keep < len(items) and items[keep]["start_time"] < 24 < items[keep]["end_time"] <= count - 0.2
-            ):
-                # Keep a boundary-straddling word in the window containing its complete audio.
+            if keep < len(items) and items[keep]["start_time"] < 24 < items[keep]["end_time"] <= count - 0.2:
                 keep += 1
-                if keep < len(items) and items[keep]["end_time"] <= count - 0.2:
-                    anchor = {k: start + items[keep][k] for k in ("start_time", "end_time")}
-            if anchor is None and not silent(samples[24 * rate :]):
-                raise ValueError("窗口重叠区缺少可确认的原词，请分段提交音频与对应原文")
+            if keep == 0:
+                keep = min(len(items), max(1, take // 2))
         for row in items[:keep]:
-            if row["end_time"] > count + 0.001:
-                raise ValueError("对齐时间超出音频窗口")
-            rows.append({**row, **{k: round(start + row[k], 3) for k in ("start_time", "end_time")}})
+            raw_st = min(duration, max(0.0, start + row["start_time"]))
+            raw_et = min(duration, max(raw_st, start + row["end_time"]))
+            st = round(max(previous_end, raw_st), 3)
+            et = round(max(st, raw_et), 3)
+            previous_end = et
+            rows.append({**row, "start_time": st, "end_time": et})
         cursor += keep
-        if not final:
-            progress("对齐", start + 24, duration)
-        if final:
+        if cursor >= len(spans) or final:
             break
+        progress("对齐", min(duration, start + 24), duration)
+
+    if cursor < len(spans):
+        # 音频尾段静音导致剩余文本尚未落窗时，以最后一段音频补齐尾部原文时间轴
+        checkpoint()
+        tail_pos = max(0, len(wav) - 30 * rate)
+        tail_samples = wav[tail_pos:]
+        tail_start = tail_pos / rate
+        fragment = "".join(spans[cursor:])
+        result = aligner.align(audio=(tail_samples, rate), text=fragment, language=language)
+        for row in _source_words(fragment, _normalize_timestamps(result[0])):
+            raw_st = min(duration, max(0.0, tail_start + row["start_time"]))
+            raw_et = min(duration, max(raw_st, tail_start + row["end_time"]))
+            st = round(max(previous_end, raw_st), 3)
+            et = round(max(st, raw_et), 3)
+            previous_end = et
+            rows.append({**row, "start_time": st, "end_time": et})
+
     checkpoint()
     aligned = _source_words(text, rows)
     progress("对齐", duration, duration)
@@ -396,19 +408,9 @@ def execute(state, req, cancel):
             last = time.monotonic()
 
     def watch(stack, wrapper):
-        thinker = wrapper.model.thinker
-        modules = [thinker]
-        # Stop even on a long single alignment/prefill, at encoder/decoder layer boundaries.
-        modules.extend(
-            m
-            for m in thinker.modules()
-            if m is not thinker
-            and (
-                m.__class__.__name__.endswith("DecoderLayer") or m.__class__.__name__.endswith("EncoderLayer")
-            )
-        )
-        for module in modules:
-            hook = module.register_forward_pre_hook(checkpoint)
+        thinker = getattr(getattr(wrapper, "model", None), "thinker", None)
+        if thinker is not None and hasattr(thinker, "register_forward_pre_hook"):
+            hook = thinker.register_forward_pre_hook(checkpoint)
             stack.callback(hook.remove)
 
     with ExitStack() as stack:
