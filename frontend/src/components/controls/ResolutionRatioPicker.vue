@@ -37,6 +37,23 @@ function toggleCustom(): void {
   }
   props.form.custom_size = next
 }
+
+function ratioFrameStyle(ar: string): Record<string, string> {
+  const parts = ar.split(':').map((n) => Number(n))
+  const rw = parts[0] && parts[0] > 0 ? parts[0] : 1
+  const rh = parts[1] && parts[1] > 0 ? parts[1] : 1
+  const maxBox = 20
+  let w = maxBox
+  let h = maxBox
+  if (rw >= rh) {
+    w = maxBox
+    h = Math.max(9, Math.round((maxBox * rh) / rw))
+  } else {
+    h = maxBox
+    w = Math.max(9, Math.round((maxBox * rw) / rh))
+  }
+  return { width: `${w}px`, height: `${h}px` }
+}
 </script>
 
 <template>
@@ -79,7 +96,10 @@ function toggleCustom(): void {
         :class="{ active: form.aspect_ratio === ar }"
         @click="form.aspect_ratio = ar"
       >
-        {{ ar }}
+        <span class="ratio-frame-slot">
+          <span class="ratio-frame" :style="ratioFrameStyle(ar)"></span>
+        </span>
+        <span class="ratio-label">{{ ar }}</span>
       </button>
     </div>
 
@@ -112,91 +132,138 @@ function toggleCustom(): void {
 
 <style scoped>
 .res-picker {
-  padding: 11px 12px;
-  margin-bottom: 14px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-light);
-  background: var(--bg-subtle);
+  padding-bottom: 18px;
+  margin-bottom: 18px;
+  border-bottom: 1px solid var(--border-soft);
 }
 
 .res-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 8px;
+  margin-bottom: 10px;
 }
 
 .field-label {
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text-main);
 }
 
 .px-badge {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  font-weight: 600;
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  font-weight: 500;
   color: var(--primary);
   background: var(--primary-soft-bg);
-  padding: 2px 8px;
+  padding: 2px 10px;
   border-radius: var(--radius-pill);
 }
 
 .tier-row {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
-  margin-bottom: 8px;
+  gap: 8px;
+  margin-bottom: 10px;
 }
 
 .tier-btn {
-  height: 29px;
-  border-radius: 8px;
-  border: 1px solid var(--border-light);
-  background: var(--bg-surface);
+  height: 36px;
+  padding: 0 8px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-page);
   color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 600;
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.tier-btn:hover {
+  background: var(--bg-panel);
+  border-color: #c2d7f8;
+  color: var(--text-main);
 }
 
 .tier-btn.active {
-  background: var(--primary);
+  background: var(--primary-soft-bg);
   border-color: var(--primary);
-  color: #ffffff;
+  color: var(--accent-on-soft);
+  font-weight: 600;
 }
 
 .ar-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
+  gap: 7px;
 }
 
 .ar-chip {
-  height: 28px;
-  border-radius: 8px;
-  border: 1px solid var(--border-light);
-  background: var(--bg-surface);
-  font-size: 12px;
-  font-weight: 600;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 9px 6px 8px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-page);
   color: var(--text-secondary);
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.ar-chip:hover {
+  background: var(--bg-panel);
+  border-color: #c2d7f8;
 }
 
 .ar-chip.active {
   border-color: var(--primary);
   background: var(--primary-soft-bg);
-  color: var(--primary);
+}
+
+.ratio-frame-slot {
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ratio-frame {
+  display: block;
+  border: 1.6px solid #8a97aa;
+  border-radius: 2.5px;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.ar-chip.active .ratio-frame {
+  border-color: var(--primary);
+  background: rgba(26, 115, 232, 0.12);
+}
+
+.ratio-label {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.ar-chip.active .ratio-label {
+  color: var(--accent-on-soft);
 }
 
 .custom-px-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 8px;
+  gap: 10px;
 }
 
 .px-input-group {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  font-size: 11.5px;
+  gap: 5px;
+  font-size: 12px;
   color: var(--text-muted);
 }
 </style>

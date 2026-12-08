@@ -192,7 +192,7 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocClick))
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   flex-shrink: 0;
 }
 
@@ -200,14 +200,14 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocClick))
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 30px;
-  padding: 0 12px;
+  height: 32px;
+  padding: 0 13px;
   border-radius: var(--radius-pill);
-  border: 1px dashed #9fb8e3;
-  background: var(--bg-subtle);
+  border: 1px dashed #b8cce8;
+  background: rgba(255, 255, 255, 0.88);
   cursor: pointer;
   user-select: none;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
 .picker-drop-pill:hover,
@@ -217,30 +217,36 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocClick))
 }
 
 .picker-title {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
   white-space: nowrap;
-  max-width: 200px;
+  max-width: 210px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
+.picker-drop-pill:hover .picker-title,
+.picker-drop-pill.dragging .picker-title {
+  color: var(--primary);
+}
+
 .url-trigger-pill {
-  height: 30px;
-  padding: 0 10px;
+  height: 32px;
+  padding: 0 12px;
   border-radius: var(--radius-pill);
-  border: 1px solid var(--border-light);
-  background: var(--bg-surface);
+  border: 1px solid rgba(223, 229, 238, 0.9);
+  background: rgba(255, 255, 255, 0.88);
   color: var(--text-secondary);
-  font-size: 11.5px;
-  font-weight: 600;
+  font-size: 12.5px;
+  font-weight: 500;
   white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
 .url-trigger-pill:hover,
 .url-trigger-pill.active {
-  border-color: var(--primary);
+  border-color: #bdd6fb;
   background: var(--primary-soft-bg);
   color: var(--primary);
 }
@@ -248,28 +254,28 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocClick))
 .url-popover {
   position: absolute;
   left: 0;
-  bottom: calc(100% + 8px);
+  bottom: calc(100% + 10px);
   z-index: 60;
-  width: 360px;
+  width: 380px;
   max-width: 82vw;
-  padding: 8px;
+  padding: 10px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-strong);
-  background: var(--bg-surface);
-  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+  border: 1px solid var(--border-soft);
+  background: var(--bg-page);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.15), 0 0 0 1px rgba(15, 23, 42, 0.04);
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 
 .popover-input {
   flex: 1;
   min-width: 0;
-  height: 32px;
+  height: 34px;
 }
 
 .popover-ok {
-  height: 32px;
-  padding: 0 12px;
+  height: 34px;
+  padding: 0 14px;
 }
 </style>

@@ -118,7 +118,9 @@ const statusLabelMap: Record<string, string> = {
       <div class="modal-panel" role="dialog" aria-modal="true">
         <header class="modal-header">
           <div class="header-left">
-            <img v-if="modelSpec" :src="modelSpec.logo" :alt="modelSpec.shortName" class="modal-logo" />
+            <div v-if="modelSpec" class="modal-avatar">
+              <img :src="modelSpec.logo" :alt="modelSpec.shortName" class="modal-logo" />
+            </div>
             <div>
               <div class="modal-title">
                 任务全链路详情 · {{ modelSpec?.shortName || task?.model || '' }}
@@ -329,57 +331,90 @@ const statusLabelMap: Record<string, string> = {
   position: fixed;
   inset: 0;
   z-index: 1000;
-  background: rgba(15, 23, 42, 0.46);
-  backdrop-filter: blur(3px);
+  background: rgba(15, 23, 42, 0.44);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 20px;
+  padding: 24px;
+  animation: modalFadeIn 0.18s ease-out;
+}
+
+@keyframes modalFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 .modal-panel {
   width: min(940px, 100%);
-  max-height: 88dvh;
-  background: var(--bg-surface);
-  border-radius: var(--radius-lg);
+  max-height: calc(100dvh - 48px);
+  background: var(--bg-page);
+  border-radius: 26px;
+  border: 1px solid var(--border-soft);
   box-shadow: var(--shadow-modal);
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  animation: modalPopIn 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes modalPopIn {
+  from { opacity: 0; transform: translateY(10px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
 .modal-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 14px 20px;
-  border-bottom: 1px solid var(--border-light);
-  background: var(--bg-subtle);
+  gap: 14px;
+  padding: 18px 24px;
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--bg-page);
   flex-shrink: 0;
 }
 
 .header-left {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 13px;
+  min-width: 0;
+}
+
+.modal-avatar {
+  width: 42px;
+  height: 42px;
+  border-radius: 13px;
+  background: var(--bg-panel);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
 
 .modal-logo {
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
   object-fit: contain;
 }
 
 .modal-title {
-  font-size: 14.5px;
-  font-weight: 700;
+  font-size: 17px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  color: var(--text-main);
 }
 
 .modal-tid {
+  display: inline-block;
+  margin-top: 3px;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-panel);
   font-family: var(--font-mono);
   font-size: 11.5px;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .modal-body {
@@ -387,16 +422,17 @@ const statusLabelMap: Record<string, string> = {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 18px 20px 26px;
+  padding: 22px 24px 28px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 20px;
+  background: var(--bg-page);
 }
 
 .kpi-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
+  gap: 12px;
 }
 
 @media (max-width: 780px) {
@@ -406,13 +442,13 @@ const statusLabelMap: Record<string, string> = {
 }
 
 .kpi-box {
-  padding: 11px 13px;
+  padding: 13px 15px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-light);
-  background: var(--bg-subtle);
+  background: var(--bg-panel);
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
 }
 
 .kpi-label {
@@ -421,12 +457,17 @@ const statusLabelMap: Record<string, string> = {
 }
 
 .kpi-val {
-  font-size: 13.5px;
-  font-weight: 700;
+  font-size: 14px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-main);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .kpi-sub {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -434,93 +475,96 @@ const statusLabelMap: Record<string, string> = {
 }
 
 .detail-section h4 {
-  margin: 0 0 9px;
-  font-size: 13px;
-  font-weight: 700;
+  margin: 0 0 10px;
+  font-size: 14px;
+  font-weight: 600;
   color: var(--text-main);
 }
 
 .preview-box {
-  padding: 12px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-light);
+  padding: 16px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-soft);
   background: var(--bg-subtle);
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
 }
 
 .detail-video {
   max-width: 100%;
-  max-height: 360px;
-  border-radius: var(--radius-sm);
+  max-height: 420px;
+  border-radius: var(--radius-md);
+  background: #0f1115;
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.14);
 }
 
 .flux-preview-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 12px;
+  gap: 14px;
 }
 
 .flux-preview-card {
-  border: 1px solid var(--border-light);
-  border-radius: var(--radius-md);
-  padding: 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  padding: 12px;
   background: var(--bg-subtle);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 
 .detail-img {
   width: 100%;
   max-height: 280px;
   object-fit: contain;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
 }
 
 .flux-card-foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-secondary);
 }
 
 .stems-preview {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
 .stem-row {
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-light);
+  padding: 14px 16px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-soft);
   background: var(--bg-subtle);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 
 .stem-row-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
 }
 
 .full-audio {
   width: 100%;
-  height: 34px;
+  height: 38px;
 }
 
 .text-preview-card {
-  padding: 12px 14px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-light);
+  padding: 16px 18px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-soft);
   background: var(--bg-subtle);
-  max-height: 220px;
+  max-height: 240px;
   overflow-y: auto;
 }
 
@@ -529,74 +573,122 @@ const statusLabelMap: Record<string, string> = {
   white-space: pre-wrap;
   word-break: break-word;
   font-family: var(--font-sans);
-  font-size: 13px;
+  font-size: 14px;
+  line-height: 1.7;
 }
 
+/* 老版连贯竖线 + 彩色发光圆点纵向时间线 */
 .timeline-list {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding-left: 6px;
+  padding: 16px 18px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-soft);
+  background: var(--bg-subtle);
 }
 
 .tl-item {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
+  position: relative;
+  padding-left: 24px;
+  padding-bottom: 14px;
+}
+
+.tl-item:last-child {
+  padding-bottom: 0;
+}
+
+.tl-item::before {
+  content: "";
+  position: absolute;
+  left: 5px;
+  top: 15px;
+  bottom: 0;
+  width: 1.5px;
+  background: var(--border-strong);
+}
+
+.tl-item:last-child::before {
+  display: none;
 }
 
 .tl-dot {
-  margin-top: 5px;
-  width: 9px;
-  height: 9px;
+  position: absolute;
+  left: 0;
+  top: 5px;
+  width: 11px;
+  height: 11px;
   border-radius: 50%;
   background: var(--primary);
-  flex-shrink: 0;
+  box-shadow: 0 0 0 3px var(--primary-soft-bg);
 }
 
 .tl-dot.ok {
-  background: var(--ok);
+  background: #1e8e3e;
+  box-shadow: 0 0 0 3px var(--ok-bg);
 }
 
 .tl-dot.warn {
-  background: var(--warn);
+  background: #f9ab00;
+  box-shadow: 0 0 0 3px var(--warn-bg);
 }
 
 .tl-dot.err {
-  background: var(--danger);
+  background: #d93025;
+  box-shadow: 0 0 0 3px var(--danger-bg);
 }
 
 .tl-content {
-  flex: 1;
-  padding: 8px 11px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-light);
+  min-width: 0;
 }
 
 .tl-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 12.5px;
+  gap: 10px;
+  font-size: 13px;
 }
 
 .tl-elapsed {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--text-muted);
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-page);
+  border: 1px solid var(--border-soft);
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  color: var(--text-secondary);
 }
 
 .tl-msg {
-  margin-top: 2px;
-  font-size: 12px;
+  margin-top: 3px;
+  font-size: 13px;
+  line-height: 1.55;
   color: var(--text-secondary);
+  word-break: break-word;
 }
 
 .loading-box {
   padding: 36px;
   text-align: center;
   color: var(--text-muted);
+}
+
+@media (max-width: 760px) {
+  .modal-backdrop {
+    padding: 10px;
+  }
+
+  .modal-panel {
+    max-height: calc(100dvh - 20px);
+    border-radius: 20px;
+  }
+
+  .modal-header,
+  .modal-body {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
 }
 </style>

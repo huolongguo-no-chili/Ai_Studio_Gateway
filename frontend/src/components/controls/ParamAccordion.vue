@@ -49,10 +49,10 @@ async function toggle(): Promise<void> {
 <style scoped>
 .param-accordion {
   display: block;
-  margin-top: 10px;
+  margin-top: 12px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-light);
-  background: var(--bg-surface);
+  border: 1px solid var(--border-soft);
+  background: var(--bg-page);
 }
 
 .accordion-trigger {
@@ -60,44 +60,47 @@ async function toggle(): Promise<void> {
   align-items: center;
   justify-content: space-between;
   width: 100%;
-  height: 40px;
-  padding: 0 12px;
+  height: 44px;
+  padding: 0 14px;
   border-radius: var(--radius-md);
-  background: var(--bg-subtle);
+  background: var(--bg-page);
   text-align: left;
+  transition: background-color 0.14s ease, color 0.14s ease;
 }
 
 .param-accordion.open .accordion-trigger {
   border-bottom-left-radius: 0;
   border-bottom-right-radius: 0;
-  border-bottom: 1px solid var(--border-light);
+  border-bottom: 1px solid var(--border-soft);
 }
 
 .accordion-trigger:hover {
-  background: var(--bg-hover);
+  background: var(--bg-subtle);
 }
 
 .acc-title {
-  font-size: 12.5px;
-  font-weight: 700;
-  color: var(--text-main);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.param-accordion.open .acc-title {
+  color: var(--primary);
 }
 
 .acc-pill {
-  display: inline-flex;
-  align-items: center;
-  height: 22px;
-  padding: 0 9px;
-  border-radius: var(--radius-pill);
-  background: var(--primary-soft-bg);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.param-accordion.open .acc-pill {
   color: var(--primary);
-  font-size: 11.5px;
-  font-weight: 600;
 }
 
 .accordion-body {
   display: block;
-  padding: 14px 12px 6px;
+  padding: 16px 14px 4px;
   overflow: visible;
 }
 </style>

@@ -295,7 +295,7 @@ function onVramClick(): void {
 </template>
 
 <style scoped>
-/* 几何铁律：3 个等高定宽胶囊单行排列，永不换行、永不插第 4 个按钮，0px 变形 */
+/* 几何铁律：3 个等高定宽胶囊单行排列，永不换行、永不插第 4 个按钮，0px 变形；配色还原老版极简柔和风 */
 .capsule-group {
   display: grid;
   grid-template-columns: repeat(3, minmax(88px, 1fr));
@@ -307,7 +307,7 @@ function onVramClick(): void {
 }
 
 .capsule-group.compact {
-  width: 300px;
+  width: 296px;
 }
 
 .res-capsule {
@@ -318,18 +318,18 @@ function onVramClick(): void {
   min-width: 0;
   width: 100%;
   height: 30px;
-  padding: 0 8px;
+  padding: 0 9px;
   border-radius: 999px;
-  border: 1px solid var(--border-light);
-  background: var(--bg-subtle);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-page);
   color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 
 .cap-label {
@@ -340,26 +340,26 @@ function onVramClick(): void {
 }
 
 .res-capsule:hover:not(:disabled) {
-  background: #e8eef8;
-  border-color: #b7c6e0;
-  color: var(--primary);
+  background: var(--bg-panel);
+  border-color: #c2d7f8;
+  color: var(--text-main);
 }
 
 .res-capsule:disabled {
-  opacity: 0.52;
+  opacity: 0.45;
 }
 
-/* 原位渐变进度层：锁定不可点，等宽数字随 --fill-pct 推进 */
+/* 原位柔和渐变进度层：锁定不可点，等宽数字随 --fill-pct 推进 */
 .res-capsule.is-progress {
   opacity: 1 !important;
-  border-color: #9ec0f8;
-  color: var(--primary-hover);
+  border-color: #bdd6fb;
+  color: var(--primary);
   background: linear-gradient(
     90deg,
-    #cfe1fc 0%,
-    #cfe1fc var(--fill-pct, 38%),
-    #eff4fc var(--fill-pct, 38%),
-    #eff4fc 100%
+    #d3e3fd 0%,
+    #d3e3fd var(--fill-pct, 38%),
+    #f0f5fe var(--fill-pct, 38%),
+    #f0f5fe 100%
   );
 }
 
@@ -372,60 +372,60 @@ function onVramClick(): void {
 
 .res-capsule.is-failed-outline:hover:not(:disabled) {
   background: var(--danger-bg);
-  border-color: var(--danger);
+  border-color: #e9a7a1;
   color: var(--danger);
 }
 
-/* 槽位 1：已落盘绿底，未驻留 RAM/VRAM 时悬浮原位变红清理缓存 */
+/* 槽位 1：老版柔和浅绿已落盘 (#f1f6f3)，未驻留 RAM/VRAM 时悬浮原位变红清理缓存 */
 .res-capsule.is-disk-ready {
   opacity: 1;
+  background: #f1f6f3;
+  border-color: #cde3d5;
+  color: #2c6e49;
+}
+
+.res-capsule.is-disk-ready.can-hover-delete:hover:not(:disabled) {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+/* 槽位 2：老版淡蓝内存常驻 (#e8f0fe)，悬浮原位柔和变红卸载 */
+.res-capsule.is-ram-ready {
+  background: var(--primary-soft-bg);
+  border-color: #bdd6fb;
+  color: var(--primary);
+}
+
+.res-capsule.is-ram-ready:hover:not(:disabled) {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.res-capsule.is-ram-base {
+  opacity: 0.78;
+  background: var(--bg-panel);
+  border-color: #d6e2f5;
+  color: var(--text-secondary);
+}
+
+/* 槽位 3：可加载显存 & 老版优雅淡绿就绪 (#eaf5ee)，悬浮原位柔和变红退回内存 */
+.res-capsule.is-vram-primed {
+  background: var(--bg-page);
+  border-color: #b7d2f9;
+  color: var(--primary);
+}
+
+.res-capsule.is-vram-ready {
   background: var(--ok-bg);
   border-color: var(--ok-border);
   color: var(--ok);
 }
 
-.res-capsule.is-disk-ready.can-hover-delete:hover:not(:disabled) {
-  background: var(--danger);
-  border-color: var(--danger);
-  color: #ffffff;
-}
-
-/* 槽位 2：已在内存常驻蓝底，悬浮原位变红卸载内存 */
-.res-capsule.is-ram-ready {
-  background: var(--primary-soft-bg);
-  border-color: #b8d1fa;
-  color: var(--primary);
-}
-
-.res-capsule.is-ram-ready:hover:not(:disabled) {
-  background: var(--danger);
-  border-color: var(--danger);
-  color: #ffffff;
-}
-
-.res-capsule.is-ram-base {
-  opacity: 0.86;
-  background: #eef3fb;
-  border-color: #cddbf3;
-  color: #3b5998;
-}
-
-/* 槽位 3：可加载显存 & 已就绪深绿底，悬浮原位变红退回内存 */
-.res-capsule.is-vram-primed {
-  background: #ffffff;
-  border-color: #9bbef8;
-  color: var(--primary);
-}
-
-.res-capsule.is-vram-ready {
-  background: var(--ok);
-  border-color: var(--ok);
-  color: #ffffff;
-}
-
 .res-capsule.is-vram-ready:hover:not(:disabled) {
-  background: var(--danger);
-  border-color: var(--danger);
-  color: #ffffff;
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger);
 }
 </style>

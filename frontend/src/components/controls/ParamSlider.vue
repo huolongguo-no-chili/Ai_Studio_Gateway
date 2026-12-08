@@ -60,54 +60,100 @@ function onInput(raw: string): void {
 
 <style scoped>
 .param-field {
-  margin-bottom: 14px;
+  margin-bottom: 18px;
 }
 
 .field-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 6px;
+  gap: 8px;
+  margin-bottom: 8px;
 }
 
 .field-label {
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: 13.5px;
+  font-weight: 500;
   color: var(--text-main);
 }
 
 .num-box-wrap {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
 }
 
 .num-input {
   width: 72px;
-  height: 26px;
-  padding: 0 7px;
-  border: 1px solid var(--border-light);
-  border-radius: 6px;
-  background: var(--bg-surface);
-  text-align: right;
-  font-family: var(--font-mono);
-  font-size: 12px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg-page);
+  color: var(--text-main);
+  text-align: center;
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  font-weight: 500;
+  outline: none;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.num-input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-soft-bg);
 }
 
 .num-unit {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-muted);
 }
 
+/* 老版 Google AI Studio 蓝白自定义滑块 */
 .m3-range {
+  -webkit-appearance: none;
+  appearance: none;
+  display: block;
   width: 100%;
-  accent-color: var(--primary);
+  height: 4px;
+  margin: 8px 0 4px;
+  border-radius: 999px;
+  background: #d2dce8;
+  outline: none;
   cursor: pointer;
 }
 
+.m3-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--primary);
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 4px rgba(26, 115, 232, 0.35);
+  transition: transform 0.12s ease;
+}
+
+.m3-range::-webkit-slider-thumb:hover {
+  transform: scale(1.15);
+}
+
+.m3-range::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--primary);
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 4px rgba(26, 115, 232, 0.35);
+  transition: transform 0.12s ease;
+}
+
 .field-hint {
-  margin: 4px 0 0;
-  font-size: 11.5px;
+  margin: 5px 0 0;
+  font-size: 12px;
   color: var(--text-muted);
+  line-height: 1.45;
 }
 </style>

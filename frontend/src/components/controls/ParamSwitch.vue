@@ -34,12 +34,10 @@ const emit = defineEmits<{
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 9px 11px;
-  margin-bottom: 12px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-light);
-  background: var(--bg-subtle);
+  gap: 12px;
+  padding: 6px 2px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
 }
 
@@ -48,26 +46,26 @@ const emit = defineEmits<{
 }
 
 .switch-label {
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: 13.5px;
+  font-weight: 500;
   color: var(--text-main);
 }
 
 .switch-hint {
   margin-top: 2px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-muted);
-  line-height: 1.4;
+  line-height: 1.45;
 }
 
 .m3-switch {
   position: relative;
-  width: 40px;
-  height: 22px;
+  width: 44px;
+  height: 24px;
   border-radius: 999px;
-  background: #cbd5e1;
+  background: #d2dce8;
   flex-shrink: 0;
-  transition: background-color 0.16s ease;
+  transition: background-color 0.18s ease;
 }
 
 .m3-switch.on {
@@ -78,15 +76,15 @@ const emit = defineEmits<{
   position: absolute;
   top: 3px;
   left: 3px;
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   border-radius: 50%;
   background: #ffffff;
-  transition: transform 0.16s ease;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  transition: transform 0.18s ease;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
 }
 
 .m3-switch.on .switch-thumb {
-  transform: translateX(18px);
+  transform: translateX(20px);
 }
 </style>

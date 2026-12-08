@@ -92,20 +92,21 @@ defineProps<{
 }
 
 .param-field {
-  margin-bottom: 14px;
+  margin-bottom: 18px;
 }
 
 .field-label {
   display: block;
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: 13.5px;
+  font-weight: 500;
   color: var(--text-main);
-  margin-bottom: 6px;
+  margin-bottom: 7px;
 }
 
 .field-hint {
-  margin: 4px 0 0;
-  font-size: 11.5px;
+  margin: 5px 0 0;
+  font-size: 12px;
   color: var(--text-muted);
+  line-height: 1.45;
 }
 </style>
