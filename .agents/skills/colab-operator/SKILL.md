@@ -22,7 +22,7 @@ description: 通过 google-colab-cli 与 scripts/colab_remote.{sh,ps1} 远程运
 
 | 型号 | 显存 | 内存 | 价格（每小时参考） | 适配能力 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`L4`** | 22.5 GB | 53 GB | ~2.7–4.0 CU（实测 `2.73 CU` ≈ ¥2.0/h） | 6 模型全跑通，性价比最高；H3 解码峰值自动缓存进 RAM（`comfyui:ram_cache`） |
+| **`L4`** | 22.5 GB | 53 GB | ~2.7–4.0 CU（实测 `2.73 CU` ≈ ¥2.0/h） | 6 模型全跑通，性价比最高；FLUX.3 与 H3 自动启用受管动态显存（`cuda:auto_offload` / `comfyui:managed_vram`） |
 | **`G4`** (RTX PRO 6000) | 96 GB | 80 GB+ | ~6.5–11.0 CU（≈ ¥4.7–7.9/h，Pro+ 优先） | 自动 `--highvram` 锁显存不卸；H3 768p 长视频 & FLUX.3 2K/4K 零 offload |
 | **`A100`** | 40 / 80 GB | ~84 GB | ~5.3–15.0 CU（≈ ¥3.8–10.8/h） | 自动 `--highvram` 锁显存不卸，生图/视频与批量推理速度显著快于 L4 |
 | **`H100`** | 80 GB | 高内存档 | ~15.0–18.0 CU（≈ ¥10.8–13.0/h） | FP8/BF16 最快，自动 `--highvram`，单位价格最高 |

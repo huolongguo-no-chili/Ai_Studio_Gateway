@@ -54,8 +54,8 @@ subprocess.run([sys.executable, "/content/gateway/scripts/colab_runtime.py", "de
 
 从控制台依次执行「拉取到磁盘」「入驻内存」「加载显存」。低于 36 GiB 的 GPU 上，手动激活 FLUX 或 H3 后会显示「受管显存（按需迁移）」。悬停可查看上次探测的 CPU 与 CUDA 权重字节。大显存卡按实际全量驻留验收。开启 ASR 时间戳或生成 SRT/VTT 前，还需手动激活 Aligner。
 
-拉取使用 Colab 已挂载的 Google Drive，全网关最多同时传输四个文件。每个文件顺序读取，按 16 MiB 将断点刷到 SSD。取消保留 `.part` 和 `.part.meta`。进度含可复用字节，本次速率只计新传输的数据。只有完整模型提交 `.manifest.json` 后才允许加载，随后可以离线使用。云盘文件更新时应刷新修改时间，保留同一大小和修改时间的内容变更需要手动清理本地缓存并重新拉取。
+拉取使用 Colab 已挂载的 Google Drive，全网关最多同时传输四个文件。每个文件顺序读取，每 16 MiB 实时刷新进度，每 256 MiB 或收到停止信号时将断点刷到 SSD。取消保留 `.part` 和 `.part.meta`。进度含可复用字节，本次速率只计新传输的数据。只有完整模型提交 `.manifest.json` 后才允许加载，随后可以离线使用。云盘文件更新时应刷新修改时间，保留同一大小和修改时间的内容变更需要手动清理本地缓存并重新拉取。
 
 4.x 已发布的 SSD 快照在启动时就地升级。旧版未发布的分块在下一次显式拉取时重新传输。浏览器首次使用新版需输入一次管理密钥。原先配置 Drive API 或 rclone 的部署需挂载项目约定的 Drive 目录。
 
-本地预览可使用 `scripts/local_gateway.ps1` 或 `scripts/local_gateway.sh`。启动时优先读取 `API_KEY`，未设置时使用当前用户的私有文件 `~/.ai-studio-gateway/local.key`。卡型、长音频及传输验收见[优化方案](doc/inference-gateway-optimization-plan.md)。
+本地预览可使用 `scripts/local_gateway.ps1` 或 `scripts/local_gateway.sh`。启动时优先读取 `API_KEY`，未设置时使用当前用户的私有文件 `~/.ai-studio-gateway/local.key`。历史整改与验收记录已归档至 [doc/README.md](doc/README.md)。

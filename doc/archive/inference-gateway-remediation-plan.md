@@ -1,6 +1,9 @@
-# AI Studio Gateway 推理网关整改与验收方案
+# AI Studio Gateway 推理网关整改与验收方案（已归档）
 
-评审日期为 2026-12-07。代码基线为 `main@9abeec3`，覆盖重构 `6189115` 与自查修复 `9abeec3`。适用环境为 Colab 单 GPU、主环境与独立 Python 3.12 ASR 环境、本地 NVMe、Google Drive 和 Cloudflare Tunnel。基线行号链接固定到被评审的提交。实施表链接指向当前工作树。[项目架构约束](../AGENTS.md) · [重构差异](https://github.com/huolongguo-no-chili/Ai_Studio_Gateway/commit/6189115768dd1b28ddacfc7b97aa433add51bac2) · [验收基线永久快照](https://github.com/huolongguo-no-chili/Ai_Studio_Gateway/tree/9abeec3d50fd27d4dc4b06a966a98ef474fc819e)
+> [!NOTE]
+> **归档状态**：已归档（2026-12-08）。本文档为 `main@9abeec3` 基线阶段的初版验收与整改记录；后续针对 L4 受管显存、FUSE 断点续传、轻量鉴权及性能瘦身的最终落地标准见同目录 [inference-gateway-optimization-plan.md](./inference-gateway-optimization-plan.md)，当前生效规范以仓库根目录 [AGENTS.md](../../AGENTS.md) 与 [README.md](../../README.md) 为准。
+
+评审日期为 2026-12-07。代码基线为 `main@9abeec3`，覆盖重构 `6189115` 与自查修复 `9abeec3`。适用环境为 Colab 单 GPU、主环境与独立 Python 3.12 ASR 环境、本地 NVMe、Google Drive 和 Cloudflare Tunnel。基线行号链接固定到被评审的提交。实施表链接指向当前工作树。[项目架构约束](../../AGENTS.md) · [重构差异](https://github.com/huolongguo-no-chili/Ai_Studio_Gateway/commit/6189115768dd1b28ddacfc7b97aa433add51bac2) · [验收基线永久快照](https://github.com/huolongguo-no-chili/Ai_Studio_Gateway/tree/9abeec3d50fd27d4dc4b06a966a98ef474fc819e)
 
 ## 4.0 历史实施与验证记录（2026-12-07）
 
@@ -10,17 +13,17 @@
 
 | 计划项 | 已落地的行为与实现 | 实机待验 |
 | --- | --- | --- |
-| No.A-1、No.B-2 | 六个工作台共用任务记录与恢复入口。同模型可选择多个活动任务。连接中断后重试保留幂等键。队列、详情和工作台均可按 ID 停止。[控制台](../app/static/app.js) · [浏览器回归](../tests/workspace.test.cjs) | 公网断连重连、超过 100 秒的任务和大上传的端到端时延。 |
-| No.A-2、No.B-1 | 仅已发布 SSD 清单能供引擎读取。32 MiB 分块在最多四个流之间共享，支持版本检查、断点重验、磁盘预留、失败恢复及受租约保护的清理。已有快照可在源端离线时使用。[缓存和租约](../app/core/model_cache.py) · [传输器](../app/workers/disk_transfer.py) | 21 GB 单件与 78 文件目录的实际吞吐、重传字节和 FUSE 停止时延。 |
-| No.A-3 | 物理探针统计各组件的参数、buffer、dtype 和设备字节。Linux 冷入驻将文件映射转为可复用的 RAM 权重，保留共享视图。容量检查结合设备余量、cgroup 和同负载的既有峰值样本。未知或混合位置会关闭推理。[驻留管理](../app/core/vram_manager.py) · [张量探针](../app/core/residency.py) · [资源采样](../app/core/resource_evidence.py) | 三种卡型的峰值、十轮迁移后的空闲基线、真实 OOM 与邻居模型的稳定性。 |
-| No.A-4 | 同步、异步、资源操作共用单卡执行器。提交与派工分别复核。执行中收到取消先进入 cancelling，确认引擎退出后提交终态。SQLite/WAL 保留任务记录，暂存与公开产物按任务 ID 管理。[任务执行器](../app/core/task_manager.py) · [REST 回归](../tests/test_gateway_contracts.py) | 正在执行的长 GPU 内核与 Drive 发布遇到 I/O 阻塞时的可取消边界。 |
-| No.A-5 | H3 使用受管 Comfy 权重接口与 WebSocket。FLUX 在 scheduler 实际步进处检查取消。Qwen 使用独立 3.12 进程，字幕复用手动加载的对齐器。Hy 逐 token 报进度。BS 在 MDXC 窗口检查取消并单独转码。[Comfy 适配](../app/workers/comfy_residency/__init__.py) · [六模型适配器](../app/services) · [Qwen 协议](../app/workers/asr_daemon.py) · [引擎回归](../tests/test_engine_adapters.py) | 固定版本加载六套真实权重、输出质量、格式、两次连续推理和安全点取消时延。 |
-| No.A-6 | 管理使用请求头或短期浏览器会话。任务只读链接最长 15 分钟，产物链接最长 2 小时。派生链接继承原到期时间。[鉴权](../app/auth.py) · [接口](../app/routers/system.py) | 已部署实例的凭据轮换、真实隧道中的会话和视频拖动。 |
-| No.B-3 | 两个运维入口共用 Linux 进程监管。按启动标识、PID 与创建时间确认归属，核对本地与外网的 boot ID 和 commit。[监管器](../scripts/colab_runtime.py) · [本地归属测试](../tests/test_runtime_ownership.py) · [依赖安装](../scripts/setup_colab.sh) | 在获准的 Colab 上验证端口占用、TERM/KILL、早退隧道、实际依赖安装和就绪耗时。 |
+| No.A-1、No.B-2 | 六个工作台共用任务记录与恢复入口。同模型可选择多个活动任务。连接中断后重试保留幂等键。队列、详情和工作台均可按 ID 停止。[控制台](../../app/static/app.js) · [浏览器回归](../../tests/workspace.test.cjs) | 公网断连重连、超过 100 秒的任务和大上传的端到端时延。 |
+| No.A-2、No.B-1 | 仅已发布 SSD 清单能供引擎读取。32 MiB 分块在最多四个流之间共享，支持版本检查、断点重验、磁盘预留、失败恢复及受租约保护的清理。已有快照可在源端离线时使用。[缓存和租约](../../app/core/model_cache.py) · [传输器](../../app/workers/disk_transfer.py) | 21 GB 单件与 78 文件目录的实际吞吐、重传字节和 FUSE 停止时延。 |
+| No.A-3 | 物理探针统计各组件的参数、buffer、dtype 和设备字节。Linux 冷入驻将文件映射转为可复用的 RAM 权重，保留共享视图。容量检查结合设备余量、cgroup 和同负载的既有峰值样本。未知或混合位置会关闭推理。[驻留管理](../../app/core/vram_manager.py) · [张量探针](../../app/core/residency.py) · [资源采样](../../app/core/vram_manager.py) | 三种卡型的峰值、十轮迁移后的空闲基线、真实 OOM 与邻居模型的稳定性。 |
+| No.A-4 | 同步、异步、资源操作共用单卡执行器。提交与派工分别复核。执行中收到取消先进入 cancelling，确认引擎退出后提交终态。SQLite/WAL 保留任务记录，暂存与公开产物按任务 ID 管理。[任务执行器](../../app/core/task_manager.py) · [REST 回归](../../tests/test_gateway_contracts.py) | 正在执行的长 GPU 内核与 Drive 发布遇到 I/O 阻塞时的可取消边界。 |
+| No.A-5 | H3 使用受管 Comfy 权重接口与 WebSocket。FLUX 在 scheduler 实际步进处检查取消。Qwen 使用独立 3.12 进程，字幕复用手动加载的对齐器。Hy 逐 token 报进度。BS 在 MDXC 窗口检查取消并单独转码。[Comfy 适配](../../app/workers/comfy_residency/__init__.py) · [六模型适配器](../../app/services) · [Qwen 协议](../../app/workers/asr_daemon.py) · [引擎回归](../../tests/test_engine_adapters.py) | 固定版本加载六套真实权重、输出质量、格式、两次连续推理和安全点取消时延。 |
+| No.A-6 | 管理使用请求头或短期浏览器会话。任务只读链接最长 15 分钟，产物链接最长 2 小时。派生链接继承原到期时间。[鉴权](../../app/auth.py) · [接口](../../app/routers/system.py) | 已部署实例的凭据轮换、真实隧道中的会话和视频拖动。 |
+| No.B-3 | 两个运维入口共用 Linux 进程监管。按启动标识、PID 与创建时间确认归属，核对本地与外网的 boot ID 和 commit。[监管器](../../scripts/colab_runtime.py) · [本地归属测试](../../tests/test_runtime_ownership.py) · [依赖安装](../../scripts/setup_colab.sh) | 在获准的 Colab 上验证端口占用、TERM/KILL、早退隧道、实际依赖安装和就绪耗时。 |
 
 **本地复验。** 本轮通过 34 项 Python 回归及 10 项 Chromium 工作台回归，其中 IPC 用例另启 Python 3.12.15。Python 环境需安装网关的 Web 依赖、HTTPX 和 CPU PyTorch。执行 `python -m unittest discover -s tests`；设置 `TEST_ASR_PYTHON` 指向独立 Python 3.12 后可复核跨解释器协议。安装 playwright-core 与匹配的 Chromium 后执行 `node --test tests/workspace.test.cjs`。另用 100,663,313 字节的本地文件走过四个分块，核对完整 SHA-256，再次执行时新增传输量为零。模型输出质量与显存验收使用第 7 节的真实权重用例。
 
-**运行选择。** 小显存卡继续采用严格方案 A。FLUX 在 L4 安装设备钩子后，手动把三个必需组件迁入显存。容量不足或回迁时返回实际位置，阻止推理。H3 采样或解码后如有回迁，下一请求须重新手动激活。默认传输方式是 FUSE，缺少可信摘要时额外读取源文件建立摘要。已有只读 Drive 授权时可用原生 Range，已有 rclone 时可复用其凭据。设置和优先次序见 [运行说明](../README.md)。
+**运行选择。** 小显存卡继续采用严格方案 A。FLUX 在 L4 安装设备钩子后，手动把三个必需组件迁入显存。容量不足或回迁时返回实际位置，阻止推理。H3 采样或解码后如有回迁，下一请求须重新手动激活。默认传输方式是 FUSE，缺少可信摘要时额外读取源文件建立摘要。已有只读 Drive 授权时可用原生 Range，已有 rclone 时可复用其凭据。设置和优先次序见 [运行说明](../../README.md)。
 
 ## 1. 基线验收结论与实施顺序
 
@@ -67,7 +70,7 @@ P0 会阻断操作、破坏手动驻留契约或使公网管理凭据失去隔�
 2. 取消接口在一次锁持有期间取快照、设置事件或判定终态，再释放锁并返回。空闲、已完成、已取消和重复点击都快速返回同一操作的当前状态。在修复自锁的同时保留互斥修改，避免用可重入锁掩盖检查与更新之间的竞态。
 3. 第一批本地验收使用六模型提交夹具、磁盘空闲及终态夹具，以及有超时上限的并行健康查询。覆盖失败后的重试/清理按钮。结果应为每次有效提交一个请求、每次取消有答复、健康查询可继续。对应 No.C-1。
 
-**2026-12-07 本地实施记录。** No.A-1 已修复提交异常、跨工作台按钮绑定和磁盘取消自锁。`GET /api/v1/tasks/{task_id}` 现在可返回该任务正在执行的阶段及百分比，工作台与详情使用同一份数据。No.C-1 使用隔离的 Chromium 和 CPU 夹具验证。后端回归可运行 `python -m unittest discover -s tests`，浏览器回归在安装了 `playwright-core` 及配套 Chromium 的 Node 环境运行 `node --test tests/workspace.test.cjs`。[后端用例](../tests/test_resource_progress.py) · [工作台用例](../tests/workspace.test.cjs)
+**2026-12-07 本地实施记录。** No.A-1 已修复提交异常、跨工作台按钮绑定和磁盘取消自锁。`GET /api/v1/tasks/{task_id}` 现在可返回该任务正在执行的阶段及百分比，工作台与详情使用同一份数据。No.C-1 使用隔离的 Chromium 和 CPU 夹具验证。后端回归可运行 `python -m unittest discover -s tests`，浏览器回归在安装了 `playwright-core` 及配套 Chromium 的 Node 环境运行 `node --test tests/workspace.test.cjs`。[后端用例](../../tests/test_resource_progress.py) · [工作台用例](../../tests/workspace.test.cjs)
 
 ### No.A-2 SSD 是唯一权重入口，提交与派工双重准入
 
