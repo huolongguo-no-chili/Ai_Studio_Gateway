@@ -38,5 +38,3 @@
 - **Colab 远端运维**（详见 `colab-operator` Skill）：
   - **开卡/换卡/停卡必先经用户确认**：开卡前先查 `usage` 与 `sessions`，按 `型号 / 显存 / 内存 / 价格 / 适配能力` 展示全 GPU 清单，用户选定确认后再执行。
   - **确认后持续排队抢卡**：Colab 繁忙时会直接退回 `503`/超时作为隐式排队，确认目标卡后必须用 `./scripts/colab_remote.sh new <GPU>`（Windows PowerShell：`.\scripts\colab_remote.ps1 new <GPU>`）持续轮询直到拿到卡（每轮前自动防重复开卡），绝不试一两次就中止打断用户。
-
-# 

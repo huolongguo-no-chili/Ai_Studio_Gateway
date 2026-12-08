@@ -1,6 +1,9 @@
-# AI Studio Gateway 推理网关务实优化与验收方案
+# AI Studio Gateway 推理网关务实优化与验收方案（已归档）
 
-> **文档定位**：本方案在保留原验收报告（[inference-gateway-remediation-plan.md](./inference-gateway-remediation-plan.md)）全部**真实缺陷修复**的基础上，针对 Colab 单卡真实运维场景与 [AGENTS.md](../AGENTS.md) 架构红线，**剔除 4 项过度设计（过拟合）**，形成成本可控、不废 L4 显卡、零额外云端授权负担的落地标准。
+> [!NOTE]
+> **归档状态**：已归档（2026-12-08 · v5.0.0 已全部收口落地）。本方案确立的四级手动驻留、4 项去过拟合纠偏及 5 项轻量化瘦身均已在 `main` 分支闭环实现并通过 45 项自动化测试；当前生效运行与架构规范以仓库根目录 [AGENTS.md](../../AGENTS.md) 与 [README.md](../../README.md) 为准。
+
+> **文档定位**：本方案在保留原验收报告（[inference-gateway-remediation-plan.md](./inference-gateway-remediation-plan.md)）全部**真实缺陷修复**的基础上，针对 Colab 单卡真实运维场景与 [AGENTS.md](../../AGENTS.md) 架构红线，**剔除 4 项过度设计（过拟合）**，形成成本可控、不废 L4 显卡、零额外云端授权负担的落地标准。
 
 
 **实施与验收状态（5.0.0）**
@@ -27,7 +30,7 @@
 
 | 争议点 | 原验收方案做法（过拟合风险） | 本方案务实标准（推荐落地） | 核心收益 |
 | :--- | :--- | :--- | :--- |
-| **1. L4（22.5 GB）显存就绪判定** | 机械要求“全部权重张量 100% 常驻 GPU 显存”，只要挂载 `auto_cpu_offload` 或 ComfyUI 解码后部分回迁 RAM，一律判未就绪并抛 `409`。 | **按显存档位分级判定**：`≥ 36 GB`（A100/G4）严格核验全量显存驻留；`< 36 GB`（L4）承认**受管动态显存态**（`cuda:auto_offload` / `comfyui:managed_vram`）为合法显存就绪，允许正常推理。 | 遵循 [AGENTS.md](../AGENTS.md) 契约，避免 FLUX.3 与 H3 在高性价比 L4 卡上“加载成功却永远被 409 拒跑”。 |
+| **1. L4（22.5 GB）显存就绪判定** | 机械要求“全部权重张量 100% 常驻 GPU 显存”，只要挂载 `auto_cpu_offload` 或 ComfyUI 解码后部分回迁 RAM，一律判未就绪并抛 `409`。 | **按显存档位分级判定**：`≥ 36 GB`（A100/G4）严格核验全量显存驻留；`< 36 GB`（L4）承认**受管动态显存态**（`cuda:auto_offload` / `comfyui:managed_vram`）为合法显存就绪，允许正常推理。 | 遵循 [AGENTS.md](../../AGENTS.md) 契约，避免 FLUX.3 与 H3 在高性价比 L4 卡上“加载成功却永远被 409 拒跑”。 |
 | **2. 云盘到 SSD 大文件传输** | 计划引入 `rclone` 远端守护或 Google Drive API v3 Range 分段下载，需额外维护 OAuth 凭据、Token 刷新与配额退避。 | **纯本地 FUSE `.part` 分块续传 + 原子转正**：完全复用 Colab 已挂载的 `/content/drive` 目录，大文件写 `.part` 与偏移元数据，取消保留已落盘块，下次 `seek` 续拷，写完校验后原子改名并写 `.manifest.json`。 | 零额外 OAuth 授权配置，彻底解决 21 GB 单文件取消后从 0 重拉的问题，半成品永不可加载。 |
 | **3. 公网鉴权与产物预览链接** | 大改前端会话与认证体系、彻底切断固定 Key 兼容，内部自用与脚本调试门槛陡增。 | **控制面精简 + 产物 URL 无状态 HMAC 临时签名**：API 继续用标准 `Header` 传 `API_KEY`（前端仅存浏览器 `localStorage`，静态包不内置密钥）；文件链接改为 `?exp=...&sig=...` 短时只读签名（绑定单文件名、支持视频 `Range`）。 | 主密码永不出现在图片/视频 URL 与日志中，无需会话数据库，现有 REST 脚本零改造。 |
 | **4. ASR / Aligner 守护进程中断** | 备选将 ASR 与 Aligner 拆分为独立常驻 CUDA 子进程以便强杀单任务。 | **坚守单一 Python 3.12 常驻守护进程**：通过带 `request_id` 的双工消息 + 长音频按窗口（20~30s）切片并在片间检查取消标志实现秒级协作中断；仅进程死锁失联时才允许重启守护进程。 | 节省双进程重复初始化 PyTorch CUDA 上下文白白吃掉的 1.5~2.0 GB 显存。 |
