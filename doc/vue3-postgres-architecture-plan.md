@@ -1,206 +1,206 @@
-# AI Studio Gateway 前后端分离（Vue 3）与 PostgreSQL 数据规范化方案
+# AI Studio Gateway 前后端分离（Vue 3）与 PostgreSQL 统一规范化方案
 
-> **目标定位**：将现有单文件 4200+ 行原生 JS 前端与本地临时 SQLite 架构，升级为 **Vue 3 + TypeScript + Vite 独立前端工程** 与 **海外托管 PostgreSQL（Supabase / Neon 免费层）结构化持久层**，实现前后端彻底解耦、全量推理任务永久规范留存、非结构化媒体零入库。
-
----
-
-## 1. 开源方案调研对比与技术选型
-
-参照 GitHub 活跃维护的全栈开源实践（`tiangolo/full-stack-fastapi-template`、`create-vue` 官方工程规范），结合本网关「海外 Colab 临时 GPU 节点 + 多线程串行引擎调度」特性，选型对比如下：
-
-| 模块层 | 备选方案对比 | 最终选定方案 | 选型理由（依赖、性能与 IDE 友好度） |
-| :--- | :--- | :--- | :--- |
-| **海外免费 PostgreSQL** | **Supabase Free**（美东 `us-east-1`，500 MB 存储，自带 Supavisor 连接池） vs **Neon Free**（美东 `us-east-1`，512 MB 存储，Scale-to-Zero） | **标准 PG 16/17 协议（同时兼容 Supabase 与 Neon 免费层）** | 均与 Colab 北美机房同区（延迟 5~20ms）；仅存结构化任务文本与 JSONB 元数据，500 MB 免费额度可容纳 **30 万+ 条**任务记录。 |
-| **Python ORM 与 PG 驱动** | `SQLAlchemy 2.0 + asyncpg` vs **`SQLAlchemy 2.0 + psycopg[binary] (v3) + Alembic`** | **`SQLAlchemy 2.0` + `psycopg[binary]>=3.2` + `Alembic`** | 现有 GPU 调度工作线程运行于 `ThreadPoolExecutor`；Psycopg v3 是官方现代双模驱动，既避免跨 `asyncio` 事件循环死锁，又通过 `prepare_threshold=None` 原生兼容云端 PgBouncer/Supavisor 连接池；`Mapped[T]` 泛型注解在 IDE 中拥有完整静态类型提示。 |
-| **前端工程底座** | Vue 3 裸写 JS vs **`Vue 3.5 (<script setup>) + TypeScript + Vite 6 + Pinia + Vue Router 4`** | **`create-vue` 标准 TS 架构（不绑重型 UI 组件库）** | 组件化拆分彻底告别 4200 行单文件维护噩梦；不引入 Element/AntD 等重样式冲突库，100% 原生继承项目既定 Gemini / Material 3 蓝白灰 CSS 设计令牌，Volar/vue-tsc 提供端到端类型校验。 |
-| **前后端契约对齐** | 手写散装 `fetch` vs **统一 Typed HTTP Client（基于 FastAPI OpenAPI Schema）** | **集中式 `src/api/` 类型化服务层** | 统一注入 `X-API-Key`、动态切换算力节点 Base URL、统一处理 `401 / 409` 结构化错误码与幂等键。 |
+> **目标定位**：将现有 4200+ 行耦合原生 JS 前端与临时 SQLite 架构，升级为 **Vue 3 + TypeScript + Vite 独立前端工程** 与 **海外免费 PostgreSQL（Supabase 美东 `us-east-1` 已就绪）结构化持久层**。本方案在深度排查现有前后端代码病灶的基础上，坚持**「克制反过拟合、布局零抖动零外滚、跨模型模块高度统一」**三大工程准则。
 
 ---
 
-## 2. 核心业务与数据边界铁律
+## 1. 现有代码深度病灶诊断（为什么必须统一重构）
 
-1. **只记 AI 推理任务，不记资源运维流水**：
-   - 「拉取到磁盘 / 入驻内存 / 加载显存 / 退回内存 / 卸载内存」等硬件调度动作仅在内存实时透出进度，**不写入 PostgreSQL**，保持数据库纯粹干净。
-   - 全部 6 个模型的**所有推理任务**（无论网页端 `async` 还是外部接口 `sync`；无论 `queued`、`running`、`succeeded`、`failed`、`cancelled`）**100% 永久写入 PostgreSQL**，取消原 200 条上限淘汰机制，改由服务端标准分页查询。
-2. **严禁非结构化媒体（视频 / 图片 / 音频）进数据库**：
-   - 数据库**严禁**使用 `BYTEA` 存二进制媒体，也**严禁**把图片/音视频的 Base64 字符串写入 `JSONB`（所有输入端 Base64 / 上传文件在入库前强制清洗为 `{media_type, size_kb, filename}` 轻量摘要）。
-   - **纯结构化结果完整入库**：`hy_mt3` 译文、`qwen3_asr` 识别文本与 `SRT/VTT` 字幕文本及词级时间轴、`qwen3_aligner` 强制对齐时间轴均属轻量结构化文本，完整存入数据库永久可查。
-   - **非结构化媒体即产即下（过时不候）**：`minimax_h3`（MP4/WebM 视频）、`flux3_klein`（PNG/JPG/WebP 图像）、`bs_roformer`（WAV/MP3/M4A 音轨）仅在数据库中记录文件名、格式、宽高、随机种子、音轨名与字节大小；真实媒体文件仅暂存于当次 Colab 实例本地磁盘供在线预览与**及时下载**。一旦实例停卡回收或文件清理，前端详情页自动展示「临时媒体已随算力会话释放（未下载不保留）」，不占云数据库空间，也不报破图错误。
-3. **写库绝不阻塞 GPU 推理**：
-   - 采样步（如 `1/20 步`）、生成 token 数等高频实时进度仅在网关内存中更新供 2 秒轮询；
-   - PostgreSQL 仅在 **4 个生命周期节点**写入：`任务受理创建 (queued)` → `取得 GPU 开始执行 (running)` → `关键阶段事件追加` → `终态落定 (succeeded / failed / cancelled)`。即便跨网连接云数据库，推理吞吐也是零损耗。
+通过对现有前端（`index.html` / `styles.css` / `app.js`）与后端 6 模型路由的逐行排查，定位出以下必须根治的结构性问题：
 
----
-
-## 3. PostgreSQL 规范化表结构设计（共 3 张业务表）
-
-通过 `Alembic` 统一管理版本迁移，不手工拼表：
-
-### 3.1 `gateway_nodes`（算力实例节点表）
-记录每次 Colab 启动的网关实例信息，既用于关联某条任务的临时媒体文件是否仍在线可下载，也支持独立前端自动发现最新公网隧道地址：
-
-| 字段名 | 类型 | 约束 | 说明 |
-| :--- | :--- | :--- | :--- |
-| `boot_id` | `VARCHAR(64)` | `PRIMARY KEY` | 网关进程单次启动唯一标识 |
-| `gpu_name` | `VARCHAR(128)` | `NOT NULL` | GPU 型号（如 `NVIDIA L4`、`NVIDIA A100-SXM4-40GB`） |
-| `vram_total_gb` | `NUMERIC(6,2)` | `NOT NULL DEFAULT 0` | 物理总显存（GiB） |
-| `ram_total_gb` | `NUMERIC(6,2)` | `NOT NULL DEFAULT 0` | 系统总内存（GiB） |
-| `public_origin` | `VARCHAR(255)` | `NULL` | 当前 Cloudflare Tunnel 公网 HTTPS 根地址 |
-| `app_version` | `VARCHAR(32)` | `NOT NULL` | 网关版本号 |
-| `git_commit` | `VARCHAR(64)` | `NULL` | 当前代码提交哈希 |
-| `status` | `VARCHAR(16)` | `NOT NULL DEFAULT 'online'` | `online` / `offline` |
-| `started_at` | `TIMESTAMPTZ` | `NOT NULL DEFAULT NOW()` | 实例启动时间 |
-| `last_heartbeat_at` | `TIMESTAMPTZ` | `NOT NULL DEFAULT NOW()` | 最近心跳时间（超时未续期自动视为离线） |
-
-### 3.2 `inference_tasks`（AI 推理任务核心主表）
-
-| 字段名 | 类型 | 约束 / 索引 | 说明 |
-| :--- | :--- | :--- | :--- |
-| `task_id` | `VARCHAR(64)` | `PRIMARY KEY` | 全局唯一任务 UUID hex |
-| `node_boot_id` | `VARCHAR(64)` | `REFERENCES gateway_nodes(boot_id)` | 执行该任务的算力实例 `boot_id` |
-| `model_id` | `VARCHAR(32)` | `NOT NULL`, `INDEX` | 六模型枚举 ID（`minimax_h3` 等） |
-| `mode` | `VARCHAR(16)` | `NOT NULL` | 调用模式：`async` / `sync` |
-| `endpoint` | `VARCHAR(128)` | `NOT NULL` | 请求 REST 路径 |
-| `status` | `VARCHAR(20)` | `NOT NULL`, `INDEX` | `queued` / `running` / `succeeded` / `failed` / `cancelled` |
-| `phase` | `VARCHAR(32)` | `NOT NULL` | 细分阶段（如 `cancelling`、`succeeded`） |
-| `idempotency_key` | `VARCHAR(128)` | `NULL`, `INDEX` | 客户端幂等键（防网络抖动重复提交） |
-| `request_fingerprint` | `VARCHAR(64)` | `NULL` | 请求参数与上传摘要 SHA-256 指纹 |
-| `params_summary` | `JSONB` | `NOT NULL DEFAULT '{}'` | 列表页展示的轻量参数摘要 |
-| `request_details` | `JSONB` | `NOT NULL DEFAULT '{}'` | 严格脱敏后的完整入参（零二进制/零长 Base64） |
-| `result_payload` | `JSONB` | `NULL` | 纯结构化推理结果与临时媒体元数据（不含二进制流与过期签名） |
-| `has_ephemeral_media` | `BOOLEAN` | `NOT NULL DEFAULT FALSE` | 是否包含需及时下载的临时图片/音视频产物 |
-| `media_files` | `JSONB` | `NOT NULL DEFAULT '[]'` | 临时产物文件名列表（用于在线检测文件是否仍在当前节点可下载） |
-| `vram_snapshot` | `JSONB` | `NOT NULL DEFAULT '{}'` | 执行前后 GPU 显存与系统内存对比快照 |
-| `error_code` | `VARCHAR(64)` | `NULL` | 失败或取消错误码 |
-| `error_message` | `TEXT` | `NULL` | 错误可读说明 |
-| `error_details` | `JSONB` | `NULL` | 附加诊断上下文 |
-| `created_at` | `TIMESTAMPTZ` | `NOT NULL DEFAULT NOW()`, `INDEX` | 任务创建时间（联合 `(created_at DESC, task_id DESC)` 分页索引） |
-| `started_at` | `TIMESTAMPTZ` | `NULL` | 取得 GPU 开始执行时间 |
-| `cancel_requested_at` | `TIMESTAMPTZ` | `NULL` | 用户点击停止时间 |
-| `finished_at` | `TIMESTAMPTZ` | `NULL` | 任务到达终态时间 |
-| `elapsed_sec` | `NUMERIC(10,2)` | `NULL` | 实际执行耗时（秒） |
-
-### 3.3 `task_timeline_events`（任务执行时间线明细表）
-与主表拆分，保证任务列表万人大表翻页依然毫秒级返回，点开详情才拉取步骤时间线：
-
-| 字段名 | 类型 | 约束 / 索引 | 说明 |
-| :--- | :--- | :--- | :--- |
-| `id` | `BIGSERIAL` | `PRIMARY KEY` | 自增主键 |
-| `task_id` | `VARCHAR(64)` | `NOT NULL REFERENCES inference_tasks(task_id) ON DELETE CASCADE`, `INDEX` | 所属任务 ID |
-| `seq` | `INTEGER` | `NOT NULL` | 任务内单调递增事件序号 |
-| `stage` | `VARCHAR(64)` | `NOT NULL` | 阶段短标题（如 `等待调度`、`采样推理`、`产物落盘`） |
-| `status` | `VARCHAR(16)` | `NOT NULL DEFAULT 'info'` | `info` / `ok` / `warn` / `err` |
-| `message` | `TEXT` | `NOT NULL` | 阶段详情文本 |
-| `elapsed_sec` | `NUMERIC(10,2)` | `NOT NULL DEFAULT 0` | 距任务创建的相对秒数 |
-| `created_at` | `TIMESTAMPTZ` | `NOT NULL DEFAULT NOW()` | 事件发生精确时间 |
+| 痛点现象 | 现有代码真实根因 | 重构根治标准 |
+| :--- | :--- | :--- |
+| **1. 点「重新检查云盘 / 拉取」卡片变形跳动** | ① 触发失败或拉取时往卡片内动态插入 ~50px 高的 `.stage-progress-box` 盒子；<br>② 底部按钮组动态增删第 4 个「清理缓存」按钮触发 `flex-wrap: wrap` 折成两行，把整排网格撑歪；工作台顶栏下方也会突然弹出 `.ws-progress-banner` 把主舞台往下猛顶。 | **严禁动态插拔进度盒/横幅，严禁增删按钮个数**。固定为**定宽三槽位原位胶囊按钮**，所有进度百分比、流光态与状态切换全部在按钮原尺寸内完成，卡片与顶栏几何尺寸 **1 像素不变**。 |
+| **2. 资源拉取中途取消既鸡肋又造出残片** | 磁盘拉取支持中途手动点取消，前端按钮变成 `取消拉取 xx%`，取消后留下半截缓存又冒出额外清理按钮；后端为此多维护一套 `_cancel_events`、`cancel_sync` 与代次校验锁。 | **资源调度层中途禁止手动取消**。一旦点击拉取磁盘、入驻内存或加载显存，按钮原位锁定显示进度直至完成（仅失败后原位允许点击重试），直接砍掉 `/disk/cancel` 前后端整套冗余代码。 |
+| **3. 「次要参数」打开后下半截显示不全** | `.settings-scroll` 使用了 `display: flex; flex-direction: column`（子项默认 `flex-shrink: 1`），而 `<details class="adv-group">` 设置了 `overflow: hidden` 且未禁缩，展开瞬间被 Flex 容器强行压扁并被自身 `overflow: hidden` 裁切吃掉，外层滚动条无法触发。 | 右侧参数滚动区改为**纯块级独立纵向滚动容器（`display: block; overflow-y: auto; overscroll-behavior: contain`）**，手风琴面板严禁设 `overflow: hidden` 裁切高度，底部预留充足内边距，展开多长都能丝滑滚到底。 |
+| **4. 6 个模型主页长短不一、全屏上下乱滑** | 现有代码把 6 个模型拆成了 3 套割裂骨架（生图底部框、翻译双大框、音频流式长网页），输入框允许无限拉高，结果一多就变成普通长网页整屏上下乱滑；窄屏下甚至把参数栏叠到主舞台下方一起滚。 | **全站锁死 `100dvh` 应用级视口（`html/body { overflow: hidden }`，零浏览器外层滚动条）**。6 个模型 **100% 统一为同一套固定三区骨架**（固定顶栏 + 上方自适应画布/内滚结果窗 & 下方固定吸底输入坞 + 右侧独立内滚参数栏）。 |
+| **5. 前后端 6 模型代码各自复制粘贴不统一** | 后端 6 个 `routers/*.py` 重复手写准入检票、幂等校验、双模请求解析与同步/异步分发；前端 `app.js` 与 `specs.js` 把表单、载荷拼装、API 文档表各写一套。 | 后端抽取**唯一推理分发管线 `dispatch_inference`** 收口全部公共逻辑；前端抽取**同源模型元数据契约 + 5 个统一受控原子控件**同时驱动参数栏与 API 文档页。 |
 
 ---
 
-## 4. 前后端分离仓库目录架构
+## 2. 技术选型与反过拟合减法清单
 
-在不改动 [AGENTS.md](../AGENTS.md) 规定的 `app/config.py`、`app/services/*`、`app/workers/*` 路径契约的前提下，将前后端彻底解耦为两个清晰边界：
+### 2.1 成熟开源技术栈选型
+参照 `tiangolo/full-stack-fastapi-template` 与 `create-vue` 官方最佳实践：
+
+- **海外免费 PostgreSQL（已开通就绪）**：Supabase 美东 `us-east-1`（PostgreSQL 17，项目 `srxnedtfjunhgrhqfkke`），通过 IPv4 Supavisor 连接池直通，与 Colab 北美机房延迟仅 5~20ms。
+- **后端数据层**：`SQLAlchemy 2.0 (Mapped 强类型注解)` + `psycopg[binary]>=3.2`（配置 `prepare_threshold=None`、`pool_pre_ping=True` 原生兼容 Supavisor `6543` 事务连接池，完美适配现有 `ThreadPoolExecutor` GPU 工作线程，无跨事件循环死锁） + `Alembic`。
+- **前端工程层**：`Vue 3.5 (<script setup>)` + `TypeScript` + `Vite 6` + `Pinia` + `Vue Router 4`。不捆绑臃肿第三方组件库，100% 原生继承并提纯现有 Google Gemini / Material 3 蓝白灰 CSS 变量体系。
+
+### 2.2 反过拟合减法清单（坚决不做多余设计）
+1. **砍掉磁盘拉取手动取消链路**：移除后端 `POST /api/v1/system/disk/cancel`、`ModelDiskSyncManager.cancel_sync` 与前端取消拉取交互，资源操作统一遵循「触发 → 锁定原位展示进度 → 终态解锁」。
+2. **不做数据库高频心跳轮询线程**：网关仅在进程启动与优雅停机时各写一次 `gateway_nodes` 表；不在后台起定时线程每几秒往海外 PG 刷心跳，节省连接与免费配额。
+3. **不做进度百分比落库**：采样步（`step/total`）、生成 token 数、磁盘拷贝 MB/s 全部走网关内存快照秒回；PostgreSQL 只在「创建 `queued` → 开跑 `running` → 阶段事件追加 → 终态 `succeeded/failed/cancelled`」四个低频节点落库。
+4. **不记资源操作日志、不建多余附件表、严禁二进制媒体入库**：
+   - 磁盘/内存/显存调度动作不写数据库；
+   - 视频、图片、音频严禁进库（表级 `CHECK` 已物理锁死单字段字节上限），仅存结构化元数据；媒体文件仅在产出它的算力会话（`task.node_boot_id == CURRENT_BOOT_ID` 且本地文件存在）内提供在线播放与**及时下载**，未下载随停卡自然释放。
+
+---
+
+## 3. 前端统一视觉与锁屏布局规范（核心 UI 铁律）
+
+### 3.1 全站 `100dvh` 视口锁定骨架（彻底终结全屏上下乱滑）
+
+浏览器根容器严格锁定 `height: 100dvh; overflow: hidden`，任何页面切换都不会引起外层视口跳动：
 
 ```text
-Ai_Studio_Gateway/
-├── app/                          # 纯 Python FastAPI 后端 API 服务（移除原 app/static/ 4200 行耦合前端）
-│   ├── db/                       # [新增] PostgreSQL 数据库层
-│   │   ├── session.py            # SQLAlchemy 2.0 Engine & 连接池（适配 Supabase/Neon Pooler）
-│   │   ├── models.py             # GatewayNode / InferenceTask / TaskTimelineEvent ORM 模型
-│   │   └── repository.py         # 任务与时间线 CRUD、服务端多维过滤与分页查询
-│   ├── core/                     # 四级手动资源管理、模型本地 SSD 缓存与串行队列协调
-│   ├── routers/                  # 标准 /api/v1/* 纯 REST JSON 接口
-│   ├── schemas/                  # Pydantic v2 请求与响应契约
-│   ├── services/                 # 六大模型引擎服务
-│   └── workers/                  # Python 3.12 ASR 守护进程、Comfy 受管节点、FUSE 断点传输器
-├── alembic/                      # [新增] PostgreSQL 数据库版本迁移脚本目录
-├── alembic.ini                   # [新增] Alembic 配置
-├── frontend/                     # [新增] Vue 3 + TypeScript + Vite 独立前端工程
-│   ├── package.json
-│   ├── tsconfig.json
-│   ├── vite.config.ts            # 本地开发 /api 代理与生产构建配置
-│   ├── index.html
-│   └── src/
-│       ├── api/                  # 统一 HTTP 客户端、系统/模型/任务 API 模块与 TS 类型定义
-│       ├── assets/               # 原厂 SVG Logo 与 Gemini / Material 3 蓝白灰全局样式令牌
-│       ├── stores/               # Pinia 状态仓库（authAndEndpoint、systemResources、activeTasks）
-│       ├── router/               # Vue Router（/overview、/workspace/:modelId、/tasks）
-│       ├── components/
-│       │   ├── layout/           # TopBar（后端地址+密钥配置、遥测状态）、SidebarRail（92px 无红点常驻栏）
-│       │   ├── common/           # ResourceControlGroup（已落盘悬浮变红/内存/显存三键）、MarkdownJsonBlock、MediaDropzone（零原生 file input）
-│       │   ├── forms/            # 6 个模型的专属参数表单组件（FLUX 参考图与布局框、H3 首尾帧、Hy 术语表、ASR/Aligner 音频、BS MDXC 参数）
-│       │   ├── results/          # 6 个模型的结果预览组件（含临时媒体在线可下载 vs 会话已释放友好提示）
-│       │   └── tasks/            # TaskDetailModal（4 格摘要、产物预览/过期提示、纵向时间线、防 XSS JSON 代码框）
-│       └── views/
-│           ├── OverviewView.vue  # 总览仪表盘与 6 模型四级调度卡片阵列
-│           ├── WorkspaceView.vue # 模型推理工作台与 API 代码示例双标签视图
-│           └── TasksView.vue     # 支持按模型/状态/模式筛选、标准分页与即时下载提示的全量任务中心
-└── scripts/                      # 本地双端启停脚本（支持后端 + 前端联调）与 Colab 远端部署脚本
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ 固定顶栏 TopBar (height: 56px, flex-shrink: 0, 永不换行)                      │
+│ [Logo AI Studio]                     [算力状态轻胶囊] [后端地址/API Key 胶囊] │
+├────────┬─────────────────────────────────────────────────────────────────────┤
+│        │  视图 A / C：总览页 & 任务中心（内部单一主容器独立平滑滚动）          │
+│ 左侧栏 │ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ │
+│ 92px   │  视图 B：6 模型统一工作台 UnifiedWorkspaceShell (height: 100%)       │
+│ 常驻   │  ┌────────────────────────────────────────────────────────────────┐ │
+│ 无红点 │  │ 工作台固定头栏 (height: 60px, 绝不折行、绝无下方弹出进度横幅)    │ │
+│        │  │ [模型图标+名称+单行简介]   [定宽三槽位资源胶囊] [工作台|API文档] │ │
+│ [总览] │  ├───────────────────────────────────────────┬────────────────────┤ │
+│  ───   │  │ 主舞台 StagePane (flex:1, overflow:hidden) │ 参数栏 SettingsCol │ │
+│ [H3]   │  │ ┌───────────────────────────────────────┐ │ (定宽 340px,       │ │
+│ [FLUX] │  │ │ 1. 结果视窗 ResultViewport             │ │  height: 100%)     │ │
+│ [HyMT] │  │ │ (flex: 1, min-height: 0)              │ │ ┌────────────────┐ │ │
+│ [ASR]  │  │ │ · 图像/视频: object-fit:contain 一屏看全│ │ │ 固定小标题+重置 │ │ │
+│ [Algn] │  │ │ · 文本/字幕/音轨: 框内独立干净滚动      │ │ ├────────────────┤ │ │
+│ [BS]   │  │ │ · 运行中: 画布中央原位展示进度与阶段    │ │ │ 纯块级独立内滚 │ │ │
+│  ───   │  │ ├───────────────────────────────────────┤ │ │ display: block │ │ │
+│ [任务] │  │ │ 2. 固定吸底输入坞 ComposerDock         │ │ │ overflow-y:auto│ │ │
+│        │  │ │ (flex-shrink: 0, 永远钉在底部同一位置)  │ │ │ · 主要参数常驻 │ │ │
+│ [复制] │  │ │ [统一输入区/媒体芯片]   [定宽运行/停止] │ │ │ · 次要参数展开 │ │ │
+│ [Docs] │  │ └───────────────────────────────────────┘ │ │   100%完整可滚 │ │ │
+└────────┴──┴───────────────────────────────────────────┴─┴────────────────────┘
 ```
 
-**灵活双模部署**：
-- **开发与独立部署模式**：`frontend/` 独立运行（`npm run dev` 或部署至 Cloudflare Pages / Vercel 静态托管），顶栏可配置当前 Colab 隧道地址与 `API_KEY`；
-- **单隧道一体访问模式**：执行 `npm run build` 后，若 `frontend/dist` 存在，FastAPI 自动在根路径 `/` 托管编译后的静态包并保持 `Cache-Control: no-cache`，打开 Colab 隧道域名即可直接访问新版 Vue 3 控制台。
+1. **6 个模型工作台 100% 统一布局**：
+   - 不再搞“生图一个样、翻译一个样、音频又一个样”的 3 套分裂页面。
+   - **全部 6 个模型统一采用「上方 `ResultViewport` 结果视窗 ＋ 下方固定吸底 `ComposerDock` 输入坞 ＋ 右侧 `SettingsCol` 独立滚动参数栏」**：
+     - `MiniMax-H3` / `FLUX.3`：底部输入坞放 Prompt 文本框（限高 `max-height: 132px` 内部滚动，禁拖拽撑爆页面）与首尾帧/参考图芯片；上方视窗居中一屏展示生成视频/大图与顶部「及时下载」工具条。
+     - `Hy-MT3`：底部输入坞放源语言/目标语言快捷切换栏 + 待译原文框（单条/批量模式原位切换）；上方视窗专注展示结构化译文、复制与导出，一屏清清楚楚，按钮永远在右下角顺手位置。
+     - `Qwen3-ASR` / `Qwen3-Aligner` / `BS-RoFormer`：底部输入坞放紧凑型拖拽音频选择条（Aligner 附带限高台词输入框）；上方视窗专注展示识别文本、词级时间轴芯片或双轨音频播放器与下载按钮。
+2. **右侧参数栏与「次要参数」100% 完整可见**：
+   - `.settings-scroll` 采用 `display: block; flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px 18px 36px;`；
+   - 次要参数折叠组件 `<ParamAccordion>` 仅在折叠态隐藏内容体，展开态**严禁设置 `overflow: hidden` 或固定 `max-height`**，展开后自然撑开滚动内容高度，并可自动微滚确保新展开项直观露头，彻底杜绝显示不全。
+   - 中小屏幕（`< 1080px`）下，右侧参数栏平滑切换为**右侧滑出抽屉浮层（Slide-over Drawer）**，绝不把参数栏掉到主舞台底下拼成全屏乱滚长页。
+
+### 3.2 定宽三槽位原位资源胶囊（`<ResourceCapsuleGroup />` —— 零变形、禁中途取消）
+
+总览页每张模型卡片（固定统一卡片高度，描述统一 `2` 行截断 `-webkit-line-clamp: 2`）与工作台顶栏完全共用同一个 `<ResourceCapsuleGroup />` 组件：
+
+- **几何铁律**：固定由 **3 个等高定宽胶囊按钮**（`min-width: 88px; height: 30px; flex-wrap: nowrap`）组成，永远单行排列，**绝不插入第 4 个按钮，绝不在外部插入任何进度条 DOM 框**。
+- **原位状态机与进度填充**：
+  1. **槽位 1（本地磁盘 SSD）**：
+     - 未拉取：`拉取磁盘`（上次失败时带浅红描边，悬浮 Tooltip 查看原因，点击直接重新拉取）；
+     - 拉取中：**`disabled` 锁定不可点（禁止中途取消）**，按钮背景使用 CSS 渐变层 `--fill-pct` 随实时进度从左向右原位填充，文字显示等宽数字 `拉取 45%`；
+     - 已完成：绿底显示 `已落盘`；仅当未驻留内存/显存且鼠标悬浮时，按钮原位变红（文字不变或微提示，保留既有绿底悬浮变红删除习惯），点击清理本地 SSD 缓存。
+  2. **槽位 2（系统内存 RAM）**：
+     - 未落盘置灰 `入驻内存` → 已落盘可点 `入驻内存` → 执行中锁定原位流光 `入驻中...`（禁取消）→ 已常驻蓝底 `卸载内存`（悬浮变红）。
+  3. **槽位 3（GPU 显存 VRAM）**：
+     - 未进内存置灰 `加载显存` → 已在内存可点 `加载显存` → 执行中锁定原位流光 `加载中...`（禁取消）→ 已就绪深绿底 `退回内存`（L4 受管显存悬浮展示 CPU/CUDA 字节分布，悬浮变红点击退回内存）。
+- **推理运行/停止按钮同样原位切换**：底部输入坞右下角的主按钮固定最小宽度（`min-width: 124px; height: 38px`），空闲时为蓝色主按钮（如 `生成图像`），提交运行后**在同一个按钮位置**无缝变为红色描边 `停止任务 · 38%`（仅 AI 推理任务保留安全点停止能力），页面零位移。
 
 ---
 
-## 5. 分阶段规划与执行计划
+## 4. 前后端模块大一统架构设计
 
-开发全程在独立特性分支推进，验收通过后再合入主干，保障现有 v5.0 随时可用。
+### 4.1 后端统一架构（收口重复路由与持久化）
 
-### Phase 1-1 海外免费 PostgreSQL 实例开通与 ORM 迁移底座
+```text
+app/
+├── db/
+│   ├── session.py         # SQLAlchemy 2.0 Engine（psycopg v3, prepare_threshold=None, pool_pre_ping=True）
+│   ├── models.py          # GatewayNode / InferenceTask / TaskTimelineEvent（与云端已建 3 张表严格映射）
+│   └── repository.py      # 统一任务落库、时间线追加、多维筛选与标准分页查询（page, page_size, total）
+├── core/
+│   ├── dispatcher.py      # [核心统一模块] 收口 6 模型的准入预检、幂等校验、双模媒体解析、入参脱敏、同步/异步派工与临时文件清理
+│   ├── model_cache.py     # 本地 SSD 清单与只进不退 FUSE 拉取（移除 cancel_sync 冗余取消逻辑）
+│   ├── vram_manager.py    # 四级资源状态机与分级物理探针
+│   └── task_manager.py    # 内存活跃执行句柄（实时进度 + 推理取消钩子） + 调用 db.repository 持久化关键节点
+├── routers/               # 6 个模型路由瘦身为极简声明层（每个文件仅 30~45 行，统一调用 dispatcher.dispatch_inference）
+├── schemas/               # 统一分页响应 PageResponse[T]、统一资源快照与 6 模型 Pydantic Schema
+└── services/ & workers/   # 保持既有 6 大模型底层引擎契约不变
+```
 
-#### No.A-1 开通海外免费 PostgreSQL 并配置双连接串
-- 开通海外北美区（`us-east-1`）免费 PostgreSQL 实例（Supabase 或 Neon），获取连接池地址 `DATABASE_URL`（运行时高并发防断连）与直连地址 `DATABASE_DIRECT_URL`（供 `alembic upgrade head` 执行建表迁移）。
-- 更新 `app/config.py` 与环境变量契约，支持 `DATABASE_URL` 配置；本地单元测试默认支持隔离 Schema 或内存 SQLite 兼容模式以便无网秒跑回归。
+**统一接口契约规范**：
+- `GET /api/v1/tasks`：统一支持 `page`（默认 1）、`page_size`（默认 20，最大 100）、`model`、`status`、`mode`（`sync/async`）、`active`（`true` 时一次返回全部活跃任务供前端 `F5` 恢复），返回 `{ items, total, page, page_size }`，彻底取代原 200 条淘汰旧列表。
+- 任务对象统一附带布尔字段 `media_available`：后端按 `task.node_boot_id == CURRENT_BOOT_ID and all_files_exist_locally` 实时计算；为 `true` 时签发 2 小时有效 HMAC 签名下载链接，为 `false` 时链接置空，前端据此精准渲染播放器或「临时媒体已随算力会话释放」提示。
 
-#### No.A-2 建立 SQLAlchemy 2.0 模型与 Alembic 首版迁移
-- 新建 `app/db/session.py`、`app/db/models.py` 与 `alembic/` 迁移环境，落地上文 `gateway_nodes`、`inference_tasks`、`task_timeline_events` 3 张规范表及复合分页索引。
-- 配置 `pool_pre_ping=True`、`pool_recycle=300` 与 `prepare_threshold=None`，确保云端 Serverless PG 休眠唤醒或 Colab 网络波动时自动透明重连。
+### 4.2 前端 Vue 3 统一模块架构（同源配置驱动，拒绝 6 套重复代码）
+
+```text
+frontend/
+├── index.html
+├── package.json
+├── tsconfig.json
+├── vite.config.ts
+└── src/
+    ├── api/
+    │   ├── client.ts              # 统一 Fetch 封装（自动带 X-API-Key、动态算力 BaseURL、统一解析 GatewayError）
+    │   ├── system.ts              # health / models / disk / ram / vram 接口
+    │   └── tasks.ts               # 统一任务提交（JSON / FormData 自动切换）、分页查询、详情与推理停止
+    ├── specs/
+    │   └── models.ts              # [单一事实来源] 6 模型的元数据、主要/次要参数 Schema、默认值、示例与 API 文档字段表同源定义
+    ├── stores/
+    │   ├── connection.ts          # API Key 与后端地址管理
+    │   ├── resources.ts           # 6 模型磁盘/内存/显存快照与轮询协调
+    │   └── workspace.ts           # 6 模型表单状态、活跃任务恢复与跨模型一键送入（如生图送 H3 首帧、ASR 送翻译/对齐）
+    ├── components/
+    │   ├── layout/
+    │   │   ├── AppShell.vue               # 100dvh 锁屏顶层框架（TopBar + 92px SidebarRail + RouterView）
+    │   │   └── UnifiedWorkspaceShell.vue  # 6 模型共用的固定头栏 + 结果视窗 + 吸底输入坞 + 独立滚动参数栏骨架
+    │   ├── common/
+    │   │   ├── ResourceCapsuleGroup.vue   # 定宽三槽位原位进度胶囊（零变形、禁取消、已落盘悬浮变红删除）
+    │   │   ├── MediaPicker.vue            # 统一无原生框拖拽/本地/URL/Base64 媒体选择器与芯片预览
+    │   │   ├── MarkdownJsonBlock.vue      # 统一防 XSS JSON 语法高亮 + 一键复制代码框
+    │   │   └── ModelApiDocPane.vue        # 基于 specs/models.ts 自动生成 cURL/Python/TS 实时代码与参数文档（6 模型共用 1 个组件）
+    │   ├── controls/                      # 5 个统一受控参数控件
+    │   │   ├── ParamSlider.vue
+    │   │   ├── ParamChips.vue
+    │   │   ├── ParamSwitch.vue
+    │   │   ├── ResolutionRatioPicker.vue  # H3 与 FLUX 共用的清晰度+画幅比例网格选择器
+    │   │   └── ParamAccordion.vue         # 无 overflow 裁切隐患的「次要参数」手风琴容器
+    │   ├── stage/                         # 仅按差异化的输入坞与结果预览轻量定制
+    │   │   ├── VisualStage.vue            # FLUX.3 & MiniMax-H3 共用视觉画布（自适应一屏预览 + 立即下载条）
+    │   │   ├── TranslateStage.vue         # Hy-MT3 译文视窗与语言栏输入坞
+    │   │   ├── AudioStage.vue             # ASR / Aligner / BS-RoFormer 共用音频输入坞与字幕/音轨结果视窗
+    │   │   └── EphemeralMediaNotice.vue   # 统一的「及时下载提醒 / 历史会话临时媒体已释放」状态组件
+    │   └── tasks/
+    │       └── TaskDetailModal.vue        # 统一 4 格指标摘要、在线预览/过期说明、纵向时间线、JSON 代码框弹窗
+    └── views/
+        ├── OverviewView.vue               # 统计仪表盘 + 等高对齐 6 模型卡片网格
+        ├── WorkspaceView.vue              # 动态装配 UnifiedWorkspaceShell（切换 6 模型如丝般顺滑、零跳动）
+        └── TasksView.vue                  # 多条件筛选 + 标准分页的全量 PostgreSQL 任务中心
+```
+
+> **统一化收益对比**：原前端 4235 行面条代码里，6 个模型的 API 文档渲染、参数绑定、上传逻辑、资源按钮与进度条各自散落重复；新架构下 **6 个模型共用 1 个工作台外壳、1 个 API 文档组件、1 套三槽位资源胶囊、5 个参数控件和 3 类结果视窗**，单个组件平均仅 80~180 行，结构高度统一、改一处全站生效。
 
 ---
 
-### Phase 1-2 后端任务全量入库改造与临时媒体生命周期对齐
+## 5. PostgreSQL 云端数据库现状（Phase 1-1 已完成就绪）
 
-#### No.A-3 重构 `TaskManager` 对接 PostgreSQL 持久层
-- 内存仅保留当前正在排队/执行的活跃任务句柄（`cancel_event`、`cancel_hook`、`future`）与实时采样进度；任务创建、状态流转、时间线事件与终态结果统一通过 `app/db/repository.py` 写入 PostgreSQL。
-- 网关启动时自动注册/更新 `gateway_nodes` 当前 `boot_id` 与硬件信息，并将历史遗留于本节点未结束的半途任务收敛为 `failed (gateway_restarted)`；移除旧 `200` 条历史硬淘汰逻辑。
-
-#### No.A-4 非结构化媒体零入库校验与会话有效性标记
-- 在入库序列化层增加强校验断言：剥离一切原始 Base64 媒体载荷，仅写入结构化文本结果与媒体文件元数据（`has_ephemeral_media`、`media_files`）。
-- 查询任务列表与任务详情（`GET /api/v1/tasks`、`GET /api/v1/tasks/{task_id}`）时，后端自动比对 `task.node_boot_id == CURRENT_BOOT_ID` 且本地输出文件真实存在，动态返回 `media_available: true/false` 与新鲜的 2 小时 HMAC 临时下载 URL；同时扩充接口支持按 `model`、`status`、`mode`、分页 `page / page_size`（或游标）及总条数 `total` 查询。
+海外免费数据库已在 Supabase 美东区（`us-east-1`，项目 `srxnedtfjunhgrhqfkke`）实机建好并通过双端口 TLS + SCRAM-SHA-256 读写验收：
+- 已就绪表：`public.gateway_nodes`、`public.inference_tasks`（含物理防大体积 Base64/二进制 `CHECK` 约束与 6 个复合/部分索引）、`public.task_timeline_events`（含级联删除与 `(task_id, seq)` 唯一索引）；
+- 安全策略：全部开启 RLS，封锁公开匿名访问，仅授权最小权限角色 `gateway_app` 通过 IPv4 连接池访问；
+- 本机私有连接配置已备份于 `~/.ai-studio-gateway/database.env`（不入 Git 仓库）。
 
 ---
 
-### Phase 2-1 Vue 3 + TypeScript + Vite 前端工程搭建与公共组件抽离
+## 6. 分阶段实施路线图（确认后按序推进）
 
-#### No.B-1 初始化 `frontend/` 工程与设计系统迁移
-- 初始化 `Vue 3 + TypeScript + Vite + Pinia + Vue Router` 工程，完整迁移 Google Gemini / Material 3 蓝白灰 CSS 变量体系、跨平台字体栈与 5 家原厂 SVG Logo。
-- 严格贯彻前端红线：`92px` 常驻无红点左侧栏、**全站零箭头按钮**、**全站零原生裸露 `<input type="file">`**（封装统一的拖拽/按钮触发媒体选择器 `MediaDropzone.vue`）、所有 JSON 统一走防 XSS 高亮加一键复制的 `MarkdownJsonBlock.vue`。
+### Phase 1-1 海外免费 PostgreSQL 开通与建表验收（✅ 已完成）
+- **No.A-1**：开通美东 `us-east-1` PostgreSQL 17 免费实例，配置 `gateway_app` 最小权限角色与 IPv4 Supavisor 连接池。
+- **No.A-2**：落地 3 张规范表、索引、防二进制入库约束与 RLS 策略，完成公网加密连通性实测。
 
-#### No.B-2 状态管理、多节点连接与资源四级控制组件
-- 实现 Pinia `systemStore` 与 `authStore`：支持同源自动连接或手动指定远端 Colab 隧道 URL + `API Key`（持久化于 `localStorage`）。
-- 封装 `ResourceControlGroup.vue`：100% 保留总览卡片与工作台顶栏一致的四级手动控制体验（包括**已落盘绿底显示、鼠标悬浮变红删除本地缓存**的交互细节，以及 L4 `受管显存（按需迁移）` 字节分布悬浮提示）。
+### Phase 1-2 后端统一分发管线、去取消减负与 PostgreSQL 持久层接入
+- **No.A-3**：新增 `app/db/`（`SQLAlchemy 2.0 + psycopg[binary] + Alembic` 基线对齐），重构 `TaskManager` 将全部 6 模型同步/异步任务与步骤时间线实时落入 PostgreSQL，移除 200 条上限淘汰，扩充 `GET /api/v1/tasks` 标准分页与多维过滤，并附带 `media_available` 会话有效性计算。
+- **No.A-4**：移除 `/api/v1/system/disk/cancel` 与 `cancel_sync` 冗余取消链路；新增 `app/core/dispatcher.py` 统一收口 6 条模型路由的检票、幂等、媒体解析、入参 Base64 清洗与临时文件回收。
 
----
+### Phase 2-1 Vue 3 锁屏底座、定宽原位资源胶囊与统一控件库
+- **No.B-1**：初始化 `frontend/`（Vue 3 + TS + Vite + Pinia + Vue Router），实现 `100dvh` 零外滚 `AppShell.vue`、`UnifiedWorkspaceShell.vue` 与无 Flex 压扁裁切隐患的独立滚动右侧参数栏（包含中小屏抽屉适配）。
+- **No.B-2**：实现定宽三槽位原位进度组件 `ResourceCapsuleGroup.vue`（禁中途取消、零卡片变形、保留绿底「已落盘」悬浮变红清理交互）、5 个统一参数原子控件、`MediaPicker.vue`、`MarkdownJsonBlock.vue` 与同源驱动的 `ModelApiDocPane.vue`。
 
-### Phase 2-2 六模型独立工作台与全量分页任务中心
+### Phase 2-2 六模型统一工作台视图与全量分页任务中心
+- **No.B-3**：基于 `specs/models.ts` 单一配置源装配 `OverviewView.vue`（等高稳态卡片网格）与 6 模型 `WorkspaceView.vue`（视觉/翻译/音频三类舞台视图 + 固定吸底输入坞 + 运行/停止同尺寸原位按钮 + 临时媒体及时下载提示）。
+- **No.B-4**：实现 `TasksView.vue`（连接 PostgreSQL 全量历史，支持按模型/状态/模式筛选与标准分页）及 `TaskDetailModal.vue`（在线媒体预览播放 vs 历史已释放会话友好说明）。
 
-#### No.B-3 拆分实现 6 个模型的专属表单与结果预览组件
-- 将原 4200 行 JS 中揉在一起的表单与渲染器拆分为 6 组清爽独立的 Vue 组件（`MiniMaxH3`、`Flux3Klein`、`HyMT3`、`Qwen3ASR`、`Qwen3Aligner`、`BSRoFormer`），保留跨页面流转能力（如生图一键送入 H3 首帧、ASR 识别文本一键送入翻译或对齐）与 `F5` 刷新活动任务进度及停止按钮自动恢复。
-- 对生成图片、视频、分离音轨的结果区增加醒目的**「及时下载（临时文件随算力实例关闭释放）」**提示按钮。
-
-#### No.B-4 全量分页任务队列页面与高质感详情弹窗
-- 重构 `TasksView.vue`：支持按**模型、状态、同步/异步模式**组合筛选，提供标准分页器与总任务数统计，展示全部历史记录。
-- 重构 `TaskDetailModal.vue`：保持点击遮罩/`Esc` 关闭、切换归零滚动条、运行中 2s 自动刷新；内嵌 4 格摘要、纵向步骤时间线与 JSON 代码框；当 `media_available=true` 时直接渲染 `<video controls>` / `<audio controls>` / 高清图预览与下载按钮，当 `media_available=false`（历史已关机实例任务）时优雅展示元数据摘要与「临时媒体未保留」状态说明。
-
----
-
-### Phase 3-1 联调构建、脚本适配与自动化验收
-
-#### No.C-1 本地与 Colab 部署脚本适配
-- 更新 `requirements.txt`、`scripts/setup_colab.sh`、`scripts/colab_runtime.py` 与 `scripts/local_gateway.{ps1,sh}`：支持传入 `DATABASE_URL` 启动前自动执行 `alembic upgrade head` 幂等迁移，并支持构建与挂载 `frontend/dist` 生产包。
-- 彻底清理旧 `app/static/` 耦合遗留代码，更新 `README.md` 与 `AGENTS.md` 文档说明。
-
-#### No.C-2 端到端全链路验收测试
-- **数据库验收**：连接真实海外免费 PostgreSQL，验证 6 模型同步/异步任务写入、时间线关联、重启网关后历史任务 100% 保留、数据库内零二进制/零长 Base64 污染。
-- **前端界面验收**：使用内置浏览器工具逐页验证总览四级按钮（「已落盘」悬浮变红清理等）、6 模型表单提交与取消、任务中心筛选翻页、详情弹窗在线媒体播放与历史过期媒体友好提示。
+### Phase 3-1 双端构建集成、脚本更新与浏览器全屏实测验收
+- **No.C-1**：更新 `.gitignore`（保护 `.env*`）、`requirements.txt`、本地与 Colab 启动脚本，移除旧 `app/static/` 耦合目录，支持 FastAPI 自动托管 `frontend/dist` 生产构建包。
+- **No.C-2**：连接美东 PostgreSQL 数据库与本地浏览器工具逐页实测验收：**核验点击磁盘/内存/显存任意状态切换卡片 0 像素变形、展开全部 6 模型「次要参数」100% 完整滚到底、6 模型主页面 0 外层乱滚、全量任务入库且 0 二进制污染**，全部通过后统一合并推送。
