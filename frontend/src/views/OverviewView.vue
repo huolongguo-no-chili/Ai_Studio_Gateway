@@ -359,7 +359,7 @@ function residencyBadge(id: ModelId): { label: string; cls: string } {
 /* 严格固定几何模型卡片：等高、禁止内部变形 */
 .models-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(348px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(348px, 100%), 1fr));
   gap: 14px;
 }
 
@@ -462,6 +462,8 @@ function residencyBadge(id: ModelId): { label: string; cls: string } {
 }
 
 .card-controls {
+  overflow-x: auto;
+  scrollbar-width: none;
   height: 30px;
   flex-shrink: 0;
 }

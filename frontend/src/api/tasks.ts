@@ -28,6 +28,10 @@ export async function fetchTasksPage(query: TasksQuery = {}): Promise<TasksPageR
   }
 }
 
+export function fetchTaskByKey(key: string): Promise<TaskRecord | null> {
+  return apiRequest('/api/v1/tasks/by-key', { headers: { 'Idempotency-Key': key } })
+}
+
 export function fetchTaskDetail(taskId: string, signal?: AbortSignal): Promise<TaskRecord> {
   return apiRequest<TaskRecord>(`/api/v1/tasks/${encodeURIComponent(taskId)}`, { signal })
 }

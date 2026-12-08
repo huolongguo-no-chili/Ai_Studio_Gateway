@@ -3,6 +3,7 @@ import { reactive, ref } from 'vue'
 import {
   cancelInferenceTask,
   fetchTaskDetail,
+  fetchTaskByKey,
   fetchTasksPage,
   submitModelInference,
 } from '@/api/tasks'
@@ -37,6 +38,22 @@ function createInitialMedia(): Record<ModelId, WorkspaceMediaBag> {
   return out
 }
 
+interface PendingRun {
+  controller: AbortController
+  key: string
+  task: TaskRecord | null
+  stopRequested: boolean
+  cancelling?: Promise<void>
+}
+
+function isActive(task: TaskRecord): boolean {
+  return task.status === 'queued' || task.status === 'running'
+}
+
+function storageKey(modelId: ModelId): string {
+  return 'workspace-task:' + useConnectionStore().currentOrigin() + ':' + modelId
+}
+
 export const useWorkspaceStore = defineStore('workspace', () => {
   const forms = reactive<Record<ModelId, Record<string, unknown>>>(createInitialForms())
   const media = reactive<Record<ModelId, WorkspaceMediaBag>>(createInitialMedia())
@@ -58,10 +75,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   })
   const detailTaskId = ref<string | null>(null)
   const watchers = new Map<string, number>()
-  const inflightRuns = new Map<
-    ModelId,
-    { controller: AbortController; idemKey: string; userStopped: boolean }
-  >()
+  const inflightRuns = new Map<ModelId, PendingRun>()
 
   function resetForm(modelId: ModelId): void {
     Object.assign(forms[modelId], { ...MODEL_SPECS[modelId].defaults })
@@ -95,10 +109,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   function watchTaskUntilSettled(taskId: string, modelId: ModelId): void {
     if (watchers.has(taskId)) return
+    let fetching = false
     const timer = window.setInterval(async () => {
+      if (fetching) return
+      fetching = true
       try {
         const detail = await fetchTaskDetail(taskId)
-        if (currentTasks[modelId]?.task_id === taskId || !currentTasks[modelId]) {
+        if (currentTasks[modelId]?.task_id === taskId) {
           currentTasks[modelId] = detail
         }
         if (detail.status === 'succeeded' || detail.status === 'failed' || detail.status === 'cancelled') {
@@ -113,6 +130,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
       } catch {
         // 网络瞬断时保持轮询
+      } finally {
+        fetching = false
       }
     }, 1800)
     watchers.set(taskId, timer)
@@ -121,18 +140,22 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   async function recoverActiveTasks(): Promise<void> {
     try {
       const activePage = await fetchTasksPage({ active: true })
-      for (const task of activePage.tasks) {
-        const mid = task.model
-        if (MODEL_ORDER.includes(mid)) {
-          currentTasks[mid] = task
-          watchTaskUntilSettled(task.task_id, mid)
-        }
-      }
+      await Promise.all(MODEL_ORDER.map(async (mid) => {
+        const storage = storageKey(mid)
+        const key = sessionStorage.getItem(storage)
+        if (!key) return
+        const id = sessionStorage.getItem(storage + ':id')
+        const task = activePage.tasks.find((t) => t.model === mid && t.task_id === id) ?? await fetchTaskByKey(key)
+        if (!task || inflightRuns.has(mid) || sessionStorage.getItem(storageKey(mid)) !== key) return
+        sessionStorage.setItem(storage + ':id', task.task_id)
+        currentTasks[mid] = task
+        if (isActive(task)) watchTaskUntilSettled(task.task_id, mid)
+      }))
       // 对尚无活跃任务的模型，拉取最新一条历史任务方便舞台回看
       const recentPage = await fetchTasksPage({ page: 1, page_size: 18 })
       for (const task of recentPage.tasks) {
         const mid = task.model
-        if (MODEL_ORDER.includes(mid) && !currentTasks[mid]) {
+        if (MODEL_ORDER.includes(mid) && !isActive(task) && !inflightRuns.has(mid) && !currentTasks[mid]) {
           currentTasks[mid] = task
         }
       }
@@ -180,44 +203,41 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
 
     const idemKey = `ui_${modelId}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
-    const controller = new AbortController()
-    const runCtx = { controller, idemKey, userStopped: false }
-    inflightRuns.set(modelId, runCtx)
+    const run: PendingRun = { controller: new AbortController(), key: idemKey, task: null, stopRequested: false }
+    inflightRuns.set(modelId, run)
+    sessionStorage.setItem(storageKey(modelId), idemKey)
+    sessionStorage.removeItem(storageKey(modelId) + ':id')
     submitting[modelId] = true
+    currentTasks[modelId] = null
 
-    // 同步模式下，请求阻塞期间自动后台捕获后端已入库的活跃 task_id，确保实时进度展示与点「停止任务」100% 生效
-    let syncAttachTimer: number | null = null
-    if (!built.isAsync) {
-      syncAttachTimer = window.setTimeout(async () => {
-        if (!submitting[modelId] || runCtx.userStopped) return
-        try {
-          const active = await fetchTasksPage({ model: modelId, active: true })
-          const hit = active.tasks[0]
-          if (hit && submitting[modelId]) {
-            currentTasks[modelId] = hit
-            watchTaskUntilSettled(hit.task_id, modelId)
-          }
-        } catch {
-          // 忽略探测瞬断
+    let timer: number | undefined
+    async function attach(): Promise<void> {
+      if (inflightRuns.get(modelId) !== run) return
+      try {
+        const task = await fetchTaskByKey(run.key)
+        if (inflightRuns.get(modelId) !== run) return
+        if (task) {
+          await attachSubmittedTask(modelId, task, run)
+          return
         }
-      }, 150)
+      } catch {
+        // 尚未入库或连接暂时中断时继续等待本次提交。
+      }
+      if (inflightRuns.get(modelId) === run) timer = window.setTimeout(attach, 1000)
     }
+    if (!built.isAsync) timer = window.setTimeout(attach, 150)
 
     try {
       const resp = await submitModelInference(spec.endpoint, built.payload, built.formData, {
-        signal: controller.signal,
+        signal: run.controller.signal,
         idempotencyKey: idemKey,
       })
       if (resp && typeof resp === 'object' && 'task_id' in resp && 'status' in resp) {
-        const task = resp as TaskRecord
-        currentTasks[modelId] = task
-        if (task.status === 'queued' || task.status === 'running') {
-          watchTaskUntilSettled(task.task_id, modelId)
-        }
+        await attachSubmittedTask(modelId, resp as TaskRecord, run)
       } else {
-        const latest = await fetchTasksPage({ model: modelId, page: 1, page_size: 1 })
-        if (latest.tasks.length > 0) {
-          currentTasks[modelId] = latest.tasks[0]
+        const saved = await fetchTaskByKey(run.key)
+        if (saved) {
+          await attachSubmittedTask(modelId, saved, run)
         } else {
           const wrappedResult =
             typeof resp === 'string' ? { text: resp } : (resp as Record<string, unknown>)
@@ -241,56 +261,55 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         conn.notify(`${spec.shortName} 同步推理已完成`, 'ok')
       }
     } catch (err) {
-      if (runCtx.userStopped || (err instanceof DOMException && err.name === 'AbortError')) {
+      if (run.controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
         return
       }
       conn.notify(err instanceof Error ? err.message : '提交推理请求失败', 'err')
     } finally {
-      if (syncAttachTimer !== null) window.clearTimeout(syncAttachTimer)
-      if (inflightRuns.get(modelId) === runCtx) {
+      window.clearTimeout(timer)
+      if (inflightRuns.get(modelId) === run) {
         inflightRuns.delete(modelId)
       }
       submitting[modelId] = false
     }
   }
 
-  async function stopActiveTask(modelId: ModelId): Promise<void> {
+  async function attachSubmittedTask(modelId: ModelId, task: TaskRecord, run: PendingRun): Promise<void> {
+    if (inflightRuns.get(modelId) !== run || run.controller.signal.aborted) return
+    run.task = task
+    sessionStorage.setItem(storageKey(modelId) + ':id', task.task_id)
+    currentTasks[modelId] = task
+    if (!isActive(task)) return
+    watchTaskUntilSettled(task.task_id, modelId)
+    if (run.stopRequested) await cancelOwnedTask(modelId, task, run)
+  }
+
+  async function cancelOwnedTask(modelId: ModelId, task: TaskRecord, run?: PendingRun): Promise<void> {
+    if (run?.cancelling) return run.cancelling
     const conn = useConnectionStore()
-    const inflight = inflightRuns.get(modelId)
-    let targetTask = currentTasks[modelId]
+    const pending = cancelInferenceTask(task.task_id).then((updated) => {
+      if (currentTasks[modelId]?.task_id === task.task_id) currentTasks[modelId] = updated
+      run?.controller.abort()
+      conn.notify('已发送任务停止信号', 'warn')
+    }).catch((err) => {
+      if (run) run.stopRequested = false
+      conn.notify(err instanceof Error ? err.message : '停止任务失败', 'err')
+    })
+    if (run) run.cancelling = pending
+    await pending
+    if (run) run.cancelling = undefined
+  }
 
-    // 若为同步阻塞请求且尚未附着到活跃 task_id，先向后端查询当前模型的活跃任务 ID
-    if ((!targetTask || (targetTask.status !== 'queued' && targetTask.status !== 'running')) && inflight) {
-      try {
-        const active = await fetchTasksPage({ model: modelId, active: true })
-        if (active.tasks.length > 0) {
-          targetTask = active.tasks[0]
-          currentTasks[modelId] = targetTask
-        }
-      } catch {
-        // 忽略查询异常继续尝试中止
-      }
-    }
-
-    if (inflight) {
-      inflight.userStopped = true
-      inflight.controller.abort()
-    }
-
-    if (!targetTask || (targetTask.status !== 'queued' && targetTask.status !== 'running')) {
-      if (inflight) {
-        conn.notify('已中止同步推理请求', 'warn')
-      }
+  async function stopActiveTask(modelId: ModelId): Promise<void> {
+    const run = inflightRuns.get(modelId)
+    if (run) {
+      run.stopRequested = true
+      // 入队前点击停止时保留提交连接，直到得到本次请求自己的任务号。
+      if (run.task && isActive(run.task)) await cancelOwnedTask(modelId, run.task, run)
       return
     }
-
-    try {
-      const updated = await cancelInferenceTask(targetTask.task_id)
-      currentTasks[modelId] = updated
-      conn.notify('已发送任务停止信号', 'warn')
-    } catch (err) {
-      conn.notify(err instanceof Error ? err.message : '停止任务失败', 'err')
-    }
+    const task = currentTasks[modelId]
+    if (task && isActive(task)) await cancelOwnedTask(modelId, task)
   }
 
   function pipeImageToMiniMaxFirstFrame(imageUrl: string, filename: string): void {

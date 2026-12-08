@@ -46,13 +46,14 @@ logger = logging.getLogger("gateway.main")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    from app.core.model_cache import disk_sync_manager
+    from app.core.model_cache import disk_sync_manager, get_cache_root
+    from app.workers.disk_transfer import atomic_json, read_json
 
     settings.ensure_runtime_dirs()
     with disk_sync_manager.exclusive_runtime():
         disk_sync_manager.recover()
         ledger_target = settings.database_url or (settings.tmp_dir / "tasks.sqlite3")
-        task_manager.open_ledger(ledger_target, boot_id=system.BOOT_ID)
+        node_info = {"gpu_name": "CPU", "vram_total_gb": 0.0, "ram_total_gb": 0.0}
         try:
             gpu = vram_manager.get_gpu_stats(force=True)
             ram = vram_manager.get_ram_stats(force=True)
@@ -69,8 +70,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                             public_origin = None
                     else:
                         public_origin = raw_origin or None
-            task_manager.register_current_node(
-                boot_id=system.BOOT_ID,
+            node_info = dict(
                 gpu_name=str(gpu.get("gpu_name") or "CPU"),
                 vram_total_gb=float(gpu.get("vram_total_gb") or 0.0),
                 ram_total_gb=float(ram.get("ram_total_gb") or 0.0),
@@ -80,7 +80,14 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             )
         except Exception:
             logger.warning("启动登记算力节点信息失败", exc_info=True)
+        # 在独占同一 SSD 后，才可判定这个运行目录的上一任进程已退出。
+        boot_file = get_cache_root() / ".gateway-boot.json"
+        previous_boot = read_json(boot_file).get("boot_id")
+        task_manager.open_ledger(
+            ledger_target, boot_id=system.BOOT_ID, previous_boot_id=previous_boot, node_info=node_info,
+        )
         try:
+            atomic_json(boot_file, {"boot_id": system.BOOT_ID})
             yield
         finally:
             task_manager.shutdown()

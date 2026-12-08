@@ -23,6 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from app.config import settings
 from app.db.repository import (
     TaskRepository,
+    output_filenames,
     _strip_expired_media_urls,
     sanitize_structured_payload,
     serialize_task_row,
@@ -133,8 +134,6 @@ class TaskManager:
         self._repo: Optional[TaskRepository] = None
         self._is_postgres: bool = False
         self._active: Dict[str, ActiveTaskRuntime] = {}
-        self._hb_stop = threading.Event()
-        self._hb_thread: Optional[threading.Thread] = None
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="gpu-worker")
 
     @property
@@ -155,36 +154,11 @@ class TaskManager:
                 self._repo.ensure_node_exists(self._boot_id)
             return self._repo
 
-    def _stop_heartbeat_thread(self) -> None:
-        self._hb_stop.set()
-        t = self._hb_thread
-        self._hb_thread = None
-        if t is not None and t.is_alive() and t is not threading.current_thread():
-            t.join(timeout=1.5)
-
-    def _start_heartbeat_thread(self) -> None:
-        self._stop_heartbeat_thread()
-        self._hb_stop = threading.Event()
-        stop_ev = self._hb_stop
-
-        def _loop() -> None:
-            while not stop_ev.wait(25.0):
-                with self._lock:
-                    repo = self._repo
-                    bid = self._boot_id
-                if repo is None or stop_ev.is_set():
-                    break
-                try:
-                    repo.touch_node_heartbeat(bid)
-                except Exception:
-                    pass
-
-        self._hb_thread = threading.Thread(target=_loop, name="gateway-node-hb", daemon=True)
-        self._hb_thread.start()
-
-    def open_ledger(self, target: Union[str, Path], boot_id: Optional[str] = None) -> None:
-        """打开数据库账本（传入 PostgreSQL URL 或本地 SQLite 文件路径），恢复中断任务并清理本地孤儿暂存。"""
-        self._stop_heartbeat_thread()
+    def open_ledger(
+        self, target: Union[str, Path], boot_id: Optional[str] = None, *,
+        previous_boot_id: Optional[str] = None, node_info: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """打开账本并恢复有明确归属的中断任务。"""
         with self._lock:
             if self._closed:
                 self._executor = ThreadPoolExecutor(
@@ -204,7 +178,10 @@ class TaskManager:
             self._repo = TaskRepository(factory)
             self._is_postgres = is_pg
 
-        self._repo.ensure_node_exists(self._boot_id)
+        if node_info is None:
+            self._repo.ensure_node_exists(self._boot_id)
+        else:
+            self.register_current_node(boot_id=self._boot_id, **node_info)
         # 自动检测并幂等迁入旧版 SQLite 单表 JSON 历史记录（支持原地文件升级或切换至 PostgreSQL）
         legacy_candidates: List[Path] = []
         if isinstance(target, Path) or (isinstance(target, str) and "://" not in str(target)):
@@ -213,12 +190,9 @@ class TaskManager:
         if default_legacy not in legacy_candidates:
             legacy_candidates.append(default_legacy)
         for cand in legacy_candidates:
-            try:
-                self._repo.migrate_legacy_sqlite(cand)
-            except Exception:
-                logger.warning("尝试迁移旧 SQLite 账本失败 %s", cand, exc_info=True)
+            self._repo.migrate_legacy_sqlite(cand)
 
-        self._repo.recover_interrupted_tasks(self._boot_id)
+        self._repo.recover_interrupted_tasks(self._boot_id, previous_boot_id=previous_boot_id)
         self._sweep_local_staging()
 
     def register_current_node(
@@ -245,7 +219,6 @@ class TaskManager:
             app_version=app_version,
             git_commit=git_commit,
         )
-        self._start_heartbeat_thread()
 
     def _sweep_local_staging(self) -> None:
         """网关启动时清理上一次进程遗留的本地临时暂存目录与未完成发布的 .part 文件。"""
@@ -410,6 +383,8 @@ class TaskManager:
             row = repo.get_task(task_id, include_events=True)
             if row is None:
                 raise GatewayError("task_not_found", "任务不存在", status_code=404)
+            if row.status in ("queued", "running") and row.node_boot_id != self._boot_id:
+                raise GatewayError("task_on_other_node", "任务在另一个网关运行，请从原网关发送停止请求", status_code=409)
             return self._serialize(row, include_timeline=True, base_url=base_url)
 
         repo.mark_cancel_requested(
@@ -502,28 +477,21 @@ class TaskManager:
                     digest.update(hashlib.file_digest(stream, "sha256").digest())
             fingerprint = digest.hexdigest()
 
-        def check_existing():
-            if not key:
-                return None
-            existing = repo.find_by_idempotency_key(key)
-            if existing is not None:
-                if existing.request_fingerprint != fingerprint:
-                    raise GatewayError("idempotency_conflict", "相同幂等键的输入不同", status_code=409)
-                return existing
-            return None
-
-        existing_row = check_existing()
-        if existing_row is not None:
+        def reuse(existing):
+            if existing.request_fingerprint != fingerprint:
+                raise GatewayError("idempotency_conflict", "相同幂等键的输入不同", status_code=409)
             with self._lock:
-                return self._active.get(existing_row.task_id), existing_row
+                active = self._active.get(existing.task_id)
+                if active is not None and mode == "sync":
+                    active.sync_waiters += 1
+                return active, existing
+
+        existing = repo.find_by_idempotency_key(key) if key else None
+        if existing is not None:
+            return reuse(existing)
 
         mids = vram_manager.require_ready(model, raw_details)
-
         with self._lock:
-            existing_row = check_existing()
-            if existing_row is not None:
-                return self._active.get(existing_row.task_id), existing_row
-
             tid = uuid.uuid4().hex
             now = time.time()
             rt = ActiveTaskRuntime(
@@ -541,7 +509,7 @@ class TaskManager:
                 sync_waiters=1 if mode == "sync" else 0,
             )
             try:
-                repo.create_task(
+                existing = repo.create_task(
                     task_id=tid,
                     node_boot_id=self._boot_id,
                     model_id=model,
@@ -554,10 +522,11 @@ class TaskManager:
                     request_fingerprint=fingerprint,
                 )
             except IntegrityError:
-                existing_row = check_existing()
-                if existing_row is not None:
-                    return self._active.get(existing_row.task_id), existing_row
-                raise
+                existing = repo.find_by_idempotency_key(key) if key else None
+                if existing is None:
+                    raise
+            if existing is not None:
+                return reuse(existing)
             self._active[tid] = rt
             rt.future = self._executor.submit(self._run, rt, fn, mids)
             if "uploads" in bag:
@@ -607,6 +576,13 @@ class TaskManager:
             explicit_uploads=explicit_uploads,
         )
         if rt is None and existing_row is not None:
+            # 另一网关已接单，保持同步接口的等待语义，只读该条任务直到终态。
+            repo = self._ensure_repo()
+            while existing_row.status in ("queued", "running"):
+                time.sleep(1)
+                existing_row = repo.get_task(existing_row.task_id, include_events=False)
+                if existing_row is None:
+                    raise GatewayError("task_not_found", "该任务已被删除", status_code=404)
             # 幂等键命中已结束的历史任务：若属于旧会话临时媒体，严禁重新签发失效下载链接
             if existing_row.status == "succeeded":
                 has_media = bool(existing_row.has_ephemeral_media or existing_row.media_files)
@@ -681,7 +657,7 @@ class TaskManager:
                     )
                 result = fn(rt.task_id)
                 check()
-                files = self._extract_output_files(result)
+                files = output_filenames(result)
                 if files:
                     if any(Path(name).name != name or rt.task_id not in name for name in files):
                         raise ValueError("产物缺少任务归属")
@@ -810,21 +786,9 @@ class TaskManager:
             if rt is not None and rt.status == "running":
                 rt.seq += 1
 
-    @staticmethod
-    def _extract_output_files(result: Optional[Dict[str, Any]]) -> List[str]:
-        """收集任务生成的临时媒体输出文件名（用于归属校验与会话内即时下载检测）。"""
-        if not isinstance(result, dict):
-            return []
-        files: List[str] = []
-        if isinstance(result.get("filename"), str):
-            files.append(result["filename"])
-        for key in ("images", "stems"):
-            items = result.get(key)
-            if isinstance(items, list):
-                for item in items:
-                    if isinstance(item, dict) and isinstance(item.get("filename"), str):
-                        files.append(item["filename"])
-        return files
+    def get_by_key(self, key: str, base_url: str) -> Optional[Dict[str, Any]]:
+        row = self._ensure_repo().find_by_idempotency_key(key)
+        return self._serialize(row, include_timeline=True, base_url=base_url) if row is not None else None
 
     def known_key(self, key: Optional[str]) -> bool:
         if not key:
@@ -971,7 +935,6 @@ class TaskManager:
         return repo.queue_metrics()
 
     def shutdown(self) -> None:
-        self._stop_heartbeat_thread()
         with self._lock:
             active_ids = [
                 tid for tid, rt in self._active.items() if rt.status in ("queued", "running")

@@ -298,7 +298,7 @@ function onVramClick(): void {
 /* 几何铁律：3 个等高定宽胶囊单行排列，永不换行、永不插第 4 个按钮，0px 变形 */
 .capsule-group {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(88px, 1fr));
   gap: 6px;
   width: 100%;
   height: 30px;

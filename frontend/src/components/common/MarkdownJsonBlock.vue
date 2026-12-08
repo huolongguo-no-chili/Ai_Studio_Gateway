@@ -29,9 +29,9 @@ const rawText = computed(() => {
     return props.value
   }
   try {
-    return JSON.stringify(props.value ?? {}, null, 2)
+    return JSON.stringify(props.value, null, 2) ?? ''
   } catch {
-    return String(props.value ?? '')
+    return String(props.value)
   }
 })
 

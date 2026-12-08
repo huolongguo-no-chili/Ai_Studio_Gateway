@@ -22,10 +22,14 @@ const total = ref(0)
 const tasks = ref<TaskRecord[]>([])
 const loading = ref(false)
 let timer: number | null = null
+let requestVersion = 0
+let fetching = false
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 
 async function loadPage(silent = false): Promise<void> {
+  const version = ++requestVersion
+  fetching = true
   if (!silent) loading.value = true
   try {
     const resp = await fetchTasksPage({
@@ -35,14 +39,18 @@ async function loadPage(silent = false): Promise<void> {
       page: page.value,
       page_size: pageSize.value,
     })
+    if (version !== requestVersion) return
     tasks.value = resp.tasks
     total.value = resp.total
   } catch (err) {
-    if (!silent) {
+    if (!silent && version === requestVersion) {
       conn.notify(err instanceof Error ? err.message : '读取任务列表失败', 'err')
     }
   } finally {
-    loading.value = false
+    if (version === requestVersion) {
+      fetching = false
+      loading.value = false
+    }
   }
 }
 
@@ -108,7 +116,7 @@ const statusLabels: Record<string, string> = {
 onMounted(() => {
   void loadPage(false)
   timer = window.setInterval(() => {
-    if (tasks.value.some((t) => t.status === 'queued' || t.status === 'running')) {
+    if (!fetching && tasks.value.some((t) => t.status === 'queued' || t.status === 'running')) {
       void loadPage(true)
     }
   }, 2000)

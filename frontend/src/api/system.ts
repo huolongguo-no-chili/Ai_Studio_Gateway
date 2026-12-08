@@ -1,4 +1,5 @@
 import type {
+  DiskSyncStatus,
   ModelId,
   ModelsListResponse,
   SystemHealthResponse,
@@ -13,7 +14,7 @@ export function fetchModelsList(refresh = false): Promise<ModelsListResponse> {
   return apiRequest<ModelsListResponse>(`/api/v1/system/models${refresh ? '?refresh=true' : ''}`)
 }
 
-export function startDiskSync(model: ModelId): Promise<{ accepted: boolean; model: ModelId }> {
+export function startDiskSync(model: ModelId): Promise<{ accepted: boolean; model: ModelId; sync: DiskSyncStatus }> {
   return apiRequest('/api/v1/system/disk/sync', {
     method: 'POST',
     json: { model },
