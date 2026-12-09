@@ -58,7 +58,7 @@ function openSwaggerDocs(): void {
           </svg>
         </span>
         <span class="brand-title">AI Studio</span>
-        <span class="brand-ver">v{{ health?.version || '5.0' }}</span>
+        <span class="brand-ver">v{{ (health?.version || '5.0').split('.').slice(0, 2).join('.') }}</span>
       </div>
 
       <div class="topbar-pills">

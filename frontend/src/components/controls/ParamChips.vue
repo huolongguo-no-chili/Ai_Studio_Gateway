@@ -27,7 +27,7 @@ const emit = defineEmits<{
         {{ opt.label }}
       </option>
     </select>
-    <div v-else class="chips-grid">
+    <div v-else class="chips-grid" :class="{ 'is-grid': options.length > 4 }">
       <button
         v-for="opt in options"
         :key="opt.value"
@@ -59,6 +59,19 @@ const emit = defineEmits<{
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+/* 5 个及以上选项改用 3 列等宽网格，避免末行孤零一个胶囊 */
+.chips-grid.is-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.chips-grid.is-grid .chip-opt {
+  padding: 0 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .chip-opt {

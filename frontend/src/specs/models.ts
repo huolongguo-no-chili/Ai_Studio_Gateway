@@ -503,7 +503,7 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
     contentTypeHint: 'JSON / Multipart',
     respModeHint: '200 同步 / 202 异步',
     summary: '16 步蒸馏高清文生图与多图融合编辑，支持 1K/2K/4K 与最多 10 张参考图。',
-    emptyHint: '输入画面描述或编辑指令，支持附加最多 10 张参考图（<ref_image_0>..<ref_image_9>）。',
+    emptyHint: '输入画面描述或编辑指令，可附加最多 10 张参考图。',
     starters: [
       {
         title: '雨夜电影人像',
@@ -708,27 +708,12 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
     },
     primaryControls: [
       {
-        key: 'source_lang',
-        label: '源语言',
-        kind: 'select',
-        options: [
-          { value: '', label: '自动检测 (Auto Detect)' },
-          ...HY_MT3_LANGS.map(([v, l]) => ({ value: v, label: l })),
-        ],
-      },
-      {
-        key: 'target_lang',
-        label: '目标语言',
-        kind: 'select',
-        options: HY_MT3_LANGS.map(([v, l]) => ({ value: v, label: l })),
-      },
-      {
         key: 'format_type',
         label: '结构锁定模式',
         kind: 'chips',
         options: [
           { value: 'plain', label: '纯文本' },
-          { value: 'srt', label: 'SRT 字幕' },
+          { value: 'srt', label: 'SRT' },
           { value: 'json', label: 'JSON' },
           { value: 'html', label: 'HTML' },
           { value: 'markdown', label: 'Markdown' },
@@ -810,7 +795,8 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
       },
     ],
     stageParams: [
-
+      ['source_lang', '主要', 'enum', 'null', '源语言（留空自动检测），在底部输入栏选择'],
+      ['target_lang', '主要', 'enum', 'Chinese', '目标语言（102 语种），在底部输入栏选择'],
     ],
     respParams: [
       ['translated_text', 'string?', '单条模式完整译文（持久保存于 PostgreSQL）'],
@@ -883,10 +869,10 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
         label: '输出结构格式',
         kind: 'chips',
         options: [
-          { value: 'json', label: 'JSON 结构' },
+          { value: 'json', label: 'JSON' },
           { value: 'text', label: '纯文本' },
-          { value: 'srt', label: 'SRT 字幕' },
-          { value: 'vtt', label: 'VTT 字幕' },
+          { value: 'srt', label: 'SRT' },
+          { value: 'vtt', label: 'VTT' },
         ],
       },
       {
@@ -973,7 +959,7 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
     contentTypeHint: 'JSON / Multipart',
     respModeHint: 'json | srt | vtt',
     summary: '已知台词或歌词的毫秒级音文强制对齐，严守原词，支持官方 11 种语言。',
-    emptyHint: '选择音视频并粘贴对应台词或歌词原文，输出词/字级时间轴与 SRT/VTT 字幕。',
+    emptyHint: '选择音视频并粘贴对应台词或歌词，输出词级时间轴与字幕。',
     starters: [
       {
         title: '示例台词文本',

@@ -383,8 +383,9 @@ watch(
   .ws-top-capsules {
     gap: 8px;
     overflow-x: auto;
-    scrollbar-width: thin;
+    scrollbar-width: none;
   }
+  .ws-top-capsules::-webkit-scrollbar { display: none; }
   .ws-top-capsules :deep(.capsule-group.compact) { width: 276px; }
   .view-seg .seg-btn.active { display: none; }
 }

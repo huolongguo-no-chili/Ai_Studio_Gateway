@@ -368,11 +368,16 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 2px;
   padding: 3px;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
   border-radius: var(--radius-pill);
   background: var(--bg-panel);
 }
 
 .seg-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
   height: 28px;
   padding: 0 12px;
   border-radius: var(--radius-pill);
@@ -406,7 +411,7 @@ onBeforeUnmount(() => {
 }
 
 .table-viewport {
-  flex: 1;
+  flex: 0 1 auto;
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
@@ -582,8 +587,9 @@ onBeforeUnmount(() => {
 }
 
 .empty-cell {
-  padding: 52px 20px !important;
+  padding: 64px 20px !important;
   text-align: center;
+  font-size: 14px;
   color: var(--text-muted);
 }
 
