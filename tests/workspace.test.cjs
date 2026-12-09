@@ -375,7 +375,7 @@ test("Global 56px TopBar, 92px Rail, 0px card shift, failed outline, hover-red d
   assert.deepEqual(await measureCards(), baselineBoxes);
 });
 
-test("All 6 workspaces follow legacy per-kind layouts (visual bottom composer, translate split panes, audio top input card), in-place Stop · 38%, URL popover 0px shift, and unclipped secondary params", async (t) => {
+test("All 6 workspaces follow legacy layouts (translate split panes, visual and audio top input card), in-place Stop · 38%, URL popover 0px shift, and unclipped secondary params", async (t) => {
   const state = buildDefaultState();
   for (const id of MODEL_IDS) {
     state.models[id].local_disk_ready = true;
@@ -412,8 +412,8 @@ test("All 6 workspaces follow legacy per-kind layouts (visual bottom composer, t
     await page.goto(`http://gateway.test/models/${id}`);
     await page.locator('[data-testid="workspace-topbar"]').waitFor();
 
-    // 1. 核验三类工作台按老版布局排布且外层 0 溢出：
-    //    视觉创作 = 上结果 + 下悬浮创作坞；翻译 = 左原文 / 右译文双栏；音视频 = 上输入卡 + 下结果
+    // 1. 核验工作台按老版布局排布且外层 0 溢出：
+    //    翻译 = 左原文 / 右译文双栏；视觉创作与音视频 = 上输入卡 + 下结果
     const layoutGeometry = await page.evaluate(() => {
       const vp = document.querySelector('[data-testid="result-viewport"]').getBoundingClientRect();
       const dock = document.querySelector('[data-testid="composer-dock"]').getBoundingClientRect();
@@ -434,10 +434,8 @@ test("All 6 workspaces follow legacy per-kind layouts (visual bottom composer, t
     });
     assert.equal(layoutGeometry.scrollHeight, layoutGeometry.innerHeight, `${id} 外层视口存在乱滚溢出`);
     assert.equal(layoutGeometry.fileInputs, 0, `${id} 存在原生 file input`);
-    const stageKind = id === "hy_mt3" ? "translate" : (id === "minimax_h3" || id === "flux3_klein") ? "visual" : "audio";
-    if (stageKind === "visual") {
-      assert.ok(layoutGeometry.vpBottom <= layoutGeometry.dockTop + 1, `${id} 必须为上结果 + 下创作坞`);
-    } else if (stageKind === "translate") {
+    const stageKind = id === "hy_mt3" ? "translate" : "flow";
+    if (stageKind === "translate") {
       assert.ok(
         layoutGeometry.dockRight <= layoutGeometry.vpLeft + 1 || layoutGeometry.dockBottom <= layoutGeometry.vpTop + 1,
         `${id} 必须为左原文 / 右译文双栏（窄屏上下堆叠）`,
