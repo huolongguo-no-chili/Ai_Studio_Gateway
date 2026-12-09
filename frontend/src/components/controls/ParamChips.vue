@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import M3Select from '@/components/common/M3Select.vue'
 import type { SelectOption } from '@/specs/models'
 
 defineProps<{
@@ -17,16 +18,14 @@ const emit = defineEmits<{
 <template>
   <div class="param-field">
     <div class="field-label">{{ label }}</div>
-    <select
+    <M3Select
       v-if="asSelect"
-      class="m3-select"
-      :value="String(modelValue ?? '')"
-      @change="emit('update:modelValue', ($event.target as HTMLSelectElement).value)"
-    >
-      <option v-for="opt in options" :key="opt.value" :value="opt.value">
-        {{ opt.label }}
-      </option>
-    </select>
+      block
+      :model-value="String(modelValue ?? '')"
+      :options="options.map((o) => ({ value: o.value, label: o.label }))"
+      :aria-label="label"
+      @update:model-value="emit('update:modelValue', $event)"
+    />
     <div v-else class="chips-grid" :class="{ 'is-grid': options.length > 4 }">
       <button
         v-for="opt in options"
