@@ -720,14 +720,6 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
         ],
       },
       {
-        key: 'batch_mode',
-        requestField: 'text / texts',
-        requestType: 'string | string[]',
-        restDefault: '必填',
-        label: '按行批量翻译',
-        kind: 'switch',
-      },
-      {
         key: 'glossary_raw',
         requestField: 'glossary',
         requestType: 'object?',
@@ -795,8 +787,9 @@ export const MODEL_SPECS: Record<ModelId, ModelSpecConfig> = {
       },
     ],
     stageParams: [
-      ['source_lang', '主要', 'enum', 'null', '源语言（留空自动检测），在底部输入栏选择'],
-      ['target_lang', '主要', 'enum', 'Chinese', '目标语言（102 语种），在底部输入栏选择'],
+      ['text / texts', '主要', 'string | string[]', '必填', '单条全文或按行批量数组（≤200 行），在原文区切换'],
+      ['source_lang', '主要', 'enum', 'null', '源语言（留空自动检测），在语种栏选择'],
+      ['target_lang', '主要', 'enum', 'Chinese', '目标语言（102 语种），在语种栏选择'],
     ],
     respParams: [
       ['translated_text', 'string?', '单条模式完整译文（持久保存于 PostgreSQL）'],

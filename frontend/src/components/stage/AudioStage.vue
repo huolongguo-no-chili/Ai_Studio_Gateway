@@ -118,10 +118,80 @@ function handleAction(): void {
 </script>
 
 <template>
+  <!-- 老版音视频流式布局：上方输入卡（文件 / 台词 / 运行）+ 下方紧接结果 -->
   <div class="stage-shell">
-    <!-- 1. 上方结果视窗 ResultViewport（与视觉/翻译完全统一的纯白居中画布） -->
-    <div class="result-viewport" data-testid="result-viewport">
-      <div class="viewport-inner">
+    <div class="flow-shell">
+      <section class="audio-input-card" data-testid="composer-dock">
+        <MediaPicker
+          variant="card"
+          placement="down"
+          :accept-mime="{
+            'audio/*': ['.wav', '.mp3', '.flac', '.m4a', '.ogg'],
+            'video/*': ['.mp4', '.mov', '.mkv', '.webm'],
+          }"
+          :label="mBag.audioEntry ? mBag.audioEntry.name : '点击选择音频 / 视频，或直接拖拽到此处'"
+          :sub="mBag.audioEntry ? '已就绪，可重新选择替换' : 'WAV · MP3 · FLAC · M4A · MP4 · MOV'"
+          url-placeholder="粘贴音频/视频 https:// 直链或 data:audio/...;base64,..."
+          @picked="onPickedAudio"
+        />
+
+        <div v-if="mBag.audioEntry" class="selected-row">
+          <audio
+            v-if="mBag.audioEntry.previewUrl"
+            class="preview-audio"
+            :src="mBag.audioEntry.previewUrl"
+            controls
+          ></audio>
+          <button type="button" class="ghost-btn danger" @click="clearAudio">移除</button>
+        </div>
+
+        <!-- Qwen3-Aligner 专属：已知台词输入框 -->
+        <div v-if="modelId === 'qwen3_aligner'" class="aligner-box">
+          <div class="script-head">
+            <span>台词 / 歌词原文</span>
+            <button
+              v-if="spec.starters.length && !form.text"
+              type="button"
+              class="mini-link"
+              @click="form.text = spec.starters[0].text"
+            >
+              填入示例
+            </button>
+          </div>
+          <textarea
+            v-model="form.text as string"
+            class="aligner-textarea"
+            rows="3"
+            placeholder="粘贴与上方音视频对应的已知文本，模型将严格保持原词（Ctrl + Enter 开始对齐）"
+            @keydown.ctrl.enter.prevent="handleAction"
+          ></textarea>
+        </div>
+
+        <div class="card-bar">
+          <span
+            v-if="modelId === 'qwen3_asr' && (form.with_timestamps || form.response_format === 'srt' || form.response_format === 'vtt')"
+            class="dep-tip"
+          >
+            需同时加载 Aligner 显存
+          </span>
+          <span v-else></span>
+          <button
+            type="button"
+            class="primary-exec-btn"
+            :class="{
+              'is-stop': isRunning,
+              'is-unready': !isRunning && !modelStatus?.in_vram,
+            }"
+            data-testid="primary-run-btn"
+            @click="handleAction"
+          >
+            {{ ws.getRunButtonLabel(modelId, Boolean(modelStatus?.in_vram)) }}
+          </button>
+        </div>
+      </section>
+
+      <!-- 下方结果区 -->
+      <section class="result-viewport" data-testid="result-viewport">
         <div v-if="task?.status === 'succeeded'" class="result-head">
           <div v-if="modelId !== 'bs_roformer'" class="tab-group">
             <button
@@ -165,9 +235,7 @@ function handleAction(): void {
               JSON
             </button>
           </div>
-          <div v-else class="stem-head-title">
-            <span class="status-badge succeeded">已完成 · {{ task.elapsed_sec ?? 0 }}s</span>
-          </div>
+          <span v-else class="status-badge succeeded">已完成 · {{ task.elapsed_sec ?? 0 }}s</span>
 
           <div class="result-actions">
             <template v-if="modelId !== 'bs_roformer'">
@@ -207,202 +275,232 @@ function handleAction(): void {
           </div>
         </div>
 
-        <div class="result-scroll">
-          <div v-if="isRunning" class="center-state">
-            <div class="empty-logo-ring">
-              <img :src="spec.logo" :alt="spec.shortName" class="empty-icon" />
-            </div>
-            <div class="gemini-loader-bar"></div>
-            <div class="state-title">{{ task?.progress?.stage || '正在处理音频...' }}</div>
-          </div>
+        <div v-if="isRunning" class="flow-hint-card">
+          <div class="gemini-loader-bar"></div>
+          <div class="state-title">{{ task?.progress?.stage || '正在处理音频...' }}</div>
+        </div>
 
-          <!-- BS-RoFormer 双轨音轨结果 -->
-          <template v-else-if="task?.status === 'succeeded' && modelId === 'bs_roformer'">
-            <EphemeralMediaNotice
-              v-if="task.media_available === false"
-              :media-files="task.media_files"
-            />
-            <div v-else class="stems-grid">
-              <div v-for="stem in stemsList" :key="stem.filename" class="stem-item">
-                <div class="stem-top">
-                  <div class="stem-meta">
-                    <span class="stem-badge">{{ stem.stem }}</span>
-                    <code class="stem-file">{{ stem.filename }}</code>
-                  </div>
-                  <a
-                    v-if="stem.url"
-                    class="btn-pill primary"
-                    :href="stem.url"
-                    :download="stem.filename"
-                    target="_blank"
-                    rel="noopener"
-                  >
-                    下载音轨
-                  </a>
+        <!-- BS-RoFormer 双轨音轨结果 -->
+        <template v-else-if="task?.status === 'succeeded' && modelId === 'bs_roformer'">
+          <EphemeralMediaNotice
+            v-if="task.media_available === false"
+            :media-files="task.media_files"
+          />
+          <div v-else class="stems-grid">
+            <div v-for="stem in stemsList" :key="stem.filename" class="stem-item">
+              <div class="stem-top">
+                <div class="stem-meta">
+                  <span class="stem-badge">{{ stem.stem }}</span>
+                  <code class="stem-file">{{ stem.filename }}</code>
                 </div>
-                <audio v-if="stem.url" class="stem-player" :src="stem.url" controls></audio>
+                <a
+                  v-if="stem.url"
+                  class="btn-pill primary"
+                  :href="stem.url"
+                  :download="stem.filename"
+                  target="_blank"
+                  rel="noopener"
+                >
+                  下载音轨
+                </a>
               </div>
+              <audio v-if="stem.url" class="stem-player" :src="stem.url" controls></audio>
             </div>
-          </template>
+          </div>
+        </template>
 
-          <!-- ASR / Aligner 结构化结果 -->
-          <template v-else-if="task?.status === 'succeeded' && task.result">
-            <pre v-if="resultTab === 'text'" class="text-out">{{ asrText || '（无正文输出）' }}</pre>
-            <div v-else-if="resultTab === 'tokens'" class="tokens-cloud">
-              <div v-if="!tokenChips.length" class="muted-empty">
-                本次未启用时间戳，可在右侧开启后重新识别。
-              </div>
-              <div v-for="(tok, idx) in tokenChips" :key="idx" class="token-chip">
-                <span class="tok-word">{{ tok.text }}</span>
-                <span class="tok-time">{{ Number(tok.start_time).toFixed(2) }}s-{{ Number(tok.end_time).toFixed(2) }}s</span>
-              </div>
+        <!-- ASR / Aligner 结构化结果 -->
+        <template v-else-if="task?.status === 'succeeded' && task.result">
+          <pre v-if="resultTab === 'text'" class="text-out">{{ asrText || '（无正文输出）' }}</pre>
+          <div v-else-if="resultTab === 'tokens'" class="tokens-cloud">
+            <div v-if="!tokenChips.length" class="muted-empty">
+              本次未启用时间戳，可在右侧开启后重新识别。
             </div>
-            <pre v-else-if="resultTab === 'srt'" class="text-out mono">{{ srtText || '（未生成 SRT 字幕）' }}</pre>
-            <pre v-else-if="resultTab === 'vtt'" class="text-out mono">{{ vttText || '（未生成 VTT 字幕）' }}</pre>
-            <MarkdownJsonBlock v-else :value="task.result" lang="json" />
-          </template>
-
-          <!-- 失败态 -->
-          <div v-else-if="task && (task.status === 'failed' || task.status === 'cancelled')" class="center-state">
-            <span class="status-badge" :class="task.status">
-              {{ task.status === 'cancelled' ? '任务已手动停止' : '执行失败' }}
-            </span>
-            <p class="err-text">{{ task.error?.message }}</p>
-          </div>
-
-          <!-- 空态：Gemini 渐变欢迎 -->
-          <div v-else class="center-state">
-            <div class="empty-logo-ring">
-              <img :src="spec.logo" :alt="spec.shortName" class="empty-icon" />
+            <div v-for="(tok, idx) in tokenChips" :key="idx" class="token-chip">
+              <span class="tok-word">{{ tok.text }}</span>
+              <span class="tok-time">{{ Number(tok.start_time).toFixed(2) }}s-{{ Number(tok.end_time).toFixed(2) }}s</span>
             </div>
-            <h3 class="empty-title">{{ spec.shortName }}</h3>
-            <p class="empty-hint">{{ spec.emptyHint }}</p>
           </div>
-        </div>
-      </div>
-    </div>
+          <pre v-else-if="resultTab === 'srt'" class="text-out mono">{{ srtText || '（未生成 SRT 字幕）' }}</pre>
+          <pre v-else-if="resultTab === 'vtt'" class="text-out mono">{{ vttText || '（未生成 VTT 字幕）' }}</pre>
+          <MarkdownJsonBlock v-else :value="task.result" lang="json" />
+        </template>
 
-    <!-- 2. 下方 Gemini 悬浮大圆角输入坞 ComposerDock -->
-    <div class="composer-dock" data-testid="composer-dock">
-      <div class="composer-card">
-        <div class="audio-source-bar">
-          <div class="source-left">
-            <MediaPicker
-              :accept-mime="{
-                'audio/*': ['.wav', '.mp3', '.flac', '.m4a', '.ogg'],
-                'video/*': ['.mp4', '.mov', '.mkv', '.webm'],
-              }"
-              :label="mBag.audioEntry ? `已选: ${mBag.audioEntry.name}` : '拖入或选择本地音视频'"
-              url-placeholder="粘贴音频/视频 https:// 直链或 data:audio/...;base64,..."
-              @picked="onPickedAudio"
-            />
-
-            <button
-              v-if="mBag.audioEntry"
-              type="button"
-              class="clear-btn"
-              @click="clearAudio"
-            >
-              移除音频
-            </button>
-
-            <audio
-              v-if="mBag.audioEntry?.previewUrl"
-              class="mini-audio"
-              :src="mBag.audioEntry.previewUrl"
-              controls
-            ></audio>
-
-            <span
-              v-if="modelId === 'qwen3_asr' && (form.with_timestamps || form.response_format === 'srt' || form.response_format === 'vtt')"
-              class="dep-tip"
-            >
-              需同时加载 Aligner 显存
-            </span>
-          </div>
-
-          <!-- ASR / RoFormer 单行坞直接放置右下角主执行按钮 -->
+        <!-- 失败态 -->
+        <div v-else-if="task && (task.status === 'failed' || task.status === 'cancelled')" class="flow-hint-card">
+          <span class="status-badge" :class="task.status">
+            {{ task.status === 'cancelled' ? '任务已手动停止' : '执行失败' }}
+          </span>
+          <p v-if="task.error?.message" class="err-text">{{ task.error?.message }}</p>
           <button
-            v-if="modelId !== 'qwen3_aligner'"
+            v-if="task.task_id !== 'sync_local'"
             type="button"
-            class="primary-exec-btn"
-            :class="{
-              'is-stop': isRunning,
-              'is-unready': !isRunning && !modelStatus?.in_vram,
-            }"
-            data-testid="primary-run-btn"
-            @click="handleAction"
+            class="btn-pill"
+            @click="ws.openTaskDetail(task.task_id)"
           >
-            {{ ws.getRunButtonLabel(modelId, Boolean(modelStatus?.in_vram)) }}
+            查看详情
           </button>
         </div>
 
-        <!-- Qwen3-Aligner 专属：吸底限高台词输入框 + 右下角主执行按钮 -->
-        <div v-if="modelId === 'qwen3_aligner'" class="aligner-exec-row">
-          <div class="aligner-input-wrap">
-            <div class="script-head">
-              <span>对应台词 / 歌词原文</span>
-              <button
-                v-if="spec.starters.length"
-                type="button"
-                class="mini-link"
-                @click="form.text = spec.starters[0].text"
-              >
-                填入示例
-              </button>
-            </div>
-            <textarea
-              v-model="form.text as string"
-              class="aligner-textarea"
-              rows="2"
-              placeholder="粘贴与音轨对应的完整台词或歌词原文（Ctrl + Enter 开始对齐）..."
-              @keydown.ctrl.enter.prevent="handleAction"
-            ></textarea>
-          </div>
-
-          <button
-            type="button"
-            class="primary-exec-btn"
-            :class="{
-              'is-stop': isRunning,
-              'is-unready': !isRunning && !modelStatus?.in_vram,
-            }"
-            data-testid="primary-run-btn"
-            @click="handleAction"
-          >
-            {{ ws.getRunButtonLabel(modelId, Boolean(modelStatus?.in_vram)) }}
-          </button>
+        <!-- 空态：准备就绪提示卡 -->
+        <div v-else class="flow-hint-card">
+          <img :src="spec.logo" :alt="spec.shortName" class="hint-logo" />
+          <div class="hint-title">准备就绪</div>
+          <p class="empty-hint">{{ spec.emptyHint }}</p>
         </div>
-      </div>
+      </section>
     </div>
   </div>
 </template>
 
 <style scoped>
 .stage-shell {
-  display: flex;
-  flex-direction: column;
   height: 100%;
   min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--bg-page);
+  padding: 24px 28px 28px;
 }
 
-.result-viewport {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  background: var(--bg-page);
-  overflow: hidden;
-}
-
-.viewport-inner {
-  max-width: 880px;
-  width: 100%;
-  height: 100%;
-  min-height: 0;
+.flow-shell {
+  max-width: 860px;
   margin: 0 auto;
-  padding: 18px 28px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+/* 上方输入卡：#f0f4f9 大圆角，聚焦变白 + 柔和蓝晕 */
+.audio-input-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 20px 16px;
+  border-radius: var(--radius-xl);
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-float);
+  transition: background-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.audio-input-card:focus-within {
+  background: var(--bg-page);
+  box-shadow: var(--shadow-focus);
+}
+
+.selected-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.preview-audio {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+}
+
+.ghost-btn {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-page);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.ghost-btn.danger:hover {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.aligner-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-page);
+  border: 1px solid var(--border-soft);
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.aligner-box:focus-within {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-soft-bg);
+}
+
+.script-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-main);
+}
+
+.script-head > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mini-link {
+  flex-shrink: 0;
+  white-space: nowrap;
+  color: var(--primary);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.mini-link:hover {
+  text-decoration: underline;
+}
+
+.aligner-textarea {
+  width: 100%;
+  min-height: 84px;
+  max-height: 220px;
+  overflow-y: auto;
+  resize: vertical;
+  border: none;
+  outline: none;
+  padding: 0;
+  font-size: 14.5px;
+  line-height: 1.65;
+  color: var(--text-main);
+  background: transparent;
+}
+
+.aligner-textarea::placeholder {
+  color: #80868b;
+}
+
+.card-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.dep-tip {
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+/* 下方结果区 */
+.result-viewport {
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -414,13 +512,6 @@ function handleAction(): void {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  flex-shrink: 0;
-}
-
-.stem-head-title {
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--text-secondary);
 }
 
 .tab-group {
@@ -447,6 +538,7 @@ function handleAction(): void {
   font-size: 12.5px;
   font-weight: 500;
   color: var(--text-secondary);
+  white-space: nowrap;
   transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
 }
 
@@ -460,11 +552,54 @@ function handleAction(): void {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
 }
 
-.result-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
+.flow-hint-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 200px;
+  padding: 28px 24px;
+  border-radius: var(--radius-lg);
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-subtle);
+  text-align: center;
+}
+
+.hint-logo {
+  width: 36px;
+  height: 36px;
+  object-fit: contain;
+}
+
+.hint-title {
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--text-main);
+}
+
+.empty-hint {
+  margin: 0;
+  max-width: 480px;
+  font-size: 13.5px;
+  color: var(--text-muted);
+}
+
+.state-title {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-main);
+}
+
+.err-text {
+  margin: 0;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: var(--danger-bg);
+  font-size: 13.5px;
+  color: var(--danger);
+  max-width: 100%;
+  word-break: break-word;
 }
 
 .text-out {
@@ -491,6 +626,8 @@ function handleAction(): void {
   display: flex;
   flex-wrap: wrap;
   gap: 7px;
+  max-height: 360px;
+  overflow-y: auto;
   padding: 14px;
   border-radius: var(--radius-lg);
   background: var(--bg-subtle);
@@ -530,15 +667,6 @@ function handleAction(): void {
   gap: 14px;
 }
 
-.ephemeral-banner {
-  padding: 10px 14px;
-  border-radius: var(--radius-md);
-  background: var(--warn-bg);
-  color: var(--warn);
-  font-size: 12.5px;
-  font-weight: 500;
-}
-
 .stem-item {
   padding: 16px 18px;
   border-radius: var(--radius-lg);
@@ -562,6 +690,7 @@ function handleAction(): void {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .stem-badge {
@@ -578,6 +707,7 @@ function handleAction(): void {
   font-family: var(--font-mono);
   font-size: 12.5px;
   color: var(--text-secondary);
+  word-break: break-all;
 }
 
 .stem-player {
@@ -585,227 +715,13 @@ function handleAction(): void {
   height: 40px;
 }
 
-.center-state {
-  height: 100%;
-  max-width: 600px;
-  margin: 0 auto;
-  padding: 20px 16px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 14px;
-  text-align: center;
-  color: var(--text-muted);
-}
-
-.empty-logo-ring {
-  width: 66px;
-  height: 66px;
-  border-radius: 20px;
-  background: var(--bg-panel);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.empty-icon {
-  width: 36px;
-  height: 36px;
-  object-fit: contain;
-}
-
-.empty-title {
-  margin: 0;
-  font-size: 26px;
-  font-weight: 500;
-  letter-spacing: -0.02em;
-  background: var(--gemini-grad);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-}
-
-.empty-hint {
-  margin: 0;
-  max-width: 480px;
-  font-size: 14px;
-}
-
-.state-title {
-  font-size: 15px;
-  font-weight: 500;
-  color: var(--text-main);
-}
-
-.err-text {
-  margin: 0;
-  padding: 12px 16px;
-  border-radius: var(--radius-md);
-  background: var(--danger-bg);
-  font-size: 13.5px;
-  color: var(--danger);
-}
-
-/* Gemini 底部悬浮大圆角创作坞 */
-.composer-dock {
-  flex-shrink: 0;
-  padding: 10px 28px 20px;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0) 0%, #ffffff 28%);
-}
-
-.composer-card {
-  max-width: 880px;
-  width: 100%;
-  margin: 0 auto;
-  background: var(--bg-panel);
-  border-radius: var(--radius-xl);
-  padding: 14px 18px 13px;
-  box-shadow: var(--shadow-float);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  transition: background-color 0.16s ease, box-shadow 0.16s ease;
-}
-
-.composer-card:focus-within {
-  background: var(--bg-page);
-  box-shadow: var(--shadow-focus);
-}
-
-.audio-source-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.source-left {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.clear-btn {
-  height: 28px;
-  padding: 0 11px;
-  border-radius: var(--radius-pill);
-  background: var(--bg-page);
-  color: var(--text-muted);
-  font-size: 12px;
-  font-weight: 500;
-  transition: background-color 0.14s ease, color 0.14s ease;
-}
-
-.clear-btn:hover {
-  background: var(--danger-bg);
-  color: var(--danger);
-}
-
-.mini-audio {
-  height: 32px;
-  max-width: 240px;
-}
-
-.dep-tip {
-  padding: 3px 10px;
-  border-radius: var(--radius-pill);
-  background: var(--warn-bg);
-  color: var(--warn);
-  font-size: 11.5px;
-  font-weight: 500;
-}
-
-.aligner-exec-row {
-  display: flex;
-  align-items: flex-end;
-  gap: 12px;
-}
-
-.aligner-input-wrap {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 10px 14px;
-  border-radius: var(--radius-md);
-  background: var(--bg-page);
-  border: 1px solid var(--border-soft);
-}
-
-.script-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text-muted);
-}
-
-.script-head > span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.mini-link {
-  flex-shrink: 0;
-  white-space: nowrap;
-  color: var(--primary);
-  font-size: 12px;
-  font-weight: 500;
-}
-
-.mini-link:hover {
-  text-decoration: underline;
-}
-
-.aligner-textarea {
-  width: 100%;
-  min-height: 48px;
-  max-height: 92px;
-  overflow-y: auto;
-  resize: none;
-  border: none;
-  outline: none;
-  padding: 0;
-  font-size: 14px;
-  line-height: 1.6;
-  color: var(--text-main);
-  background: transparent;
-}
-
-.aligner-textarea::placeholder {
-  color: #80868b;
-}
-
 @media (max-width: 760px) {
-  .viewport-inner {
-    padding: 14px 16px 8px;
+  .stage-shell {
+    padding: 14px 12px 18px;
   }
 
-  .composer-dock {
-    padding: 8px 14px 14px;
-  }
-}
-
-@media (max-width: 560px) {
-  .aligner-exec-row {
-    flex-wrap: wrap;
-  }
-
-  .aligner-input-wrap {
-    flex-basis: 100%;
-  }
-
-  .aligner-exec-row .primary-exec-btn {
-    margin-left: auto;
+  .audio-input-card {
+    padding: 14px 14px 12px;
   }
 }
 </style>

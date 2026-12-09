@@ -10,12 +10,18 @@ const props = withDefaults(
     allowUrl?: boolean
     label?: string
     urlPlaceholder?: string
+    variant?: 'pill' | 'card'
+    sub?: string
+    placement?: 'up' | 'down'
   }>(),
   {
     multiple: false,
     allowUrl: true,
     label: '选择或拖入文件',
     urlPlaceholder: '粘贴 https:// 直链或 data:...;base64,...',
+    variant: 'pill',
+    sub: '',
+    placement: 'up',
   },
 )
 
@@ -143,7 +149,7 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocClick))
 </script>
 
 <template>
-  <div ref="wrapEl" class="media-picker-group">
+  <div ref="wrapEl" class="media-picker-group" :class="`variant-${variant}`">
     <div
       class="picker-drop-pill"
       :class="{ dragging }"
@@ -157,7 +163,21 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocClick))
       @drop.prevent="onDrop"
       @paste="onPaste"
     >
-      <span class="picker-title">{{ label }}</span>
+      <template v-if="variant === 'card'">
+        <span class="upload-icon-circle" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+            <polyline points="14 2 14 8 20 8" />
+            <line x1="12" y1="18" x2="12" y2="12" />
+            <line x1="9" y1="15" x2="15" y2="15" />
+          </svg>
+        </span>
+        <span class="upload-copy">
+          <span class="upload-title">{{ label }}</span>
+          <span v-if="sub" class="upload-sub">{{ sub }}</span>
+        </span>
+      </template>
+      <span v-else class="picker-title">{{ label }}</span>
     </div>
 
     <button
@@ -175,8 +195,8 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocClick))
       </svg>
     </button>
 
-    <!-- 向上浮出的绝对定位浮层：脱离文档流，绝不撑动底部输入坞 1 像素 -->
-    <div v-if="showUrlPopover" class="url-popover" @click.stop>
+    <!-- 绝对定位浮层：脱离文档流，绝不撑动输入区 1 像素（底部创作坞向上弹、顶部输入卡向下弹） -->
+    <div v-if="showUrlPopover" class="url-popover" :class="`place-${placement}`" @click.stop>
       <input
         v-model="urlDraft"
         type="text"
@@ -286,5 +306,80 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocClick))
 .popover-ok {
   height: 34px;
   padding: 0 14px;
+}
+
+.url-popover.place-down {
+  top: calc(100% + 10px);
+  bottom: auto;
+  left: auto;
+  right: 0;
+}
+
+/* 大卡片变体：老版音视频置顶拖拽上传卡 */
+.media-picker-group.variant-card {
+  display: flex;
+  width: 100%;
+  gap: 10px;
+}
+
+.variant-card .picker-drop-pill {
+  flex: 1;
+  min-width: 0;
+  height: auto;
+  justify-content: flex-start;
+  gap: 14px;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1.5px dashed #c4d0e0;
+  background: var(--bg-page);
+}
+
+.variant-card .picker-drop-pill:hover,
+.variant-card .picker-drop-pill.dragging {
+  border-color: var(--primary);
+  background: var(--primary-soft-bg);
+}
+
+.upload-icon-circle {
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  background: var(--primary-soft-bg);
+  color: var(--primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.upload-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  text-align: left;
+}
+
+.upload-title {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-main);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.upload-sub {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.variant-card .url-trigger-pill {
+  width: 40px;
+  height: 40px;
+  align-self: center;
 }
 </style>
