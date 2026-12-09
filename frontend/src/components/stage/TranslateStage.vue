@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { translationJsonText } from './translation'
 import MarkdownJsonBlock from '@/components/common/MarkdownJsonBlock.vue'
+import M3Select from '@/components/common/M3Select.vue'
 import { HY_MT3_LANGS, MODEL_SPECS } from '@/specs/models'
 import { useConnectionStore } from '@/stores/connection'
 import { useResourcesStore } from '@/stores/resources'
@@ -17,6 +18,9 @@ const form = computed(() => ws.forms.hy_mt3)
 const task = computed(() => ws.currentTasks.hy_mt3)
 const modelStatus = computed(() => resStore.getModelStatus('hy_mt3'))
 const isRunning = computed(() => ws.isModelTaskActive('hy_mt3'))
+
+const targetLangOptions = HY_MT3_LANGS.map(([value, label]) => ({ value, label }))
+const sourceLangOptions = [{ value: '', label: '自动检测源语言' }, ...targetLangOptions]
 
 const formatLabel = computed(() => {
   const ctrl = spec.primaryControls.find((c) => c.key === 'format_type')
@@ -109,12 +113,13 @@ function handleAction(): void {
     <div class="translate-shell">
       <div class="translate-bar">
         <div class="lang-pair">
-          <select v-model="form.source_lang" class="m3-select lang-sel" aria-label="源语言">
-            <option value="">自动检测源语言</option>
-            <option v-for="[val, label] in HY_MT3_LANGS" :key="val" :value="val">
-              {{ label }}
-            </option>
-          </select>
+          <M3Select
+            v-model="form.source_lang as string"
+            :options="sourceLangOptions"
+            size="sm"
+            aria-label="源语言"
+            class="lang-sel"
+          />
 
           <button
             type="button"
@@ -125,11 +130,13 @@ function handleAction(): void {
             互换
           </button>
 
-          <select v-model="form.target_lang" class="m3-select lang-sel" aria-label="目标语言">
-            <option v-for="[val, label] in HY_MT3_LANGS" :key="val" :value="val">
-              {{ label }}
-            </option>
-          </select>
+          <M3Select
+            v-model="form.target_lang as string"
+            :options="targetLangOptions"
+            size="sm"
+            aria-label="目标语言"
+            class="lang-sel"
+          />
         </div>
 
         <div class="mode-seg">
@@ -323,15 +330,9 @@ function handleAction(): void {
 }
 
 .lang-sel {
-  width: auto;
   flex: 1 1 160px;
   min-width: 0;
   max-width: 240px;
-  height: 36px;
-  padding: 0 32px 0 14px;
-  border-radius: var(--radius-pill);
-  font-size: 13px;
-  font-weight: 500;
 }
 
 .swap-btn {

@@ -5,6 +5,7 @@ import {
   deleteInferenceTask,
   fetchTasksPage,
 } from '@/api/tasks'
+import M3Select from '@/components/common/M3Select.vue'
 import { MODEL_ORDER, MODEL_SPECS } from '@/specs/models'
 import { useConnectionStore } from '@/stores/connection'
 import { useWorkspaceStore } from '@/stores/workspace'
@@ -26,6 +27,21 @@ let requestVersion = 0
 let fetching = false
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
+
+const modelFilterOptions: Array<{ value: ModelId | ''; label: string }> = [
+  { value: '', label: '全部模型' },
+  ...MODEL_ORDER.map((id) => ({ value: id, label: MODEL_SPECS[id].shortName })),
+]
+const modeFilterOptions: Array<{ value: TaskMode | ''; label: string }> = [
+  { value: '', label: '全部模式' },
+  { value: 'async', label: '异步' },
+  { value: 'sync', label: '同步' },
+]
+const pageSizeOptions = [
+  { value: 20, label: '每页 20 条' },
+  { value: 50, label: '每页 50 条' },
+  { value: 100, label: '每页 100 条' },
+]
 
 async function loadPage(silent = false): Promise<void> {
   const version = ++requestVersion
@@ -154,18 +170,23 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
-          <select v-model="filterModel" class="m3-select filter-sel" aria-label="按模型筛选" @change="applyFilter">
-            <option value="">全部模型</option>
-            <option v-for="id in MODEL_ORDER" :key="id" :value="id">
-              {{ MODEL_SPECS[id].shortName }}
-            </option>
-          </select>
+          <M3Select
+            v-model="filterModel"
+            :options="modelFilterOptions"
+            size="sm"
+            aria-label="按模型筛选"
+            class="filter-sel"
+            @change="applyFilter"
+          />
 
-          <select v-model="filterMode" class="m3-select filter-sel mode-sel" aria-label="按模式筛选" @change="applyFilter">
-            <option value="">全部模式</option>
-            <option value="async">异步</option>
-            <option value="sync">同步</option>
-          </select>
+          <M3Select
+            v-model="filterMode"
+            :options="modeFilterOptions"
+            size="sm"
+            aria-label="按模式筛选"
+            class="filter-sel mode-sel"
+            @change="applyFilter"
+          />
 
           <button type="button" class="btn-pill soft" :disabled="loading" @click="loadPage(false)">
             {{ loading ? '刷新中...' : '刷新列表' }}
@@ -280,15 +301,14 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="page-controls">
-          <select
-            v-model.number="pageSize"
-            class="m3-select size-sel"
+          <M3Select
+            v-model="pageSize"
+            :options="pageSizeOptions"
+            size="sm"
+            aria-label="每页条数"
+            class="size-sel"
             @change="applyFilter"
-          >
-            <option :value="20">每页 20 条</option>
-            <option :value="50">每页 50 条</option>
-            <option :value="100">每页 100 条</option>
-          </select>
+          />
 
           <button
             type="button"
@@ -398,16 +418,11 @@ onBeforeUnmount(() => {
 }
 
 .filter-sel {
-  width: auto;
-  min-width: 118px;
-  height: 34px;
-  padding: 0 28px 0 12px;
-  border-radius: var(--radius-pill);
-  font-size: 12.5px;
+  width: 128px;
 }
 
 .mode-sel {
-  min-width: 98px;
+  width: 108px;
 }
 
 .table-viewport {
@@ -617,11 +632,7 @@ onBeforeUnmount(() => {
 }
 
 .size-sel {
-  width: auto;
-  height: 34px;
-  padding: 0 30px 0 12px;
-  border-radius: var(--radius-pill);
-  font-size: 13px;
+  width: 124px;
 }
 
 @media (max-width: 760px) {
