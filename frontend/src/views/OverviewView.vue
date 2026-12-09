@@ -283,6 +283,8 @@ function sourceNote(id: ModelId): { text: string; cls: string } | null {
   border-radius: var(--radius-lg);
   padding: 18px 20px;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 .stat-label {
@@ -322,7 +324,8 @@ function sourceNote(id: ModelId): { text: string; cls: string } | null {
 }
 
 .stat-sub {
-  margin-top: 7px;
+  margin-top: auto;
+  padding-top: 7px;
   font-size: 12.5px;
   color: var(--text-muted);
   overflow: hidden;
@@ -498,6 +501,45 @@ function sourceNote(id: ModelId): { text: string; cls: string } | null {
 
   .models-grid {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 560px) {
+  .ov-scroll {
+    padding: 18px 12px 28px;
+  }
+
+  .stats-grid {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+
+  .stat-card {
+    padding: 14px 16px;
+  }
+
+  .model-card {
+    padding: 16px;
+  }
+
+  .card-brand {
+    gap: 10px;
+  }
+
+  .logo-avatar {
+    width: 38px;
+    height: 38px;
+    border-radius: 11px;
+  }
+
+  .card-name {
+    font-size: 15px;
+  }
+
+  .hero-actions .btn-pill {
+    height: 32px;
+    padding: 0 12px;
+    font-size: 12.5px;
   }
 }
 </style>

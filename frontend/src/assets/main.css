@@ -478,3 +478,16 @@ a {
   display: inline-block;
   line-height: 1.25;
 }
+
+/* 中文段落防孤字：居中引导语均衡断行，正文段落避免末行孤字 */
+.empty-desc,
+.empty-hint {
+  text-wrap: balance;
+}
+
+.hero-sub,
+.card-summary,
+.field-hint,
+.switch-hint {
+  text-wrap: pretty;
+}

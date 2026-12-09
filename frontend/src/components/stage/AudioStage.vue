@@ -741,12 +741,22 @@ function handleAction(): void {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
   font-size: 12px;
   font-weight: 500;
   color: var(--text-muted);
 }
 
+.script-head > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .mini-link {
+  flex-shrink: 0;
+  white-space: nowrap;
   color: var(--primary);
   font-size: 12px;
   font-weight: 500;
@@ -782,6 +792,20 @@ function handleAction(): void {
 
   .composer-dock {
     padding: 8px 14px 14px;
+  }
+}
+
+@media (max-width: 560px) {
+  .aligner-exec-row {
+    flex-wrap: wrap;
+  }
+
+  .aligner-input-wrap {
+    flex-basis: 100%;
+  }
+
+  .aligner-exec-row .primary-exec-btn {
+    margin-left: auto;
   }
 }
 </style>

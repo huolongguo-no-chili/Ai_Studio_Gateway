@@ -694,4 +694,18 @@ function handlePrimaryAction(): void {
     padding: 8px 14px 14px;
   }
 }
+
+@media (max-width: 560px) {
+  .prompt-row {
+    flex-wrap: wrap;
+  }
+
+  .prompt-input {
+    flex-basis: 100%;
+  }
+
+  .prompt-row .primary-exec-btn {
+    margin-left: auto;
+  }
+}
 </style>

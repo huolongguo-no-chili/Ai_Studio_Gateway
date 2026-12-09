@@ -576,4 +576,23 @@ function handleAction(): void {
     padding: 8px 14px 14px;
   }
 }
+
+@media (max-width: 560px) {
+  .input-exec-row {
+    flex-wrap: wrap;
+  }
+
+  .source-input {
+    flex-basis: 100%;
+  }
+
+  .input-exec-row .primary-exec-btn {
+    margin-left: auto;
+  }
+
+  .quick-sel {
+    min-width: 0;
+    flex: 1 1 110px;
+  }
+}
 </style>

@@ -165,10 +165,14 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocClick))
       type="button"
       class="url-trigger-pill"
       :class="{ active: showUrlPopover }"
-      title="填入公网 URL 或 Base64 Data-URI"
+      title="填入 URL / Base64"
+      aria-label="URL / Base64"
       @click.stop="showUrlPopover = !showUrlPopover"
     >
-      URL / Base64
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M10 13a5 5 0 0 0 7.07 0l3-3a5 5 0 0 0-7.07-7.07l-1.5 1.5" />
+        <path d="M14 11a5 5 0 0 0-7.07 0l-3 3a5 5 0 0 0 7.07 7.07l1.5-1.5" />
+      </svg>
     </button>
 
     <!-- 向上浮出的绝对定位浮层：脱离文档流，绝不撑动底部输入坞 1 像素 -->
@@ -232,9 +236,14 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocClick))
 }
 
 .url-trigger-pill {
+  width: 32px;
   height: 32px;
-  padding: 0 12px;
-  border-radius: var(--radius-pill);
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border-radius: 50%;
   border: 1px solid rgba(223, 229, 238, 0.9);
   background: rgba(255, 255, 255, 0.88);
   color: var(--text-secondary);

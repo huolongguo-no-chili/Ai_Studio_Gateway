@@ -310,6 +310,13 @@ function onVramClick(): void {
   width: 296px;
 }
 
+/* 窄屏卡片内：等分三槽不溢出（顶栏 compact 版保持既定宽度） */
+@media (max-width: 560px) {
+  .capsule-group:not(.compact) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
 .res-capsule {
   position: relative;
   display: inline-flex;
