@@ -465,6 +465,69 @@ class ComfyTests(unittest.TestCase):
                 [{"delete": ["own-id"]}, {"prompt_id": "own-id"}],
             )
 
+    def test_a100_40gb_uses_managed_vram_and_80gb_uses_highvram(self):
+        from app.core.model_cache import disk_sync_manager
+        from app.errors import GatewayError
+
+        # 42.94 GiB five-piece weights cannot fit in 40 GiB A100 VRAM; must use managed mode (<48 GiB).
+        h3_state = {
+            "in_ram": True,
+            "in_vram": False,
+            "device_detail": "cpu",
+            "device_bytes": {"cpu": 46109933616},
+            "managed_activation_bytes": 2 * 1024**3,
+        }
+        with patch.object(
+            vram_manager,
+            "get_gpu_stats",
+            return_value={"cuda_available": True, "vram_total_gb": 40.0, "vram_free_gb": 39.1},
+        ):
+            vram_manager._capacity("minimax_h3", "vram", h3_state)
+
+        # >=48 GiB card (e.g. A100 80G) requires full weight headroom.
+        with patch.object(
+            vram_manager,
+            "get_gpu_stats",
+            return_value={"cuda_available": True, "vram_total_gb": 80.0, "vram_free_gb": 39.1},
+        ):
+            with self.assertRaises(GatewayError) as ctx:
+                vram_manager._capacity("minimax_h3", "vram", h3_state)
+            self.assertEqual(ctx.exception.code, "vram_insufficient")
+
+        # Verify ComfyUI launch flags: 40G -> compact=1 & no --highvram; 80G -> compact=0 & --highvram.
+        for total_gb, want_highvram, want_compact in ((40.0, False, "1"), (80.0, True, "0")):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                comfy_dir = root / "ComfyUI"
+                (comfy_dir / "custom_nodes").mkdir(parents=True)
+                snap_dir = root / "snap"
+                for rel in settings.model_specs["minimax_h3"].required_files:
+                    p = snap_dir / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(b"ok")
+                proc = MagicMock()
+                proc.poll.return_value = None
+                alive_seq = iter([False, True])
+                with (
+                    patch.object(minimax_h3_service, "_comfy_proc", None),
+                    patch.object(minimax_h3_service, "_is_comfy_alive", side_effect=lambda: next(alive_seq)),
+                    patch.object(settings, "comfy_dir", comfy_dir),
+                    patch.object(settings, "tmp_dir", root / "tmp"),
+                    patch.object(settings, "comfy_log_path", root / "comfy.log"),
+                    patch.object(disk_sync_manager, "resolve_local_model_dir", return_value=snap_dir),
+                    patch.object(
+                        vram_manager,
+                        "get_gpu_stats",
+                        return_value={"cuda_available": True, "vram_total_gb": total_gb, "vram_free_gb": total_gb - 1},
+                    ),
+                    patch("app.services.minimax_h3.subprocess.Popen", return_value=proc) as popen,
+                ):
+                    minimax_h3_service.ensure_comfy_running()
+                    cmd = popen.call_args.args[0]
+                    env = popen.call_args.kwargs["env"]
+                    self.assertEqual("--highvram" in cmd, want_highvram)
+                    self.assertEqual(env["AI_STUDIO_H3_COMPACT"], want_compact)
+
 
 class DaemonControlTests(unittest.TestCase):
     def test_broken_control_channel_reaps_only_the_owned_daemon(self):

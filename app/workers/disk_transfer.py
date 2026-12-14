@@ -368,6 +368,14 @@ def transfer(cfg, origin, emit, reserve, window=None):
         if fingerprint(dest) != item["fingerprint"]:
             raise ValueError(f"已完成文件在发布前变化 {name}")
         if name.endswith(".index.json"):
+            # FLUX.3 Klein 使用根目录单文件 model.safetensors 加载 DiT，transformer/ 目录仅提供 config.json，
+            # 忽略该子目录可能残留的分片索引；text_encoder 等实际分片索引仍严格校验。
+            if (
+                cfg["model"] == "flux3_klein"
+                and "model.safetensors" in files
+                and PurePosixPath(name).parts[:1] == ("transformer",)
+            ):
+                continue
             mapping = json.loads(dest.read_text(encoding="utf8")).get("weight_map")
             if not isinstance(mapping, dict) or not mapping:
                 raise ValueError(f"分片索引缺少权重映射 {name}")

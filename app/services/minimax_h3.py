@@ -32,6 +32,11 @@ from app.schemas.minimax_h3 import MiniMaxH3Request
 
 logger = logging.getLogger("gateway.service.minimax_h3")
 
+# MiniMax-H3 5 件套常驻权重合计 ~42.94 GiB（另需推理激活显存），
+# 仅在 >=48 GiB 大显存卡（A100 80G / H100 80G / G4 96G）上启用 --highvram 全量常驻；
+# L4 (22.5G) 与 A100-40GB 统一走受管显存模式 (AI_STUDIO_H3_COMPACT=1 / comfyui:managed_vram) 防 OOM。
+MINIMAX_H3_FULL_VRAM_GB = 48.0
+
 
 class MiniMaxH3Service:
     """MiniMax-H3 无头 ComfyUI 工作流编排与生命周期管理。"""
@@ -98,13 +103,16 @@ class MiniMaxH3Service:
                 "--output-directory",
                 str(settings.tmp_dir / "tasks"),
             ]
-            # 仅在 >=36GB 大显存卡（A100 40G/80G、G4 96G）上启用 --highvram 强制常驻显存；
-            # 22.5GB L4 必须保留智能显存调度，避免 124 帧 VAEDecode 峰值阶段爆 CUDA OOM。
+            # 仅在 >=48GB 大显存卡（A100 80G、H100 80G、G4 96G）上启用 --highvram 强制常驻显存；
+            # 22.5GB L4 与 40GB A100 物理显存不足以同时常驻 42.94 GiB 五件套，须保留受管显存调度防 OOM。
             gpu = vram_manager.get_gpu_stats(force=False)
-            if gpu.get("cuda_available") and float(gpu.get("vram_total_gb") or 0) >= 36.0:
+            vram_total_gb = float(gpu.get("vram_total_gb") or 0)
+            if gpu.get("cuda_available") and vram_total_gb >= MINIMAX_H3_FULL_VRAM_GB:
                 cmd.append("--highvram")
                 logger.info(
-                    "检测到高显存 GPU (%.1fGB)，为 ComfyUI 自动启用 --highvram 常驻模式", gpu["vram_total_gb"]
+                    "检测到高显存 GPU (%.1fGB >= %.0fGB)，为 ComfyUI 自动启用 --highvram 常驻模式",
+                    vram_total_gb,
+                    MINIMAX_H3_FULL_VRAM_GB,
                 )
 
             (settings.tmp_dir / "tasks").mkdir(parents=True, exist_ok=True)
@@ -136,7 +144,7 @@ class MiniMaxH3Service:
                 "AI_STUDIO_COMFY_TOKEN": self._token,
                 "AI_STUDIO_H3_SNAPSHOT": str(snapshot),
                 "AI_STUDIO_H3_COMPACT": "1"
-                if gpu.get("cuda_available") and 0 < float(gpu.get("vram_total_gb") or 0) < 36
+                if gpu.get("cuda_available") and 0 < vram_total_gb < MINIMAX_H3_FULL_VRAM_GB
                 else "0",
                 "AI_STUDIO_H3_FILES": json.dumps(settings.model_specs["minimax_h3"].required_files),
             }

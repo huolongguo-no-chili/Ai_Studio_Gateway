@@ -485,10 +485,10 @@ class VRAMManager:
                 ]
                 hint = max(hint, sum(weights) / 1024**3)
         if extra is None:
-            if tier == "vram" and 0 < total < 36:
-                if mid == "minimax_h3" and "managed_activation_bytes" in state:
+            if tier == "vram":
+                if mid == "minimax_h3" and 0 < total < 48 and "managed_activation_bytes" in state:
                     extra = state["managed_activation_bytes"] / 1024**3
-                elif mid == "flux3_klein" and state.get("components"):
+                elif mid == "flux3_klein" and 0 < total < 36 and state.get("components"):
                     extra = max(devices.get("cpu", 0) for devices in state["components"].values()) / 1024**3
             elif tier == "ram" and state.get("device_detail") in (
                 "cuda:auto_offload",

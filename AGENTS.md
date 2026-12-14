@@ -21,7 +21,7 @@
   - `系统内存 RAM` → 手动「加载显存」（`POST /api/v1/system/vram/preload`）；模型未在 RAM 时返回 `409 ram_required`；显存卸下（`POST /api/v1/system/vram/unload`）默认 `keep_in_ram=True` 安全退回系统内存保留。
 - RAM 和 VRAM 均允许多个模型同时驻留，不限制模型数量，也不自动卸载。余量不足时返回 `409` 并列出占用模型，由用户手动「退回内存」或「卸载内存」。推理时目标模型未在 GPU 显存中则返回 `409`，不隐式加载或切换模型。
 - **物理探针防假状态**：6 模型均须注册 `state_probe`；`health`/`models` 先执行 `vram_manager.reconcile_all_states()` 并透出 `vram_models`、`ram_models`、`device_detail` 与 `disk_ops`；`preload`/`preload_ram` 加载后须经探针验收，未生效直接抛 `500`；单模型「未加载 / 内存常驻 / 显存驻留」严格三态互斥。
-- **按卡型核验显存就绪**。总显存达到 36 GiB 时核验全量 CUDA 驻留，ComfyUI 使用 `--highvram`。低于 36 GiB 时，手动激活的 FLUX.3 与 MiniMax-H3 可使用受管显存。FLUX 核验三个组件的 CUDA 迁移钩子，H3 核验本进程已激活的权重句柄。探针同时返回物理设备字节分布。显式退回 RAM 后，下一次推理必须重新手动激活。
+- **按卡型核验显存就绪**。FLUX.3 在总显存达到 `36 GiB` 时核验全量 CUDA 驻留，低于 `36 GiB` 启用受管显存（核验三个组件的 CUDA 迁移钩子）；MiniMax-H3（5 件套权重约 `42.9 GiB`）在总显存达到 `48 GiB`（如 A100 80G / H100 80G / G4 96G）时启用 ComfyUI `--highvram` 全量 CUDA 驻留，低于 `48 GiB`（如 L4 22.5G / A100 40G）使用受管显存（核验本进程已激活的权重句柄）。探针同时返回物理设备字节分布；显式退回 RAM 后，下一次推理必须重新手动激活。
 - **零阻塞、防隧道超时与任务可中断**：Drive FUSE 检查带 60s 缓存并走 `run_in_threadpool`；资源装卸走 `async_mode: true`（202 + 2s 轮询，实时回报 `progress_pct`）；Web 控制台 6 模型默认 `sync: false` 避开 Cloudflare 100s 超时（不改后端 REST 默认值）；支持 `POST /api/v1/tasks/{task_id}/cancel` 停止排队中或运行中任务（ComfyUI `/interrupt`、FLUX.3 步间回调、Hy-MT3 `StoppingCriteria`、音频检查点）；动态解析 `X-Forwarded-Proto`/`Host` 拼装带鉴权的产物与轮询链接。
 - **海外 PostgreSQL 17 规范化持久化与非结构化媒体零入库**：6 模型全部同步（`record_sync`）与异步（`submit`）推理任务统一持久化写入海外 PostgreSQL（`gateway_nodes`、`inference_tasks`、`task_timeline_events` 三表，不设 200 条淘汰上限，不记录资源装卸动作）；生成的视频、图片、分离音频等非结构化二进制流或大体积 Base64 不写入数据库，非结构化媒体仅在生成当次算力实例会话内供预览与及时下载（实例释放后自动标为 `media_available: false` 并友好提示）。
 

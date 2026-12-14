@@ -446,12 +446,12 @@ class Resources(unittest.TestCase):
     def test_small_gpu_admission_uses_working_set(self):
         m = VRAMManager()
         gib = 1024**3
-        for mid, extra in (
-            ("minimax_h3", {"managed_activation_bytes": 2 * gib}),
-            ("flux3_klein", {"components": {"dit": {"cpu": 12 * gib}, "encoder": {"cpu": 8 * gib}}}),
+        for mid, extra, cases in (
+            ("minimax_h3", {"managed_activation_bytes": 2 * gib}, ((22.5, True), (40.0, True), (48, False))),
+            ("flux3_klein", {"components": {"dit": {"cpu": 12 * gib}, "encoder": {"cpu": 8 * gib}}}, ((22.5, True), (36, False))),
         ):
             state = dict(device_bytes={"cpu": 30 * gib}, **extra)
-            for total, allowed in ((22.5, True), (36, False)):
+            for total, allowed in cases:
                 with patch.object(
                     m,
                     "get_gpu_stats",

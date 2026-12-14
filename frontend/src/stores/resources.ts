@@ -30,6 +30,8 @@ export const useResourcesStore = defineStore('resources', () => {
   let pollTimer: number | null = null
   let refreshInFlight: Promise<void> | undefined
   let snapshotNumber = 0
+  let seenFirstHealth = false
+  let notifiedFailedResourceOpKey: string | null = null
   const acceptedPulls = new Map<ModelId, number>()
 
   const orderedModels = computed<ModelStatusItem[]>(() =>
@@ -84,6 +86,18 @@ export const useResourcesStore = defineStore('resources', () => {
         fetchModelsList(forceRefresh),
       ])
       health.value = h
+      const op = h.resource_op
+      if (op && op.status === 'failed') {
+        const failKey =
+          op.op_id || `${op.action || ''}:${op.model || ''}:${op.finished_at ?? ''}:${op.error || ''}`
+        if (!seenFirstHealth) {
+          notifiedFailedResourceOpKey = failKey
+        } else if (failKey !== notifiedFailedResourceOpKey) {
+          notifiedFailedResourceOpKey = failKey
+          conn.notify(op.error || op.message || '资源调度失败', 'err', 6000)
+        }
+      }
+      seenFirstHealth = true
       const nextMap: Record<string, ModelStatusItem> = {}
       for (const item of m.models) {
         nextMap[item.id] = item
