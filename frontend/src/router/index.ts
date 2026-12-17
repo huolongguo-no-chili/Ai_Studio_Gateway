@@ -1,9 +1,12 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import { stripApiKeyFromUrl } from '@/api/client'
 import { MODEL_ORDER } from '@/specs/models'
 import type { ModelId } from '@/types/gateway'
 import OverviewView from '@/views/OverviewView.vue'
 import WorkspaceView from '@/views/WorkspaceView.vue'
 import TasksView from '@/views/TasksView.vue'
+
+stripApiKeyFromUrl()
 
 const router = createRouter({
   history: createWebHistory(),

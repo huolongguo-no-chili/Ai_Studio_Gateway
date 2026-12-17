@@ -16,6 +16,10 @@ import requests
 
 STATE = Path("/content/.ai-studio-runtime")
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from app.core.local_access import child_environment, private_key, read_private_key, validate_api_key
 
 
 def identity(pid):
@@ -152,7 +156,8 @@ def _load_runtime_db_env():
             if not line or line.startswith("#") or "=" not in line:
                 continue
             k, v = line.split("=", 1)
-            extra[k.strip()] = v.strip().strip("'\"")
+            if candidate.name == ".env" or k.strip() in {"DATABASE_URL", "DATABASE_DIRECT_URL"}:
+                extra[k.strip()] = v.strip().strip("'\"")
     return extra
 
 
@@ -174,9 +179,22 @@ def _ensure_db_migrated(env):
     subprocess.run(
         [sys.executable, "-m", "alembic", "upgrade", "head"],
         cwd=ROOT,
-        env=env,
+        env={**child_environment(), "DATABASE_DIRECT_URL": direct_url},
         check=True,
     )
+
+
+def _runtime_key(*, provision=False):
+    if key := os.getenv("API_KEY"):
+        return validate_api_key(key)
+    path = STATE / "admin.key"
+    if not provision:
+        return read_private_key(path)
+    first = not path.exists()
+    key = private_key(path)
+    if first:
+        print(f"管理密钥已保存于本实例私有文件 {path}", flush=True)
+    return key
 
 
 def deploy():
@@ -186,18 +204,7 @@ def deploy():
     STATE.mkdir(mode=0o700, exist_ok=True)
     with (STATE / "deploy.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        key = os.environ.get("API_KEY")
-        if not key:
-            sys.path.insert(0, str(ROOT))
-            from app.core.local_access import private_key
-
-            path = STATE / "admin.key"
-            first = not path.exists()
-            key = private_key(path)
-            if first:
-                print(f"管理密钥已保存于本实例私有文件 {path}", flush=True)
-        if len(key) < 32:
-            raise RuntimeError("公网管理密钥至少需要 32 字符")
+        key = _runtime_key(provision=True)
         previous = STATE / "processes.json"
         if previous.exists():
             stop(json.loads(previous.read_text()))
@@ -222,6 +229,8 @@ def deploy():
             "AI_STUDIO_PUBLIC_ORIGIN_FILE": str(previous),
         }
         _ensure_db_migrated(env)
+        # Suppress any migration credential in .env as well as the parent environment.
+        env["DATABASE_DIRECT_URL"] = ""
         save(record)
         base = f"http://127.0.0.1:{port}"
         try:
@@ -251,7 +260,7 @@ def deploy():
                 ["/content/cloudflared", "tunnel", "--no-autoupdate", "--url", base],
                 log,
                 record,
-                env,
+                child_environment(),
             )
             end = time.monotonic() + 60
             while time.monotonic() < end:
@@ -276,11 +285,11 @@ def deploy():
 
 
 def health():
-    base = "http://127.0.0.1:" + os.environ.get("REMOTE_PORT", "8000")
-    key = os.environ.get("API_KEY") or (STATE / "admin.key").read_text().strip()
+    base = "http://127.0.0.1:" + str(int(os.environ.get("REMOTE_PORT", "8000")))
+    key = _runtime_key()
     headers = {"X-API-Key": key}
     for path in ("health", "models"):
-        r = requests.get(base + "/api/v1/system/" + path, headers=headers, timeout=15)
+        r = requests.get(base + "/api/v1/system/" + path, headers=headers, timeout=15, allow_redirects=False)
         r.raise_for_status()
         data = r.json()
         if path == "health":

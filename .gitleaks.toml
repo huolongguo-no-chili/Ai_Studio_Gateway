@@ -1,0 +1,24 @@
+title = "AI Studio Gateway"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "gateway-default-key"
+description = "Fixed development key or public administrator template"
+regex = '''(?i)\b(?:sk-[a-z][a-z0-9_]{1,24}-[0-9]{4,}|your-[0-9]+-chars-minimum-admin-api-key)\b'''
+
+[[rules]]
+id = "database-uri-credentials"
+description = "Connection URI with embedded credentials"
+regex = '''(?i)\b(?:postgres(?:ql)?(?:\+[a-z0-9_]+)?|mysql|mongodb(?:\+srv)?|rediss?)://[^\s/:@<>"']+:[^\s/@<>"']+@'''
+
+[[rules]]
+id = "supabase-project-id"
+description = "Supabase project identifier in a host, role or project note"
+regex = '''(?i)(?:(?:postgres|gateway_app|db)\.[a-z0-9]{20}\b|\b[a-z0-9]{20}\.supabase\.co\b|项目\s*`[a-z0-9]{20}`)'''
+
+[[rules]]
+id = "personal-home-path"
+description = "Use a home directory variable in public documentation"
+regex = '''(?i)(?:/Users/|[A-Z]:\\+Users\\+)[a-z0-9_.-]+[/\\]'''

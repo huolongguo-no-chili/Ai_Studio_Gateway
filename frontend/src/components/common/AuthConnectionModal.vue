@@ -22,7 +22,7 @@ watch(
 )
 
 async function submit(): Promise<void> {
-  conn.saveConnection(draftKey.value, draftBase.value)
+  if (!conn.saveConnection(draftKey.value, draftBase.value)) return
   await resStore.refreshAll(true)
   await ws.recoverActiveTasks()
 }

@@ -3,50 +3,22 @@ import { computed, ref } from 'vue'
 import MarkdownJsonBlock from '@/components/common/MarkdownJsonBlock.vue'
 import {
   MODEL_SPECS,
-  buildInferenceSubmission,
   generateCodeSnippet,
   requestParameterRows,
 } from '@/specs/models'
-import { useConnectionStore } from '@/stores/connection'
-import { useWorkspaceStore } from '@/stores/workspace'
 import type { ModelId } from '@/types/gateway'
 
 const props = defineProps<{
   modelId: ModelId
 }>()
 
-const conn = useConnectionStore()
-const ws = useWorkspaceStore()
 const codeLang = ref<'curl' | 'python' | 'typescript'>('curl')
 
 const spec = computed(() => MODEL_SPECS[props.modelId])
 
 const requestRows = computed(() => requestParameterRows(spec.value))
 
-const liveSubmission = computed(() => {
-  try {
-    return buildInferenceSubmission(props.modelId, ws.forms[props.modelId], ws.media[props.modelId])
-  } catch {
-    return {
-      payload: { ...ws.forms[props.modelId] },
-      formData: null,
-      fileHints: [],
-      isAsync: true,
-    }
-  }
-})
-
-const snippetText = computed(() =>
-  generateCodeSnippet({
-    modelId: props.modelId,
-    origin: conn.currentOrigin(),
-    apiKey: conn.apiKey || 'YOUR_API_KEY',
-    lang: codeLang.value,
-    payload: liveSubmission.value.payload,
-    files: liveSubmission.value.fileHints,
-    isAsync: liveSubmission.value.isAsync,
-  }),
-)
+const snippetText = computed(() => generateCodeSnippet(props.modelId, codeLang.value))
 </script>
 
 <template>
@@ -92,6 +64,11 @@ const snippetText = computed(() =>
             </button>
           </div>
         </div>
+        <p class="doc-summary">
+          示例使用公开样本。运行前在客户端设置 GATEWAY_URL 和 API_KEY 环境变量。
+          <template v-if="spec.stageKind === 'audio'">请准备 sample.wav。</template>
+          <template v-if="codeLang === 'typescript'">请在 Node.js 中运行。</template>
+        </p>
         <MarkdownJsonBlock
           :value="snippetText"
           :lang="codeLang === 'curl' ? 'bash' : codeLang"

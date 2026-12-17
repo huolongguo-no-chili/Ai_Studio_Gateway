@@ -7,6 +7,7 @@ import secrets
 import sys
 import uuid
 from app.core.engine_process import run_media_command
+from app.core.local_access import child_environment
 import logging
 import os
 import shutil
@@ -140,7 +141,7 @@ class MiniMaxH3Service:
             if extension.resolve() != source.resolve():
                 raise ValueError("受管 Comfy 扩展路径不符")
             env = {
-                **os.environ,
+                **child_environment(),
                 "AI_STUDIO_COMFY_TOKEN": self._token,
                 "AI_STUDIO_H3_SNAPSHOT": str(snapshot),
                 "AI_STUDIO_H3_COMPACT": "1"

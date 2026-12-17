@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Tuple
 
+from app.core.local_access import validate_api_key
+
 
 @dataclass(frozen=True)
 class ModelSpec:
@@ -90,7 +92,8 @@ class Settings:
         self.comfy_log_path: Path = Path(os.environ.get("COMFY_LOG_PATH", "/content/comfyui.log"))
         self.asr_python: str = os.environ.get("ASR_PYTHON", "/content/asr_venv/bin/python")
         self.asr_daemon_script: Path = Path(__file__).resolve().parent / "workers" / "asr_daemon.py"
-        self.api_key: str = os.environ.get("API_KEY", "").strip()
+        raw_key = os.getenv("API_KEY")
+        self.api_key: str = validate_api_key(raw_key) if raw_key else ""
         self.max_upload_mb: int = int(os.environ.get("MAX_UPLOAD_MB", "512"))
         self.request_download_timeout: int = int(os.environ.get("DOWNLOAD_TIMEOUT_SEC", "120"))
         self.minimax_timeout_sec: int = int(os.environ.get("MINIMAX_TIMEOUT_SEC", "1800"))

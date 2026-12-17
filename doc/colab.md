@@ -90,7 +90,7 @@ if not os.environ.get("API_KEY"):
     files.download("/content/.ai-studio-runtime/admin.key")
 ```
 
-若想自备密钥，在 Colab 的 Secrets 中添加名为 `API_KEY` 的高强度随机字符串，至少 32 个字符，并对当前笔记本授权。在 **No.A-2 与 No.A-3 之间** 执行以下代码。部署器直接读取进程环境中的 `API_KEY`，仅写进仓库 `.env` 无法替代这一步。
+若想自备密钥，用密码管理器生成至少 32 个可打印的 ASCII 随机字符，避免首尾空格。在 Colab 的 Secrets 中保存为 `API_KEY` 并对当前笔记本授权。启动器会拒绝过短的密钥、控制字符和旧模板值。在 **No.A-2 与 No.A-3 之间** 执行以下代码。部署器直接读取进程环境中的 `API_KEY`，仅写进仓库 `.env` 无法替代这一步。
 
 ```python
 from google.colab import userdata
@@ -98,7 +98,9 @@ from google.colab import userdata
 os.environ["API_KEY"] = userdata.get("API_KEY").strip()
 ```
 
-控制台使用浏览器同源 `localStorage` 记住密钥。同源标签页共享配置，隧道域名改变后需重新输入。清空「API Key」并保存只会清除浏览器中的值。需要更换服务端密钥时，更新 Secret、重新执行注入代码，再部署网关。
+控制台使用浏览器同源 `localStorage` 记住手动填写的密钥。同源标签页共享配置，隧道域名改变后需重新输入。共享设备使用完毕后清空「API Key」并保存。旧链接中的 `api_key` 不会用于登录，控制台会将其从地址栏移除，但服务器或代理可能已记录初始请求。
+
+**更换密钥**　如果用过旧版默认值或公开示例值，或曾把管理密钥放进链接、笔记本输出、截图或日志，请将涉及的密钥视为已泄露。更新每个受影响实例的 Secret，重新执行上面的注入代码和 No.A-3，确认旧服务已停止，再更新控制台和其他客户端。仅清空浏览器或重启网关可能仍会沿用原密钥。任何复用该值的其他服务也需要单独更换密钥。
 
 ## 保留任务历史
 
@@ -165,6 +167,8 @@ subprocess.run([*runtime, "health"], cwd=root, check=True)
 ```python
 subprocess.run(["git", "pull", "--ff-only", "origin", "main"], cwd=root, check=True)
 ```
+
+**历史清理前的克隆**　如果提示无法快进，先单独保存并检查自己的改动。使用新目录重新克隆当前 `main`，仅移入已确认不含凭据的改动。不要合并或推回旧分支、标签或 `.git` 目录。在原 Colab 实例中可将 No.A-2 的 `root` 改成空目录路径，例如 `Path("/content/gateway-clean")`，再执行 No.A-2、注入密钥并执行 No.A-3。远程 CLI 脚本仍使用其配置的仓库路径。
 
 **更换或释放实例**　先确认成品已保存。结束使用时通过 Colab「运行时」菜单断开并删除运行时。新实例从 No.A-1 开始，重新挂盘、安装、注入需要的配置并部署。运行时生命周期与 Drive 限制见 [Colab FAQ](https://research.google.com/colaboratory/faq.html)。
 

@@ -49,6 +49,8 @@ key = os.environ["API_KEY"]
 
 管理与推理请求接受 `X-API-Key` 或 `Authorization: Bearer <密钥>`。任务详情与文件也支持有时限的只读签名。配置错误可先检查 HTTP 状态和响应中的 `error.code`、`error.message`、`error.details`。
 
+工作台的 cURL、Python 和 TypeScript 示例均从客户端环境读取 `GATEWAY_URL` 和 `API_KEY`，使用公开样本和默认参数。音频示例读取当前目录的 `sample.wav`，对齐时请同时替换为对应台词。请在可信终端或服务端进程中运行，避免把管理密钥打包进浏览器应用。不要将密钥拼进请求或页面 URL，也不要向重定向目标转发鉴权头。
+
 ## 资源装卸
 
 已在控制台加载模型的读者可直接跳到[翻译示例](#提交翻译并轮询结果)。否则，先从[首页表格](../README.md#可以运行哪些模型)取下划线形式的调度 ID，作为请求体中的 `model`。这里以 `hy_mt3` 为例。

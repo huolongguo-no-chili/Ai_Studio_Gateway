@@ -3,12 +3,15 @@
 import subprocess
 import time
 
+from app.core.local_access import child_environment
 from app.core.task_manager import task_manager
 from app.errors import GatewayError
 
 
 def run_media_command(command, task_id, timeout):
-    with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
+    with subprocess.Popen(
+        command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=child_environment()
+    ) as proc:
         deadline = time.monotonic() + timeout
         try:
             while True:

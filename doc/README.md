@@ -47,6 +47,19 @@
 
 远程脚本的 `deploy` 会同步 `origin/main` 再重启，`restart` 仅重启。笔记本中的 `colab_runtime.py deploy` 使用当前检出的代码。两种重启方式都会更新公网地址。详见[远程运维说明](../.agents/skills/colab-operator/references/operations.md)。
 
+## 提交前检查
+
+将本地凭据放在仓库外。提交前用 `git diff --cached --name-only` 核对暂存文件，私下审阅差异，并清除笔记本输出。特别留意数据库导出、个人路径、下载链接和云服务标识。`.gitignore` 不能保护已经跟踪或强制添加的文件。
+
+安装 [pre-commit](https://pre-commit.com/) 后，在自己的克隆根目录执行一次 `pre-commit install`。仓库的[提交钩子](../.pre-commit-config.yaml)会对暂存变更运行 [Gitleaks](https://github.com/gitleaks/gitleaks)，在默认检测基础上增加[项目规则](../.gitleaks.toml)。首次运行会准备本地工具环境。已安装 Gitleaks 时也可手动检查。
+
+```bash
+gitleaks git --staged --redact --ignore-gitleaks-allow
+gitleaks git --log-opts="--all --full-history" --redact --ignore-gitleaks-allow
+```
+
+发现真实凭据已公开时，先撤销或更换凭据，再清理历史和旧克隆。请勿把命中内容粘贴到公开 Issue。历史清理和缓存处理见 [GitHub 官方说明](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository)。
+
 ## 维护与历史设计
 
 当前协作约定见 [AGENTS.md](../AGENTS.md)。以下文档保留各阶段的设计背景，部分接口、目录和验收结论对应当时的版本。

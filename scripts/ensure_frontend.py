@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -105,7 +104,11 @@ def ensure_frontend_built(repo_root: Path, *, force: bool = False, quiet_if_fres
             return False
         raise RuntimeError("未检测到 npm 且 frontend/dist 不存在，无法构建 Vue 3 控制台。")
 
-    env = {**os.environ, "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD": "1"}
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from app.core.local_access import child_environment
+
+    env = {**child_environment(), "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD": "1"}
     deps_hash = compute_deps_hash(fe_dir)
     deps_stamp = fe_dir / DEPS_STAMP_REL
     current_deps = deps_stamp.read_text(encoding="utf-8").strip() if deps_stamp.is_file() else ""

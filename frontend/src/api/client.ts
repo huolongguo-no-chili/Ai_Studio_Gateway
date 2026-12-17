@@ -15,42 +15,19 @@ export class ApiError extends Error {
   }
 }
 
-export function bootstrapAuthFromUrl(): string | null {
-  if (typeof window === 'undefined') return null
-  let extracted: string | null = null
-
-  if (window.location.hash && window.location.hash.includes('api_key=')) {
-    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''))
-    const k = hashParams.get('api_key')?.trim()
-    if (k) {
-      extracted = k
-      hashParams.delete('api_key')
-      const rest = hashParams.toString()
-      window.history.replaceState(
-        null,
-        '',
-        window.location.pathname + window.location.search + (rest ? `#${rest}` : ''),
-      )
-    }
+// Discard legacy credentials before Vue Router captures the initial location.
+export function stripApiKeyFromUrl(): void {
+  if (typeof window === 'undefined') return
+  const url = new URL(window.location.href)
+  const fragment = new URLSearchParams(url.hash.slice(1))
+  const inHash = fragment.has('api_key')
+  if (!url.searchParams.has('api_key') && !inHash) return
+  url.searchParams.delete('api_key')
+  if (inHash) {
+    fragment.delete('api_key')
+    url.hash = fragment.toString()
   }
-
-  const searchParams = new URLSearchParams(window.location.search)
-  const qKey = searchParams.get('api_key')?.trim()
-  if (qKey) {
-    extracted = qKey
-    searchParams.delete('api_key')
-    const rest = searchParams.toString()
-    window.history.replaceState(
-      null,
-      '',
-      window.location.pathname + (rest ? `?${rest}` : '') + window.location.hash,
-    )
-  }
-
-  if (extracted) {
-    window.localStorage.setItem(STORAGE_KEY_API_KEY, extracted)
-  }
-  return extracted
+  window.history.replaceState(window.history.state, '', url.href)
 }
 
 export function getStoredApiKey(): string {
@@ -68,9 +45,27 @@ export function setStoredApiKey(key: string): void {
   }
 }
 
+export function validBaseUrl(value: string): boolean {
+  if (!value.trim()) return true
+  try {
+    const url = new URL(value)
+    return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password &&
+      !value.includes('?') && !value.includes('#')
+  } catch {
+    return false
+  }
+}
+
 export function getStoredBaseUrl(): string {
   if (typeof window === 'undefined') return ''
-  return (window.localStorage.getItem(STORAGE_KEY_BASE_URL) || '').replace(/\/+$/, '')
+  const saved = window.localStorage.getItem(STORAGE_KEY_BASE_URL) || ''
+  if (!validBaseUrl(saved)) {
+    // Never silently send a remote gateway key to the current origin.
+    setStoredApiKey('')
+    window.localStorage.removeItem(STORAGE_KEY_BASE_URL)
+    return ''
+  }
+  return saved.replace(/\/+$/, '')
 }
 
 export function setStoredBaseUrl(url: string): void {
@@ -99,8 +94,8 @@ export async function apiRequest<T>(
     headers?: Record<string, string>
   } = {},
 ): Promise<T> {
-  const base = getStoredBaseUrl()
-  const url = path.startsWith('http') ? path : `${base}${path}`
+  if (!path.startsWith('/api/v1/')) throw new Error('无效的网关请求路径')
+  const url = getStoredBaseUrl() + path
   const headers: Record<string, string> = { ...(options.headers || {}) }
   const apiKey = getStoredApiKey()
   if (apiKey) {
@@ -120,6 +115,7 @@ export async function apiRequest<T>(
     headers,
     body,
     signal: options.signal,
+    redirect: 'error',
   })
 
   const contentType = resp.headers.get('content-type') || ''

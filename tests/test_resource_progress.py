@@ -3,6 +3,7 @@
 import asyncio
 from concurrent.futures import Future
 from pathlib import Path
+import secrets
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event, Thread
 from time import monotonic, sleep
@@ -42,7 +43,7 @@ class DiskNoMidFlightCancelTests(unittest.TestCase):
         manager = ModelDiskSyncManager()
         self.assertFalse(hasattr(manager, "cancel_sync"))
 
-        with patch.object(settings, "api_key", "private-test-key-just-for-this-session"):
+        with patch.object(settings, "api_key", secrets.token_urlsafe(32)):
             client = TestClient(app, base_url="https://fixture.test")
             try:
                 resp = client.post(

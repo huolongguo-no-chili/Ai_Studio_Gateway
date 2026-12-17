@@ -3,6 +3,7 @@
 import contextlib
 import json
 import os
+import secrets
 import threading
 import time
 import unittest
@@ -718,7 +719,7 @@ class RestTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app, base_url="https://fixture.test")
         self.addCleanup(self.client.close)
-        self.enterContext(patch.object(settings, "api_key", "private-test-key-just-for-this-session"))
+        self.enterContext(patch.object(settings, "api_key", secrets.token_urlsafe(32)))
         self.headers = {"X-API-Key": settings.api_key}
 
     def test_header_auth_scoped_range_rotation_and_minimal_ping(self):
@@ -747,7 +748,7 @@ class RestTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertNotIn("set-cookie", response.headers)
         self.assertEqual(self.client.get("/api/v1/tasks?active=true").status_code, 401)
-        with patch.object(settings, "api_key", "rotated-session"):
+        with patch.object(settings, "api_key", secrets.token_urlsafe(32)):
             self.assertEqual(self.client.get(signed).status_code, 401)
             self.assertEqual(self.client.get("/api/v1/tasks").status_code, 401)
         with patch("app.auth.time.time", return_value=time.time() + 7205):
@@ -931,7 +932,7 @@ class ReviewerRegressionTests(unittest.TestCase):
         self.root = Path(self.tmp)
         self.enterContext(patch.object(settings, "tmp_dir", self.root / "tmp"))
         self.enterContext(patch.object(settings, "output_dir", self.root / "out"))
-        self.enterContext(patch.object(settings, "api_key", "reviewer-regression-secret-key-0001"))
+        self.enterContext(patch.object(settings, "api_key", secrets.token_urlsafe(32)))
         self.enterContext(patch("app.core.task_manager._capture_resource_snapshot", return_value={}))
         settings.ensure_runtime_dirs()
         self.headers = {"X-API-Key": settings.api_key}

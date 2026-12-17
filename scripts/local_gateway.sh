@@ -84,7 +84,7 @@ with open(log_file, "ab") as lf:
         stdin=subprocess.DEVNULL,
         stdout=lf,
         stderr=subprocess.STDOUT,
-        env=os.environ.copy(),
+        env={**os.environ, "DATABASE_DIRECT_URL": ""},
     )
     if sys.platform == "win32":
         kwargs["creationflags"] = (

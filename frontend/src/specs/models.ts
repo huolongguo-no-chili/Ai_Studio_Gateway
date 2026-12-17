@@ -1238,7 +1238,6 @@ export interface WorkspaceMediaBag {
 export interface BuiltSubmission {
   payload: Record<string, unknown>
   formData: FormData | null
-  fileHints: Array<{ field: string; filename: string }>
   isAsync: boolean
 }
 
@@ -1267,7 +1266,6 @@ export function buildInferenceSubmission(
 ): BuiltSubmission {
   const defaults = MODEL_SPECS[modelId].defaults
   const payload: Record<string, unknown> = {}
-  const fileHints: Array<{ field: string; filename: string }> = []
   let hasBinaryFile = false
 
   if (modelId === 'minimax_h3') {
@@ -1309,13 +1307,11 @@ export function buildInferenceSubmission(
 
     if (media.firstFrame?.file) {
       hasBinaryFile = true
-      fileHints.push({ field: 'first_frame_file', filename: media.firstFrame.name })
     } else if (media.firstFrame?.urlRef) {
       payload.first_frame = media.firstFrame.urlRef
     }
     if (media.lastFrame?.file) {
       hasBinaryFile = true
-      fileHints.push({ field: 'last_frame_file', filename: media.lastFrame.name })
     } else if (media.lastFrame?.urlRef) {
       payload.last_frame = media.lastFrame.urlRef
     }
@@ -1329,7 +1325,7 @@ export function buildInferenceSubmission(
       if (media.firstFrame?.file) fd.append('first_frame_file', media.firstFrame.file, media.firstFrame.name)
       if (media.lastFrame?.file) fd.append('last_frame_file', media.lastFrame.file, media.lastFrame.name)
     }
-    return { payload, formData: fd, fileHints, isAsync: !isH3Sync }
+    return { payload, formData: fd, isAsync: !isH3Sync }
   }
 
   if (modelId === 'flux3_klein') {
@@ -1365,7 +1361,6 @@ export function buildInferenceSubmission(
     for (const item of media.referenceImages) {
       if (item.file) {
         hasBinaryFile = true
-        fileHints.push({ field: 'reference_files', filename: item.name })
       } else if (item.urlRef) {
         urlRefs.push(item.urlRef)
       }
@@ -1385,7 +1380,7 @@ export function buildInferenceSubmission(
         if (item.file) fd.append('reference_files', item.file, item.name)
       }
     }
-    return { payload, formData: fd, fileHints, isAsync: !isSync }
+    return { payload, formData: fd, isAsync: !isSync }
   }
 
   if (modelId === 'hy_mt3') {
@@ -1409,7 +1404,7 @@ export function buildInferenceSubmission(
     payload.max_new_tokens = Number(form.max_new_tokens ?? defaults.max_new_tokens)
     const isSync = Boolean(form.sync)
     payload.sync = isSync
-    return { payload, formData: null, fileHints: [], isAsync: !isSync }
+    return { payload, formData: null, isAsync: !isSync }
   }
 
   if (modelId === 'qwen3_asr') {
@@ -1425,7 +1420,6 @@ export function buildInferenceSubmission(
 
     if (media.audioEntry?.file) {
       hasBinaryFile = true
-      fileHints.push({ field: 'file', filename: media.audioEntry.name })
     } else if (media.audioEntry?.urlRef) {
       payload.audio = media.audioEntry.urlRef
     } else if (media.audioUrlInput.trim()) {
@@ -1440,7 +1434,7 @@ export function buildInferenceSubmission(
       }
       fd.append('file', media.audioEntry.file, media.audioEntry.name)
     }
-    return { payload, formData: fd, fileHints, isAsync: !isSync }
+    return { payload, formData: fd, isAsync: !isSync }
   }
 
   if (modelId === 'qwen3_aligner') {
@@ -1453,7 +1447,6 @@ export function buildInferenceSubmission(
 
     if (media.audioEntry?.file) {
       hasBinaryFile = true
-      fileHints.push({ field: 'file', filename: media.audioEntry.name })
     } else if (media.audioEntry?.urlRef) {
       payload.audio = media.audioEntry.urlRef
     } else if (media.audioUrlInput.trim()) {
@@ -1468,7 +1461,7 @@ export function buildInferenceSubmission(
       }
       fd.append('file', media.audioEntry.file, media.audioEntry.name)
     }
-    return { payload, formData: fd, fileHints, isAsync: !isSync }
+    return { payload, formData: fd, isAsync: !isSync }
   }
 
   // bs_roformer
@@ -1495,7 +1488,6 @@ export function buildInferenceSubmission(
 
   if (media.audioEntry?.file) {
     hasBinaryFile = true
-    fileHints.push({ field: 'file', filename: media.audioEntry.name })
   } else if (media.audioEntry?.urlRef) {
     payload.audio = media.audioEntry.urlRef
   } else if (media.audioUrlInput.trim()) {
@@ -1511,7 +1503,7 @@ export function buildInferenceSubmission(
     }
     fd.append('file', media.audioEntry.file, media.audioEntry.name)
   }
-  return { payload, formData: fd, fileHints, isAsync: !isSync }
+  return { payload, formData: fd, isAsync: !isSync }
 }
 
 function toPyLiteral(val: unknown, indent = 0): string {
@@ -1537,148 +1529,112 @@ function escapeShellSingle(str: string): string {
   return String(str).replace(/'/g, `'\\''`)
 }
 
-export function generateCodeSnippet(opts: {
-  modelId: ModelId
-  origin: string
-  apiKey: string
-  lang: 'curl' | 'python' | 'typescript'
-  payload: Record<string, unknown>
-  files: Array<{ field: string; filename: string }>
-  isAsync: boolean
-}): string {
-  const spec = MODEL_SPECS[opts.modelId]
-  const url = `${opts.origin}${spec.endpoint}`
-  const key = opts.apiKey || 'YOUR_API_KEY'
-  const hasFiles = opts.files.length > 0
-
-  if (opts.lang === 'curl') {
-    if (hasFiles) {
-      const lines = [
-        `curl -X POST '${url}' \\`,
-        `  -H 'X-API-Key: ${escapeShellSingle(key)}' \\`,
-      ]
-      for (const f of opts.files) {
-        lines.push(`  -F '${f.field}=@${f.filename || 'sample.bin'}' \\`)
-      }
-      for (const [k, v] of Object.entries(opts.payload)) {
-        if (v === undefined || v === null || v === '') continue
-        const valStr = typeof v === 'object' ? JSON.stringify(v) : String(v)
-        lines.push(`  -F '${k}=${escapeShellSingle(valStr)}' \\`)
-      }
-      lines[lines.length - 1] = lines[lines.length - 1].replace(/ \\$/, '')
-      if (opts.isAsync) {
-        lines.push('', '# 轮询异步任务结果', `curl '${opts.origin}/api/v1/tasks/<TASK_ID>' -H 'X-API-Key: ${escapeShellSingle(key)}'`)
-      }
-      return lines.join('\n')
+// Only public model defaults enter the copyable example. Never pass the live form or connection.
+export function generateCodeSnippet(modelId: ModelId, lang: 'curl' | 'python' | 'typescript'): string {
+  const spec = MODEL_SPECS[modelId]
+  const text = spec.starters[0]?.text ?? ''
+  const { payload } = buildInferenceSubmission(
+    modelId,
+    { ...spec.defaults, text, prompt: text, sync: false },
+    { referenceImages: [], audioUrlInput: '' },
+  )
+  const audio = spec.stageKind === 'audio'
+  const fields: Record<string, string> = {}
+  if (audio) {
+    for (const [k, v] of Object.entries(payload)) {
+      if (v === undefined || v === null || v === '') continue
+      fields[k] = typeof v === 'object' ? JSON.stringify(v) : String(v)
     }
-    const out = [
-      `curl -X POST '${url}' \\`,
-      `  -H 'Content-Type: application/json' \\`,
-      `  -H 'X-API-Key: ${escapeShellSingle(key)}' \\`,
-      `  -d '${escapeShellSingle(JSON.stringify(opts.payload, null, 2))}'`,
-    ]
-    if (opts.isAsync) {
-      out.push('', '# 轮询异步任务结果', `curl '${opts.origin}/api/v1/tasks/<TASK_ID>' -H 'X-API-Key: ${escapeShellSingle(key)}'`)
-    }
-    return out.join('\n')
   }
 
-  if (opts.lang === 'python') {
+  if (lang === 'curl') {
+    const auth = `printf 'X-API-Key: %s\\n' "$API_KEY" | curl -fsS -H @-`
+    const args = audio
+      ? ["-F 'file=@sample.wav'", ...Object.entries(fields).map(([k, v]) => `--form-string '${k}=${escapeShellSingle(v)}'`)]
+      : ["-H 'Content-Type: application/json'", `-d '${escapeShellSingle(JSON.stringify(payload, null, 2))}'`]
+    return [
+      ': "${GATEWAY_URL:?}" "${API_KEY:?}"',
+      `${auth} "\${GATEWAY_URL%/}${spec.endpoint}" \\`,
+      '  ' + args.join(' \\\n  '),
+      '',
+      '# 将返回的 task_id 设为 TASK_ID，再执行以下命令查询进度',
+      `${auth} "\${GATEWAY_URL%/}/api/v1/tasks/\${TASK_ID:?}"`,
+    ].join('\n')
+  }
+
+  if (lang === 'python') {
     const lines = [
+      'import os',
       'import time',
       'import requests',
       '',
-      `BASE_URL = ${JSON.stringify(opts.origin)}`,
-      `HEADERS = {"X-API-Key": ${JSON.stringify(key)}}`,
-      '',
+      'base = os.environ["GATEWAY_URL"].rstrip("/")',
+      'headers = {"X-API-Key": os.environ["API_KEY"]}',
+      'options = dict(headers=headers, timeout=(5, 60), allow_redirects=False)',
     ]
-    if (hasFiles) {
-      const filePairs = opts.files
-        .map((f) => `  (${JSON.stringify(f.field)}, open(${JSON.stringify(f.filename || 'sample.bin')}, "rb"))`)
-        .join(',\n')
-      const dataMap: Record<string, string> = {}
-      for (const [k, v] of Object.entries(opts.payload)) {
-        if (v === undefined || v === null || v === '') continue
-        dataMap[k] = typeof v === 'object' ? JSON.stringify(v) : String(v)
-      }
+    if (audio) {
       lines.push(
-        `files = [\n${filePairs}\n]`,
-        `data = ${toPyLiteral(dataMap)}`,
-        `resp = requests.post(f"{BASE_URL}${spec.endpoint}", headers=HEADERS, files=files, data=data)`,
+        `data = ${toPyLiteral(fields)}`,
+        'with open("sample.wav", "rb") as audio:',
+        `    resp = requests.post(base + "${spec.endpoint}", files={"file": audio}, data=data, **options)`,
       )
     } else {
       lines.push(
-        `payload = ${toPyLiteral(opts.payload)}`,
-        `resp = requests.post(f"{BASE_URL}${spec.endpoint}", headers=HEADERS, json=payload)`,
+        `payload = ${toPyLiteral(payload)}`,
+        `resp = requests.post(base + "${spec.endpoint}", json=payload, **options)`,
       )
     }
-    lines.push('resp.raise_for_status()')
-    if (opts.isAsync) {
-      lines.push(
-        'task_id = resp.json()["task_id"]',
-        'while True:',
-        '    poll = requests.get(f"{BASE_URL}/api/v1/tasks/{task_id}", headers=HEADERS).json()',
-        '    if poll["status"] in ("succeeded", "failed", "cancelled"):',
-        '        print(poll)',
-        '        break',
-        '    time.sleep(2)',
-      )
-    } else {
-      lines.push('print(resp.text if resp.headers.get("content-type", "").startswith("text/") else resp.json())')
-    }
+    lines.push(
+      'resp.raise_for_status()',
+      'task_id = resp.json()["task_id"]',
+      'while True:',
+      '    resp = requests.get(f"{base}/api/v1/tasks/{task_id}", **options)',
+      '    resp.raise_for_status()',
+      '    task = resp.json()',
+      '    if task["status"] in ("succeeded", "failed", "cancelled"):',
+      '        print(task["status"])',
+      '        break',
+      '    time.sleep(2)',
+    )
     return lines.join('\n')
   }
 
   const lines = [
-    `const BASE_URL = ${JSON.stringify(opts.origin)};`,
-    `const API_KEY = ${JSON.stringify(key)};`,
+    ...(audio ? ['import { openAsBlob } from "node:fs";'] : []),
+    'const { GATEWAY_URL, API_KEY } = process.env;',
+    'if (!GATEWAY_URL || !API_KEY) throw new Error("请设置 GATEWAY_URL 和 API_KEY");',
+    'const base = GATEWAY_URL.replace(/\\/+$/, "");',
+    'const headers = { "X-API-Key": API_KEY };',
     '',
   ]
-  if (hasFiles) {
-    lines.push('const form = new FormData();')
-    for (const f of opts.files) {
-      lines.push(`form.append(${JSON.stringify(f.field)}, fileBlob, ${JSON.stringify(f.filename || 'sample.bin')});`)
+  if (audio) {
+    lines.push(
+      'const body = new FormData();',
+      'body.append("file", await openAsBlob("sample.wav"), "sample.wav");',
+    )
+    for (const [k, v] of Object.entries(fields)) {
+      lines.push(`body.append(${JSON.stringify(k)}, ${JSON.stringify(v)});`)
     }
-    for (const [k, v] of Object.entries(opts.payload)) {
-      if (v === undefined || v === null || v === '') continue
-      const valStr = typeof v === 'object' ? JSON.stringify(v) : String(v)
-      lines.push(`form.append(${JSON.stringify(k)}, ${JSON.stringify(valStr)});`)
-    }
-    lines.push(
-      '',
-      `const res = await fetch(\`\${BASE_URL}${spec.endpoint}\`, {`,
-      '  method: "POST",',
-      '  headers: { "X-API-Key": API_KEY },',
-      '  body: form,',
-      '});',
-    )
   } else {
-    lines.push(
-      `const payload = ${JSON.stringify(opts.payload, null, 2)};`,
-      '',
-      `const res = await fetch(\`\${BASE_URL}${spec.endpoint}\`, {`,
-      '  method: "POST",',
-      '  headers: { "Content-Type": "application/json", "X-API-Key": API_KEY },',
-      '  body: JSON.stringify(payload),',
-      '});',
-    )
+    lines.push(`const body = JSON.stringify(${JSON.stringify(payload, null, 2)});`)
   }
-  if (opts.isAsync) {
-    lines.push(
-      'const { task_id } = await res.json();',
-      'for (;;) {',
-      '  const poll = await fetch(`${BASE_URL}/api/v1/tasks/${task_id}`, {',
-      '    headers: { "X-API-Key": API_KEY },',
-      '  }).then((r) => r.json());',
-      '  if (["succeeded", "failed", "cancelled"].includes(poll.status)) {',
-      '    console.log(poll);',
-      '    break;',
-      '  }',
-      '  await new Promise((r) => setTimeout(r, 2000));',
-      '}',
-    )
-  } else {
-    lines.push('console.log(await res.json());')
-  }
+  lines.push(
+    `const res = await fetch(base + "${spec.endpoint}", {`,
+    '  method: "POST", body, redirect: "error",',
+    audio ? '  headers,' : '  headers: { ...headers, "Content-Type": "application/json" },',
+    '});',
+    'if (!res.ok) throw new Error(`HTTP ${res.status}`);',
+    'const { task_id } = await res.json();',
+    'for (;;) {',
+    '  const poll = await fetch(`${base}/api/v1/tasks/${task_id}`, { headers, redirect: "error" });',
+    '  if (!poll.ok) throw new Error(`HTTP ${poll.status}`);',
+    '  const task = await poll.json();',
+    '  if (["succeeded", "failed", "cancelled"].includes(task.status)) {',
+    '    console.log(task.status);',
+    '    break;',
+    '  }',
+    '  await new Promise((r) => setTimeout(r, 2000));',
+    '}',
+  )
   return lines.join('\n')
 }

@@ -267,6 +267,48 @@ async function openVueApp(t, state, startPath = "/", viewport = { width: 1440, h
 
 const ARROW_RE = /[→←↑↓▶▼▾▸◄►]/;
 
+test("Legacy URL keys are discarded and copyable examples contain only public input", async (t) => {
+  const start = "/models/hy_mt3?keep=1&api_key=query&api_key=second#api_key=fragment&tab=docs";
+  const page = await openVueApp(t, buildDefaultState(), start);
+  const storageKey = "ai_studio_gateway_api_key";
+  const auth = page.getByTestId("topbar-auth-pill");
+  await auth.waitFor();
+  assert.equal(page.url(), "http://gateway.test/models/hy_mt3?keep=1#tab=docs");
+  assert.equal(await page.evaluate((k) => localStorage.getItem(k), storageKey), null);
+
+  const key = require("node:crypto").randomUUID();
+  await auth.click();
+  await page.locator('.auth-dialog input[type="password"]').fill(key);
+  const base = page.locator('.auth-dialog input[type="text"]');
+  await base.fill("https://gateway.test/?api_key=example");
+  await page.getByRole("button", { name: "保存连接" }).click();
+  assert.equal(await page.evaluate((k) => localStorage.getItem(k), storageKey), null);
+  await base.fill("");
+  await page.getByRole("button", { name: "保存连接" }).click();
+
+  const health = page.waitForRequest("**/api/v1/system/health*");
+  await page.goto("http://gateway.test" + start);
+  await auth.waitFor();
+  assert.equal((await health).headers()["x-api-key"], key);
+  assert.equal(await page.evaluate((k) => localStorage.getItem(k), storageKey), key);
+  assert.ok(!page.url().includes("api_key"));
+  const privateInput = "private input https://example.invalid/media?sig=private-link";
+  await page.locator('[data-testid="composer-dock"] textarea').fill(privateInput);
+  for (const id of ["hy_mt3", ...MODEL_IDS.filter((m) => m !== "hy_mt3")]) {
+    if (id !== "hy_mt3") await page.goto("http://gateway.test/models/" + id);
+    await page.getByRole("button", { name: "API 文档", exact: true }).click();
+    for (const lang of ["cURL", "Python", "TypeScript"]) {
+      await page.getByRole("button", { name: lang, exact: true }).click();
+      const snippet = await page.locator(".api-doc-scroll .md-code-block pre").first().textContent();
+      assert.ok(snippet.includes("API_KEY") && snippet.includes("GATEWAY_URL"));
+      assert.ok(!snippet.includes(key) && !snippet.includes("private-link") && !snippet.includes("gateway.test"));
+      if (["qwen3_asr", "qwen3_aligner", "bs_roformer"].includes(id)) {
+        assert.match(snippet, /sample\.wav/);
+      }
+    }
+  }
+});
+
 test("Global 56px TopBar, 92px Rail, 0px card shift, failed outline, hover-red delete, and L4 device_bytes tooltip", async (t) => {
   const state = buildDefaultState();
   const page = await openVueApp(t, state, "/");

@@ -1,12 +1,12 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import {
-  bootstrapAuthFromUrl,
   getStoredApiKey,
   getStoredBaseUrl,
   resolveOrigin,
   setStoredApiKey,
   setStoredBaseUrl,
+  validBaseUrl,
 } from '@/api/client'
 
 export interface ToastItem {
@@ -16,10 +16,8 @@ export interface ToastItem {
 }
 
 export const useConnectionStore = defineStore('connection', () => {
-  bootstrapAuthFromUrl()
-
-  const apiKey = ref<string>(getStoredApiKey())
   const baseUrl = ref<string>(getStoredBaseUrl())
+  const apiKey = ref<string>(getStoredApiKey())
   const authError = ref<boolean>(false)
   const offlineError = ref<string>('')
   const showAuthModal = ref<boolean>(false)
@@ -48,7 +46,11 @@ export const useConnectionStore = defineStore('connection', () => {
     }, durationMs)
   }
 
-  function saveConnection(newKey: string, newBaseUrl: string): void {
+  function saveConnection(newKey: string, newBaseUrl: string): boolean {
+    if (!validBaseUrl(newBaseUrl)) {
+      notify('请填写不含账号、密码、查询参数和片段的 HTTP(S) 网关地址，或留空使用同源地址', 'err')
+      return false
+    }
     setStoredApiKey(newKey)
     setStoredBaseUrl(newBaseUrl)
     apiKey.value = getStoredApiKey()
@@ -57,6 +59,7 @@ export const useConnectionStore = defineStore('connection', () => {
     offlineError.value = ''
     showAuthModal.value = false
     notify('网关连接凭证已保存', 'ok')
+    return true
   }
 
   function markUnauthorized(): void {

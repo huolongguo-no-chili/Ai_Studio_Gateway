@@ -150,7 +150,7 @@ with open(log_file, "ab") as lf:
         stdout=lf,
         stderr=subprocess.STDOUT,
         creationflags=flags,
-        env=os.environ.copy(),
+        env={**os.environ, "DATABASE_DIRECT_URL": ""},
     )
 print(proc.pid)
 '@

@@ -1,12 +1,63 @@
 """Exercise Colab supervision decisions using local fixtures only."""
 
 import contextlib
+import io
 import os
+from pathlib import Path
 import signal
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from app.config import Settings
+from app.core.local_access import child_environment, configure_local_key
 from scripts import colab_runtime as runtime
+
+
+class CredentialTests(unittest.TestCase):
+    def test_auxiliary_processes_cannot_inherit_gateway_credentials(self):
+        with patch.dict(os.environ, API_KEY="x" * 40, DATABASE_URL="runtime", DATABASE_DIRECT_URL="admin",
+                        AI_STUDIO_BOOT_ID="test-boot"):
+            env = child_environment()
+            self.assertEqual(env["AI_STUDIO_BOOT_ID"], "test-boot")
+            self.assertTrue({"API_KEY", "DATABASE_URL", "DATABASE_DIRECT_URL"}.isdisjoint(env))
+            direct = "postgresql://fixture.invalid/migration"
+            with patch.object(runtime.subprocess, "run") as run:
+                runtime._ensure_db_migrated({"DATABASE_DIRECT_URL": direct})
+                run.assert_called_once()
+                migration = run.call_args.kwargs["env"]
+                self.assertEqual(migration["DATABASE_DIRECT_URL"], direct)
+                self.assertTrue({"API_KEY", "DATABASE_URL"}.isdisjoint(migration))
+            self.assertEqual(os.environ["DATABASE_URL"], "runtime")
+
+    def test_public_or_malformed_keys_are_rejected_without_echoing(self):
+        template = "your-" + str(32) + "-chars-minimum-admin-api-key"
+        for invalid in ("short", template, template.upper(), " " * 40, "x" * 32 + "\nheader", "非" * 40):
+            with patch.dict(os.environ, API_KEY=invalid):
+                for load in (Settings, runtime._runtime_key, lambda: configure_local_key("127.0.0.1")):
+                    with self.assertRaises(ValueError) as exc:
+                        load()
+                    self.assertNotIn(invalid, str(exc.exception))
+
+    def test_generated_key_is_private_reused_and_checked_on_read(self):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(runtime, "STATE", Path(folder)),
+            patch.dict(os.environ, API_KEY=""),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            with self.assertRaises(FileNotFoundError):
+                runtime._runtime_key()
+            generated = runtime._runtime_key(provision=True)
+            self.assertGreaterEqual(len(generated), 32)
+            self.assertEqual(runtime._runtime_key(), generated)
+            self.assertEqual(runtime._runtime_key(provision=True), generated)
+            self.assertNotIn(generated, output.getvalue())
+            (Path(folder) / "admin.key").write_text("short", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                runtime._runtime_key(provision=True)
+            with self.assertRaises(ValueError):
+                runtime._runtime_key()
 
 
 class RuntimeOwnershipTests(unittest.TestCase):

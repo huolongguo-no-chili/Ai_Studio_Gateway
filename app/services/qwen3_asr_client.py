@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 from collections import deque
 import json
-import os
 import queue
 import logging
 import shutil
@@ -22,6 +21,7 @@ from app.workers.owned_process import owned_command
 
 from app.config import settings
 from app.core.engine_process import run_media_command
+from app.core.local_access import child_environment
 from app.core.media import cleanup_temp_files, resolve_media_source
 from app.core.model_cache import disk_sync_manager
 from app.core.subtitles import group_timestamps_to_segments, render_srt, render_vtt
@@ -155,7 +155,7 @@ class Qwen3IsolatedClient:
             text=True,
             encoding="utf8",
             env={
-                **os.environ,
+                **child_environment(),
                 "HF_HUB_OFFLINE": "1",
                 "TRANSFORMERS_OFFLINE": "1",
                 "PYTHONIOENCODING": "utf-8",

@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Keep credentials out of package installers, build scripts and diagnostic tools.
+declare +x migration_url="${DATABASE_DIRECT_URL:-}"
+unset API_KEY DATABASE_URL DATABASE_DIRECT_URL
+
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 COMFY_DIR="${COMFY_DIR:-/content/ComfyUI}"
 ASR_VENV="${ASR_VENV:-/content/asr_venv}"
@@ -32,8 +36,8 @@ if command -v npm >/dev/null 2>&1; then
   python3 "${APP_DIR}/scripts/ensure_frontend.py"
 fi
 
-if [ -n "${DATABASE_DIRECT_URL:-}" ]; then
-  (cd "${APP_DIR}" && alembic upgrade head)
+if [ -n "${migration_url}" ]; then
+  (cd "${APP_DIR}" && DATABASE_DIRECT_URL="${migration_url}" alembic upgrade head)
 fi
 
 echo "[6/6] 安装 Cloudflare Tunnel 客户端..."

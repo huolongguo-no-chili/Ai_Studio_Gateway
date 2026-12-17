@@ -21,6 +21,7 @@ from app.workers.owned_process import owned_command
 
 from app.config import settings
 from app.core import mountinfo
+from app.core.local_access import child_environment
 from app.errors import GatewayError
 from app.schemas.common import DiskSyncStatus
 from app.workers.disk_transfer import (
@@ -475,6 +476,7 @@ class ModelDiskSyncManager:
                 text=True,
                 encoding="utf8",
                 cwd=settings.app_root,
+                env=child_environment(),
                 start_new_session=os.name == "posix",
             )
             inbox = queue.Queue()
