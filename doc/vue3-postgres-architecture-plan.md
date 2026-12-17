@@ -1,6 +1,6 @@
 # AI Studio Gateway 前后端分离（Vue 3）与 PostgreSQL 统一规范化方案
 
-> **目标定位**：将现有 4200+ 行耦合原生 JS 前端与临时 SQLite 架构，升级为 **Vue 3 + TypeScript + Vite 独立前端工程** 与 **海外免费 PostgreSQL（Supabase 美东 `us-east-1` 已就绪）结构化持久层**。本方案在深度排查现有前后端代码病灶的基础上，坚持**「克制反过拟合、布局零抖动零外滚、跨模型模块高度统一」**三大工程准则。
+> **历史设计记录**　本文记录从原生 JavaScript 前端迁移到 Vue 3、引入 PostgreSQL 任务存储时的设计与实施计划。当前部署请使用 [Colab 部署手册](colab.md)，接口行为见 [REST API 调用手册](api.md)。
 
 ---
 
@@ -23,7 +23,7 @@
 ### 2.1 成熟开源技术栈选型
 参照 `tiangolo/full-stack-fastapi-template` 与 `create-vue` 官方最佳实践：
 
-- **海外免费 PostgreSQL（已开通就绪）**：Supabase 美东 `us-east-1`（PostgreSQL 17，项目 `<project_ref>`），通过 IPv4 Supavisor 连接池直通，与 Colab 北美机房延迟仅 5~20ms。
+- **PostgreSQL 17** 通过 Supavisor IPv4 连接池接入。部署者根据自己的运行区域和网络情况选择数据库实例。
 - **后端数据层**：`SQLAlchemy 2.0 (Mapped 强类型注解)` + `psycopg[binary]>=3.2`（配置 `prepare_threshold=None`、`pool_pre_ping=True` 原生兼容 Supavisor `6543` 事务连接池，完美适配现有 `ThreadPoolExecutor` GPU 工作线程，无跨事件循环死锁） + `Alembic`。
 - **前端工程层**：`Vue 3.5 (<script setup>)` + `TypeScript` + `Vite 6` + `Pinia` + `Vue Router 4`。不捆绑臃肿第三方组件库，100% 原生继承并提纯现有 Google Gemini / Material 3 蓝白灰 CSS 变量体系。
 
@@ -174,12 +174,13 @@ frontend/
 
 ---
 
-## 5. PostgreSQL 云端数据库现状（Phase 1-1 已完成就绪）
+## 5. PostgreSQL 验收记录（Phase 1-1）
 
-海外免费数据库已在 Supabase 美东区（`us-east-1`，项目 `<project_ref>`）实机建好并通过双端口 TLS + SCRAM-SHA-256 读写验收：
+当时的测试实例通过了 TLS 和 SCRAM-SHA-256 读写验收。新部署需自行准备数据库，按[迁移步骤](colab.md#保留任务历史)初始化。
+
 - 已就绪表：`public.gateway_nodes`、`public.inference_tasks`（含物理防大体积 Base64/二进制 `CHECK` 约束与 6 个复合/部分索引）、`public.task_timeline_events`（含级联删除与 `(task_id, seq)` 唯一索引）；
 - 安全策略：全部开启 RLS，封锁公开匿名访问，仅授权最小权限角色 `gateway_app` 通过 IPv4 连接池访问；
-- 本机私有连接配置已备份于 `~/.ai-studio-gateway/database.env`（不入 Git 仓库）。
+- 连接凭据在仓库外单独管理。
 
 ---
 
