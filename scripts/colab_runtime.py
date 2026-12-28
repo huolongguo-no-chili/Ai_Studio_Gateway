@@ -278,6 +278,13 @@ def deploy():
             wait_ready(tunnel, record, url, 75)
             record["public_origin"] = url
             save(record)
+            with contextlib.suppress(requests.RequestException):
+                requests.get(
+                    base + "/api/v1/system/ready",
+                    headers={"X-API-Key": key},
+                    timeout=(2, 5),
+                    allow_redirects=False,
+                )
             print(f"控制台 {url}/  ·  boot {record['boot']}  ·  {record['commit'][:12]}", flush=True)
         except BaseException:
             stop(record)

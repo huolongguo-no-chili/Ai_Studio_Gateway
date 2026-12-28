@@ -9,13 +9,13 @@ APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 COMFY_DIR="${COMFY_DIR:-/content/ComfyUI}"
 ASR_VENV="${ASR_VENV:-/content/asr_venv}"
 
-echo "[1/5] 记录 GPU 环境..."
+echo "[1/6] 记录 GPU 环境..."
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
 
-echo "[2/5] 安装 uv 与主服务 Python 3.13 依赖..."
+echo "[2/6] 安装 uv 与主服务 Python 3.13 依赖..."
 pip install -q -U uv
 
-echo "[3/5] 安装固定版本 ComfyUI 与受管权重节点..."
+echo "[3/6] 安装固定版本 ComfyUI 与受管权重节点..."
 COMFY_REV=237920dcce5b5c100e91789f9058c486ceeb60cc
 if [ ! -d "${COMFY_DIR}/.git" ]; then
   git clone --no-checkout --filter=blob:none https://github.com/Comfy-Org/ComfyUI.git "${COMFY_DIR}"

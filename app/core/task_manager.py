@@ -130,6 +130,7 @@ class TaskManager:
         self._max_workers = max_workers
         self._closed = False
         self._boot_id: str = os.getenv("AI_STUDIO_BOOT_ID") or uuid.uuid4().hex
+        self._synced_public_origin: Optional[str] = None
         self._engine: Optional[Engine] = None
         self._repo: Optional[TaskRepository] = None
         self._is_postgres: bool = False
@@ -167,6 +168,7 @@ class TaskManager:
                 self._closed = False
             if boot_id:
                 self._boot_id = boot_id
+            self._synced_public_origin = None
             self._active.clear()
             if self._engine is not None:
                 try:
@@ -209,6 +211,7 @@ class TaskManager:
         """在网关启动时登记或刷新当前算力实例节点元数据。"""
         with self._lock:
             self._boot_id = boot_id
+            self._synced_public_origin = public_origin or None
         repo = self._ensure_repo()
         repo.register_node(
             boot_id=boot_id,
@@ -219,6 +222,26 @@ class TaskManager:
             app_version=app_version,
             git_commit=git_commit,
         )
+
+    def sync_public_origin(self, origin: Optional[str] = None) -> Optional[str]:
+        """当 Colab 隧道在网关启动后才就绪时，按需将最新公网地址同步写入 gateway_nodes.public_origin。"""
+        from app.auth import public_origin as resolve_public_origin
+
+        resolved = (origin if origin is not None else resolve_public_origin()).strip().rstrip("/")
+        if not resolved:
+            return None
+        with self._lock:
+            if resolved == self._synced_public_origin or self._repo is None:
+                return resolved
+            boot_id = self._boot_id
+            repo = self._repo
+        try:
+            repo.update_node_public_origin(boot_id, resolved)
+            with self._lock:
+                self._synced_public_origin = resolved
+        except Exception:
+            logger.warning("同步节点公网地址失败 (%s)", boot_id, exc_info=True)
+        return resolved
 
     def _sweep_local_staging(self) -> None:
         """网关启动时清理上一次进程遗留的本地临时暂存目录与未完成发布的 .part 文件。"""
@@ -958,6 +981,7 @@ class TaskManager:
                     pass
             self._engine = None
             self._repo = None
+            self._synced_public_origin = None
             self._active.clear()
             self._closed = True
 

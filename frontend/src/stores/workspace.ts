@@ -312,7 +312,24 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (task && isActive(task)) await cancelOwnedTask(modelId, task)
   }
 
+  function revokeUnusedBlobUrl(url?: string | null): void {
+    if (!url || !url.startsWith('blob:')) return
+    for (const mid of MODEL_ORDER) {
+      const bag = media[mid]
+      if (
+        bag.firstFrame?.previewUrl === url ||
+        bag.lastFrame?.previewUrl === url ||
+        bag.audioEntry?.previewUrl === url ||
+        bag.referenceImages.some((item) => item.previewUrl === url)
+      ) {
+        return
+      }
+    }
+    URL.revokeObjectURL(url)
+  }
+
   function pipeImageToMiniMaxFirstFrame(imageUrl: string, filename: string): void {
+    const prevUrl = media.minimax_h3.firstFrame?.previewUrl
     const entry: LocalMediaEntry = {
       id: `pipe_${Date.now()}`,
       urlRef: imageUrl,
@@ -320,6 +337,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       name: filename || 'flux_reference.png',
     }
     media.minimax_h3.firstFrame = entry
+    revokeUnusedBlobUrl(prevUrl)
   }
 
   function pipeImageToFluxReference(imageUrl: string, filename: string): void {
@@ -339,11 +357,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   function pipeAsrToAligner(text: string): void {
     forms.qwen3_aligner.text = text
+    const prevUrl = media.qwen3_aligner.audioEntry?.previewUrl
     if (media.qwen3_asr.audioEntry) {
       media.qwen3_aligner.audioEntry = media.qwen3_asr.audioEntry
     } else if (media.qwen3_asr.audioUrlInput) {
       media.qwen3_aligner.audioUrlInput = media.qwen3_asr.audioUrlInput
     }
+    revokeUnusedBlobUrl(prevUrl)
   }
 
   function openTaskDetail(taskId: string): void {
@@ -367,6 +387,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     recoverActiveTasks,
     runModel,
     stopActiveTask,
+    revokeUnusedBlobUrl,
     pipeImageToMiniMaxFirstFrame,
     pipeImageToFluxReference,
     pipeTextToTranslator,

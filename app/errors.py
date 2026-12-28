@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+
+logger = logging.getLogger("gateway.errors")
 
 
 def sanitize_details(details: Optional[Any]) -> Optional[Any]:
@@ -97,11 +100,12 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def handle_unexpected_error(_request: Request, exc: Exception) -> JSONResponse:
+        logger.exception("未捕获的服务器内部异常: %s", exc.__class__.__name__)
         return JSONResponse(
             status_code=500,
             content=format_error_body(
                 code="internal_error",
-                message=str(exc) or "服务器内部错误",
-                details={"type": exc.__class__.__name__},
+                message="服务器内部错误，请查看网关日志",
+                details=None,
             ),
         )

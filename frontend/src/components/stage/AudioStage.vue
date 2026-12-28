@@ -67,15 +67,21 @@ watch(
 )
 
 function onPickedAudio(entries: LocalMediaEntry[]): void {
-  if (entries[0]) {
-    mBag.value.audioEntry = entries[0]
-    mBag.value.audioUrlInput = entries[0].urlRef || ''
+  const [picked, ...dropped] = entries
+  if (picked) {
+    const prevUrl = mBag.value.audioEntry?.previewUrl
+    mBag.value.audioEntry = picked
+    mBag.value.audioUrlInput = picked.urlRef || ''
+    ws.revokeUnusedBlobUrl(prevUrl)
   }
+  for (const item of dropped) ws.revokeUnusedBlobUrl(item.previewUrl)
 }
 
 function clearAudio(): void {
+  const prevUrl = mBag.value.audioEntry?.previewUrl
   mBag.value.audioEntry = null
   mBag.value.audioUrlInput = ''
+  ws.revokeUnusedBlobUrl(prevUrl)
 }
 
 function downloadSubtitles(content: string, ext: 'srt' | 'vtt' | 'txt'): void {

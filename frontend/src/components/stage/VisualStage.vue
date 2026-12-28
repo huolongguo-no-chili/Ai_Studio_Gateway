@@ -47,24 +47,54 @@ const videoUrl = computed(() => {
 })
 
 function onPickFirstFrame(entries: LocalMediaEntry[]): void {
-  if (entries[0]) mBag.value.firstFrame = entries[0]
+  const [picked, ...dropped] = entries
+  if (picked) {
+    const prevUrl = mBag.value.firstFrame?.previewUrl
+    mBag.value.firstFrame = picked
+    ws.revokeUnusedBlobUrl(prevUrl)
+  }
+  for (const item of dropped) ws.revokeUnusedBlobUrl(item.previewUrl)
+}
+
+function clearFirstFrame(): void {
+  const prevUrl = mBag.value.firstFrame?.previewUrl
+  mBag.value.firstFrame = null
+  ws.revokeUnusedBlobUrl(prevUrl)
 }
 
 function onPickLastFrame(entries: LocalMediaEntry[]): void {
-  if (entries[0]) mBag.value.lastFrame = entries[0]
+  const [picked, ...dropped] = entries
+  if (picked) {
+    const prevUrl = mBag.value.lastFrame?.previewUrl
+    mBag.value.lastFrame = picked
+    ws.revokeUnusedBlobUrl(prevUrl)
+  }
+  for (const item of dropped) ws.revokeUnusedBlobUrl(item.previewUrl)
+}
+
+function clearLastFrame(): void {
+  const prevUrl = mBag.value.lastFrame?.previewUrl
+  mBag.value.lastFrame = null
+  ws.revokeUnusedBlobUrl(prevUrl)
 }
 
 function onPickRefs(entries: LocalMediaEntry[]): void {
   const remain = 10 - mBag.value.referenceImages.length
   if (remain <= 0) {
+    for (const item of entries) ws.revokeUnusedBlobUrl(item.previewUrl)
     conn.notify('参考图最多支持 10 张', 'warn')
     return
   }
-  mBag.value.referenceImages.push(...entries.slice(0, remain))
+  const accepted = entries.slice(0, remain)
+  const dropped = entries.slice(remain)
+  mBag.value.referenceImages.push(...accepted)
+  for (const item of dropped) ws.revokeUnusedBlobUrl(item.previewUrl)
 }
 
 function removeRef(id: string): void {
+  const target = mBag.value.referenceImages.find((r) => r.id === id)
   mBag.value.referenceImages = mBag.value.referenceImages.filter((r) => r.id !== id)
+  ws.revokeUnusedBlobUrl(target?.previewUrl)
 }
 
 function sendToMiniMax(url: string, filename: string): void {
@@ -133,7 +163,7 @@ function handlePrimaryAction(): void {
               />
               <span v-if="mBag.firstFrame" class="chip-preview">
                 <img v-if="mBag.firstFrame.previewUrl" :src="mBag.firstFrame.previewUrl" alt="" class="chip-thumb" />
-                <button type="button" class="clear-tag" @click="mBag.firstFrame = null">移除</button>
+                <button type="button" class="clear-tag" @click="clearFirstFrame">移除</button>
               </span>
             </div>
 
@@ -146,7 +176,7 @@ function handlePrimaryAction(): void {
               />
               <span v-if="mBag.lastFrame" class="chip-preview">
                 <img v-if="mBag.lastFrame.previewUrl" :src="mBag.lastFrame.previewUrl" alt="" class="chip-thumb" />
-                <button type="button" class="clear-tag" @click="mBag.lastFrame = null">移除</button>
+                <button type="button" class="clear-tag" @click="clearLastFrame">移除</button>
               </span>
             </div>
           </div>

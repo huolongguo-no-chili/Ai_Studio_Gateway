@@ -31,12 +31,13 @@ def verify_api_key(request: Request):
 
 
 def public_origin():
-    origin = os.getenv("AI_STUDIO_PUBLIC_ORIGIN", "").rstrip("/")
+    origin = os.getenv("AI_STUDIO_PUBLIC_ORIGIN", "").strip().rstrip("/")
     if not origin and (file := os.getenv("AI_STUDIO_PUBLIC_ORIGIN_FILE")):
         try:
             record = json.loads(Path(file).read_bytes())
             if record.get("boot") == os.getenv("AI_STUDIO_BOOT_ID"):
-                origin = record.get("public_origin", "")
+                raw_origin = record.get("public_origin")
+                origin = str(raw_origin).strip().rstrip("/") if raw_origin else ""
         except (OSError, ValueError):
             pass
     parsed = urlsplit(origin)

@@ -1452,3 +1452,123 @@ class ReviewerRegressionTests(unittest.TestCase):
         fresh_after_pull, h2 = ensure_frontend.is_frontend_up_to_date(fake_repo)
         self.assertNotEqual(h1, h2)
         self.assertFalse(fresh_after_pull, "源码更新后即使 dist/index.html 存在也必须触发重编")
+
+    def test_16_public_origin_trailing_slash_and_late_node_sync(self):
+        from sqlalchemy import select
+        from app.auth import public_origin
+        from app.core.task_manager import TaskManager
+        from app.db.models import GatewayNode
+        from app.routers import system
+
+        origin_file = self.root / "processes.json"
+        boot = "colab_late_origin_boot"
+        # 1) 旧 boot 记录不能被误读
+        origin_file.write_text(
+            json.dumps({"boot": "stale_boot", "public_origin": "https://old.trycloudflare.com/"}),
+            encoding="utf-8",
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "AI_STUDIO_PUBLIC_ORIGIN": "",
+                "AI_STUDIO_PUBLIC_ORIGIN_FILE": str(origin_file),
+                "AI_STUDIO_BOOT_ID": boot,
+            },
+        ):
+            self.assertEqual(public_origin(), "")
+
+            # 2) Colab 启动顺序：先写入无 public_origin 的节点记录，再由隧道写回带末尾斜杠的地址
+            origin_file.write_text(json.dumps({"boot": boot}), encoding="utf-8")
+            ledger_db = self.root / "late_origin.sqlite3"
+            tm = TaskManager()
+            self.addCleanup(tm.shutdown)
+            tm.open_ledger(
+                ledger_db,
+                boot_id=boot,
+                node_info=dict(gpu_name="L4", vram_total_gb=22.5, ram_total_gb=53.0, public_origin=None),
+            )
+            origin_file.write_text(
+                json.dumps({"boot": boot, "public_origin": "https://fresh-node.trycloudflare.com/"}),
+                encoding="utf-8",
+            )
+            self.assertEqual(public_origin(), "https://fresh-node.trycloudflare.com")
+
+            with (
+                TestClient(app, base_url="https://fixture.test") as client,
+                patch.object(system, "task_manager", tm),
+            ):
+                resp = client.get("/api/v1/system/ready", headers=self.headers)
+                self.assertEqual(resp.status_code, 200)
+
+            with tm._ensure_repo()._session_factory() as session:
+                node = session.scalar(select(GatewayNode).where(GatewayNode.boot_id == boot))
+                self.assertIsNotNone(node)
+                self.assertEqual(node.public_origin, "https://fresh-node.trycloudflare.com")
+
+    def test_17_remote_media_url_blocks_ssrf_and_redirects(self):
+        from unittest.mock import MagicMock
+        from app.core.media import resolve_media_source
+
+        blocked_urls = (
+            "http://127.0.0.1:8188/prompt",
+            "http://localhost:8000/api/v1/system/health",
+            "http://169.254.169.254/computeMetadata/v1/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://[::1]:8188/system_stats",
+            "http://10.0.0.8/private.png",
+            "http://[::ffff:127.0.0.1]/loopback.png",
+            "http://user:pass@93.184.216.34/secret.png",
+        )
+        with patch("app.core.media.requests.get") as mock_get:
+            for bad_url in blocked_urls:
+                with self.subTest(url=bad_url), self.assertRaises(GatewayError) as ctx:
+                    resolve_media_source(bad_url, ".png")
+                self.assertEqual(ctx.exception.code, "invalid_media_url")
+            mock_get.assert_not_called()
+
+        # 公网地址 302 跳转至 GCP 元数据服务时必须在第二跳阻断
+        redirect_resp = MagicMock(status_code=302, headers={"location": "http://169.254.169.254/latest"})
+        with (
+            patch("app.core.media.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]),
+            patch("app.core.media.requests.get", return_value=redirect_resp) as mock_get,
+        ):
+            with self.assertRaises(GatewayError) as ctx:
+                resolve_media_source("https://media.example.com/start.png", ".png")
+            self.assertEqual(ctx.exception.code, "invalid_media_url")
+            self.assertEqual(mock_get.call_count, 1)
+            self.assertFalse(mock_get.call_args.kwargs["allow_redirects"])
+            redirect_resp.close.assert_called_once()
+
+        # 合法公网地址正常流式下载
+        ok_resp = MagicMock(status_code=200, headers={"content-type": "image/png"})
+        ok_resp.iter_content.return_value = [b"\x89PNG\r\n\x1a\nOK"]
+        with (
+            patch("app.core.media.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]),
+            patch("app.core.media.requests.get", return_value=ok_resp) as mock_get,
+        ):
+            saved = Path(resolve_media_source("https://media.example.com/ok.png", ".png"))
+            try:
+                self.assertTrue(saved.is_file())
+                self.assertEqual(saved.read_bytes(), b"\x89PNG\r\n\x1a\nOK")
+                self.assertEqual(mock_get.call_args.kwargs["headers"]["User-Agent"], "AI-Studio-Gateway/5.0")
+            finally:
+                saved.unlink(missing_ok=True)
+
+    def test_18_unexpected_error_response_is_sanitized(self):
+        from fastapi import FastAPI
+        from app.errors import register_exception_handlers
+
+        mini = FastAPI()
+        register_exception_handlers(mini)
+
+        @mini.get("/boom")
+        async def boom():
+            raise RuntimeError("internal-secret-diagnostic-detail")
+
+        with TestClient(mini, raise_server_exceptions=False) as client:
+            resp = client.get("/boom")
+            self.assertEqual(resp.status_code, 500)
+            body = resp.json()
+            self.assertEqual(body["error"]["code"], "internal_error")
+            self.assertIsNone(body["error"]["details"])
+            self.assertNotIn("internal-secret-diagnostic-detail", resp.text)

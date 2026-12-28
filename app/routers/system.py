@@ -52,6 +52,7 @@ async def ping():
 
 @router.get("/system/ready", dependencies=[Depends(verify_api_key)])
 async def readiness():
+    await run_in_threadpool(task_manager.sync_public_origin)
     return {
         "status": "ok",
         "boot_id": BOOT_ID,
@@ -65,6 +66,7 @@ async def system_health(
     refresh: bool = Query(default=False, description="是否跳过微缓存强制读取实时显存/内存"),
 ) -> Dict[str, Any]:
     """查询 GPU 显存、系统内存（RAM）、驻留模型、后台装卸进度与任务队列实时状态。"""
+    await run_in_threadpool(task_manager.sync_public_origin)
     snap = await run_in_threadpool(vram_manager.get_status_snapshot, refresh)
     q = await run_in_threadpool(task_manager.queue_metrics)
     return {
@@ -161,7 +163,10 @@ def _collect_models_list(force_disk_refresh: bool) -> Dict[str, Any]:
 
 @router.get("/system/models", response_model=ModelsListResponse, dependencies=[Depends(verify_api_key)])
 async def list_models(
-    refresh: bool = Query(default=False, description="是否跳过 60s 磁盘缓存重新扫描云盘权重"),
+    refresh: bool = Query(
+        default=False,
+        description="是否触发后台扫描云盘权重（受 60s FUSE 防阻塞节流保护）并强制复核本地 SSD 清单与物理驻留态",
+    ),
 ) -> Dict[str, Any]:
     """返回全部 6 个模型的元数据、磁盘落盘状态与显存/内存驻留状态（不阻塞主事件循环）。"""
     return await run_in_threadpool(_collect_models_list, refresh)

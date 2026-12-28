@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import base64
 import binascii
+import ipaddress
 import json
 import mimetypes
 import os
 import re
+import socket
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Type, TypeVar
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 from fastapi import Request
@@ -128,6 +130,94 @@ async def save_upload_file(upload: StarletteUploadFile, default_ext: str) -> str
     return str(dst)
 
 
+_MAX_REMOTE_REDIRECTS = 5
+_BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal")
+_BLOCKED_HOSTNAMES = frozenset({"localhost", "metadata.google.internal", "metadata"})
+
+
+def _is_public_ip(raw_ip: str) -> bool:
+    addr = ipaddress.ip_address(raw_ip.split("%", 1)[0])
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return (
+        addr.is_global
+        and not addr.is_multicast
+        and not addr.is_private
+        and not addr.is_loopback
+        and not addr.is_link_local
+        and not addr.is_reserved
+        and not addr.is_unspecified
+    )
+
+
+def _validate_remote_url(url: str) -> None:
+    """校验远程媒体 URL，阻断回环、内网与云元数据地址（防止 SSRF 探测本机引擎或 GCP 元数据）。"""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise GatewayError("invalid_media_url", "远程媒体链接必须为有效的 http(s) 地址", status_code=400)
+    if parsed.username or parsed.password:
+        raise GatewayError("invalid_media_url", "远程媒体链接不允许包含账号或密码", status_code=400)
+    host = parsed.hostname.rstrip(".").lower()
+    if host in _BLOCKED_HOSTNAMES or host.endswith(_BLOCKED_HOST_SUFFIXES):
+        raise GatewayError("invalid_media_url", "禁止拉取本机、内网或云元数据地址", status_code=400)
+    try:
+        ip_literal = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        ip_literal = None
+    if ip_literal is not None:
+        if not _is_public_ip(host):
+            raise GatewayError("invalid_media_url", "禁止拉取本机、内网或云元数据地址", status_code=400)
+        return
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise GatewayError("media_download_failed", f"无法解析远程媒体域名: {exc}", status_code=400) from exc
+    if not infos:
+        raise GatewayError("media_download_failed", "远程媒体域名未解析到有效地址", status_code=400)
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr or not _is_public_ip(str(sockaddr[0])):
+            raise GatewayError("invalid_media_url", "禁止拉取本机、内网或云元数据地址", status_code=400)
+
+
+def _open_remote_media_stream(url: str) -> Tuple[requests.Response, str]:
+    """逐跳校验重定向目标并打开远程媒体下载流。"""
+    current_url = url
+    for _ in range(_MAX_REMOTE_REDIRECTS + 1):
+        _validate_remote_url(current_url)
+        try:
+            resp = requests.get(
+                current_url,
+                stream=True,
+                timeout=settings.request_download_timeout,
+                headers={"User-Agent": "AI-Studio-Gateway/5.0"},
+                allow_redirects=False,
+            )
+        except requests.RequestException as exc:
+            raise GatewayError(
+                code="media_download_failed",
+                message=f"下载远程媒体失败: {exc}",
+                status_code=400,
+            ) from exc
+        if 300 <= resp.status_code < 400 and resp.headers.get("location"):
+            next_url = urljoin(current_url, resp.headers["location"].strip())
+            resp.close()
+            current_url = next_url
+            continue
+        try:
+            resp.raise_for_status()
+        except requests.RequestException as exc:
+            resp.close()
+            raise GatewayError(
+                code="media_download_failed",
+                message=f"下载远程媒体失败: {exc}",
+                status_code=400,
+            ) from exc
+        return resp, current_url
+    raise GatewayError("media_download_failed", "远程媒体重定向次数过多", status_code=400)
+
+
 def resolve_media_source(source: str, default_ext: str, task_id=None) -> str:
     """
     解析公网 URL、本地临时文件路径或 Base64 / Data URI 为本地临时文件路径。
@@ -154,20 +244,7 @@ def resolve_media_source(source: str, default_ext: str, task_id=None) -> str:
     # 2. HTTP / HTTPS URL
     if value.startswith("http://") or value.startswith("https://"):
         settings.ensure_runtime_dirs()
-        try:
-            resp = requests.get(
-                value,
-                stream=True,
-                timeout=settings.request_download_timeout,
-                headers={"User-Agent": "AI-Studio-Gateway/4"},
-            )
-            resp.raise_for_status()
-        except requests.RequestException as exc:
-            raise GatewayError(
-                code="media_download_failed",
-                message=f"下载远程媒体失败: {exc}",
-                status_code=400,
-            )
+        resp, final_url = _open_remote_media_stream(value)
 
         dst = None
         try:
@@ -180,7 +257,7 @@ def resolve_media_source(source: str, default_ext: str, task_id=None) -> str:
                     status_code=400,
                 )
             if not ext:
-                ext = _guess_ext_from_url(value, default_ext)
+                ext = _guess_ext_from_url(final_url, default_ext)
             dst = _media_temp_dir(task_id) / f"{uuid.uuid4().hex}{ext}"
             total = 0
             limit = _max_bytes()

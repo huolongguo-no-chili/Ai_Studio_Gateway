@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-import json
 import logging
 import mimetypes
 import os
@@ -14,6 +13,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 
+from app.auth import public_origin as resolve_public_origin
 from app.config import settings
 from app.core.task_manager import task_manager
 from app.core.vram_manager import vram_manager
@@ -57,19 +57,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         try:
             gpu = vram_manager.get_gpu_stats(force=True)
             ram = vram_manager.get_ram_stats(force=True)
-            public_origin = os.environ.get("AI_STUDIO_PUBLIC_ORIGIN", "").strip() or None
-            if not public_origin:
-                origin_file = os.environ.get("AI_STUDIO_PUBLIC_ORIGIN_FILE", "").strip()
-                if origin_file and Path(origin_file).is_file():
-                    raw_origin = Path(origin_file).read_text(encoding="utf-8", errors="ignore").strip()
-                    if raw_origin.startswith("{"):
-                        try:
-                            parsed_origin = json.loads(raw_origin).get("public_origin")
-                            public_origin = str(parsed_origin).strip() if parsed_origin else None
-                        except ValueError:
-                            public_origin = None
-                    else:
-                        public_origin = raw_origin or None
+            public_origin = resolve_public_origin() or None
             node_info = dict(
                 gpu_name=str(gpu.get("gpu_name") or "CPU"),
                 vram_total_gb=float(gpu.get("vram_total_gb") or 0.0),

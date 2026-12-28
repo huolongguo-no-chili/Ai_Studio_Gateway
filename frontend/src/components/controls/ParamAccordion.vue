@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { nextTick, ref } from 'vue'
 
-withDefaults(
+const props = withDefaults(
   defineProps<{
     title?: string
     count?: number
@@ -14,7 +14,7 @@ withDefaults(
   },
 )
 
-const expanded = ref(false)
+const expanded = ref(props.defaultOpen)
 const rootEl = ref<HTMLElement | null>(null)
 
 async function toggle(): Promise<void> {

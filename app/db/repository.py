@@ -383,6 +383,17 @@ class TaskRepository:
                 node.last_heartbeat_at = now
             session.commit()
 
+    def update_node_public_origin(self, boot_id: str, public_origin: str) -> None:
+        if not boot_id or not public_origin:
+            return
+        now = datetime.now(timezone.utc)
+        with self._session_factory() as session:
+            node = session.get(GatewayNode, boot_id)
+            if node is not None:
+                node.public_origin = public_origin
+                node.last_heartbeat_at = now
+                session.commit()
+
     def mark_node_offline(self, boot_id: str) -> None:
         now = datetime.now(timezone.utc)
         with self._session_factory() as session:
